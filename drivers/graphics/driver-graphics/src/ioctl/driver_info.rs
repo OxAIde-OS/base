@@ -13,7 +13,7 @@ use syscall::{EINVAL, EOPNOTSUPP, Error};
 use crate::{DrmHandle, GraphicsAdapter};
 
 pub(super) fn version<T: GraphicsAdapter>(
-    adapter: &mut T,
+    adapter: &T,
     mut data: redox_ioctl::drm::DrmVersion<'_>,
 ) -> Result<usize, Error> {
     data.set_version_major(1);
@@ -40,7 +40,7 @@ pub(super) fn get_unique<T: GraphicsAdapter>(
 }
 
 pub(super) fn set_version<T: GraphicsAdapter>(
-    adapter: &mut T,
+    adapter: &T,
     handle: &mut DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmSetVersion<'_>,
 ) -> Result<usize, Error> {
@@ -62,7 +62,7 @@ pub(super) fn set_version<T: GraphicsAdapter>(
 }
 
 pub(super) fn get_cap<T: GraphicsAdapter>(
-    adapter: &mut T,
+    adapter: &T,
     mut data: redox_ioctl::drm::DrmGetCap<'_>,
 ) -> Result<usize, Error> {
     let cap: u32 = data
@@ -102,7 +102,7 @@ pub(super) fn get_cap<T: GraphicsAdapter>(
 }
 
 pub(super) fn set_client_cap<T: GraphicsAdapter>(
-    adapter: &mut T,
+    adapter: &T,
     handle: &mut DrmHandle<T>,
     data: redox_ioctl::drm::DrmSetClientCap<'_>,
 ) -> Result<usize, Error> {

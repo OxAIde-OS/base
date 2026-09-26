@@ -10,7 +10,7 @@ use crate::kms::objects::{KmsObjectId, KmsObjects};
 use crate::{DrmHandle, GraphicsAdapter, VtState};
 
 pub(super) fn get_crtc<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     mut data: redox_ioctl::drm::DrmModeCrtc<'_>,
 ) -> Result<usize, Error> {
     let crtc = objects.get_crtc(KmsObjectId(data.crtc_id()))?;
@@ -37,10 +37,10 @@ pub(super) fn get_crtc<T: GraphicsAdapter>(
 
 pub(super) fn set_crtc<T: GraphicsAdapter>(
     adapter: &mut T,
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeCrtc<'_>,
 ) -> Result<usize, Error> {
     let crtc_id = KmsObjectId(data.crtc_id());
@@ -96,7 +96,7 @@ pub(super) fn set_gamma<T: GraphicsAdapter>(
     adapter: &mut T,
     objects: &mut KmsObjects<T>,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeCrtcLut<'_>,
 ) -> Result<usize, Error> {
     let crtc = objects.get_crtc(KmsObjectId(data.crtc_id()))?;

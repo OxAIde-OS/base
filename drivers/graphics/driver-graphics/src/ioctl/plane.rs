@@ -8,9 +8,9 @@ use crate::kms::plane::KmsPlaneType;
 use crate::{DrmHandle, GraphicsAdapter, VtState};
 
 pub(super) fn get_plane_res<T: GraphicsAdapter>(
-    adapter: &mut T,
-    objects: &mut KmsObjects<T>,
-    handle: &mut DrmHandle<T>,
+    adapter: &T,
+    objects: &KmsObjects<T>,
+    handle: &DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmModeGetPlaneRes<'_>,
 ) -> Result<usize, Error> {
     let ids = objects
@@ -45,10 +45,10 @@ pub(super) fn get_plane_res<T: GraphicsAdapter>(
 
 pub(super) fn set_plane<T: GraphicsAdapter>(
     adapter: &mut T,
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeSetPlane<'_>,
 ) -> Result<usize, Error> {
     let plane_id = KmsObjectId(data.plane_id());
@@ -90,7 +90,7 @@ pub(super) fn set_plane<T: GraphicsAdapter>(
 }
 
 pub(super) fn get_plane<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     mut data: redox_ioctl::drm::DrmModeGetPlane<'_>,
 ) -> Result<usize, Error> {
     let plane = objects.get_plane(KmsObjectId(data.plane_id())).unwrap();

@@ -8,7 +8,7 @@ use crate::kms::objects::{KmsObjectId, KmsObjects};
 use crate::{Damage, DrmHandle, GraphicsAdapter, VtState};
 
 pub(super) fn mode_get_fb<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     handle: &mut DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmModeFbCmd<'_>,
 ) -> Result<usize, Error> {
@@ -94,9 +94,9 @@ pub(super) fn mode_rm_fb<T: GraphicsAdapter>(
 
 pub(super) fn mode_dirtyfb<T: GraphicsAdapter>(
     adapter: &mut T,
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     active_vt: usize,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeFbDirtyCmd<'_>,
 ) -> Result<usize, Error> {
     let fb_id = KmsObjectId(data.fb_id());
@@ -165,7 +165,7 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
 }
 
 pub(super) fn mode_get_fb2<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     handle: &mut DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmModeFbCmd2<'_>,
 ) -> Result<usize, Error> {
