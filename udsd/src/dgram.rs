@@ -573,13 +573,11 @@ impl super::scheme::Socket for Socket {
         }
     }
 
-    fn handle_closure(_scheme: &mut UdsScheme<Self>, id: usize, socket_rc: Rc<RefCell<Self>>) {
+    fn handle_closure(_scheme: &mut UdsScheme<Self>, socket_rc: Rc<RefCell<Self>>) {
         let mut socket = socket_rc.borrow_mut();
-        if socket.primary_id == id {
-            socket.state = State::Closed;
-            socket.peer = None;
-            socket.path = None;
-        }
+        socket.state = State::Closed;
+        socket.peer = None;
+        socket.path = None;
     }
 
     fn path(&self) -> Option<&str> {

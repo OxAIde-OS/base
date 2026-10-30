@@ -969,7 +969,7 @@ impl super::scheme::Socket for Socket {
         }
     }
 
-    fn handle_closure(scheme: &mut UdsScheme<Self>, _id: usize, socket_rc: Rc<RefCell<Self>>) {
+    fn handle_closure(scheme: &mut UdsScheme<Self>, socket_rc: Rc<RefCell<Self>>) {
         let state = socket_rc.borrow().state;
         match state {
             State::Listening => {

@@ -115,7 +115,7 @@ pub trait Socket: Sized {
     ) -> Result<Vec<usize>, Result<OpenResult>>;
     fn read_inner(&mut self, buf: &mut [u8], flags: u32) -> Result<usize>;
 
-    fn handle_closure(scheme: &mut UdsScheme<Self>, id: usize, socket_rc: Rc<RefCell<Self>>);
+    fn handle_closure(scheme: &mut UdsScheme<Self>, socket_rc: Rc<RefCell<Self>>);
 
     fn path(&self) -> Option<&str>;
     fn events(&self) -> EventFlags;
@@ -407,7 +407,7 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
             return;
         };
 
-        S::handle_closure(self, id, socket_rc);
+        S::handle_closure(self, socket_rc);
     }
 
     fn on_sendfd(&mut self, sendfd_request: &SendFdRequest) -> Result<usize> {
