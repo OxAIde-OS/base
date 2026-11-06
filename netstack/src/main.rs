@@ -19,7 +19,23 @@ mod port_set;
 mod router;
 mod scheme;
 
+/// USB network adapters are enumerated by xhcid asynchronously and can show
+/// up a few seconds after netstack starts, so keep looking for a while.
+const ADAPTER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const ADAPTER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
 fn get_network_adapter() -> Result<String> {
+    let start = std::time::Instant::now();
+    loop {
+        match find_network_adapter() {
+            Ok(adapter) => return Ok(adapter),
+            Err(err) if start.elapsed() >= ADAPTER_WAIT => return Err(err),
+            Err(_) => std::thread::sleep(ADAPTER_POLL),
+        }
+    }
+}
+
+fn find_network_adapter() -> Result<String> {
     use std::fs;
 
     let mut adapters = vec![];
