@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use rehid::hidreport::{Field, Report, ReportDescriptor};
+use rehid::hidreport::{Field, FieldAttributes, Report, ReportDescriptor};
 
 pub const PAGE_GENERIC_DESKTOP: u16 = 0x01;
 pub const PAGE_DIGITIZER: u16 = 0x0D;
