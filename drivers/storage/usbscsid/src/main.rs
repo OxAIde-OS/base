@@ -12,7 +12,8 @@ use crate::protocol::Protocol;
 use crate::scsi::Scsi;
 
 fn main() {
-    daemon::Daemon::new(daemon);
+    // Spawned by xhcid, not init, so there is no INIT_NOTIFY pipe.
+    daemon::Daemon::new_unsupervised(daemon);
 }
 fn daemon(daemon: daemon::Daemon) -> ! {
     let mut args = env::args().skip(1);

@@ -1,4 +1,7 @@
-#TODO: causes XHCI errors
+#TODO: causes XHCI errors. As of 2026-11-06 (surface-pro3 fork): usbscsid no
+# longer panics at startup (it now uses Daemon::new_unsupervised), but with a
+# QEMU usb-storage device it hangs during setup and never registers its
+# disk.usb-* scheme.
 #[[drivers]]
 #name = "SCSI over USB"
 #class = 8 # Mass Storage class
