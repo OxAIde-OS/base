@@ -340,8 +340,22 @@ impl IntelHDA {
         self.output_pins.clear();
         self.input_pins.clear();
 
-        let codec: u8 = 0;
+        // Walk every codec that answered in STATESTS, not just address 0.
+        // Laptops like the Surface Pro 3 may have the analog codec at a
+        // non-zero address or alongside an HDMI codec.
+        let mut codecs = self.codecs.clone();
+        if codecs.is_empty() {
+            codecs.push(0);
+        }
+        for codec in codecs {
+            if let Err(err) = self.enumerate_codec(codec) {
+                log::warn!("failed to enumerate codec {}: {}", codec, err);
+            }
+        }
+        Ok(())
+    }
 
+    fn enumerate_codec(&mut self, codec: CodecAddr) -> Result<()> {
         let root = self.read_node((codec, 0))?;
 
         log::debug!("{}", root);
@@ -349,7 +363,6 @@ impl IntelHDA {
         let root_count = root.subnode_count;
         let root_start = root.subnode_start;
 
-        //FIXME: So basically the way this is set up is to only support one codec and hopes the first one is an audio
         for i in 0..root_count {
             let afg = self.read_node((codec, root_start + i))?;
             log::debug!("{}", afg);
@@ -389,7 +402,11 @@ impl IntelHDA {
         } else if outs.len() > 1 {
             //TODO: change output based on "unsolicited response" interrupts
             // Check for devices in this order: Headphone, Speaker, Line Out
-            for supported_device in &[DefaultDevice::HPOut, DefaultDevice::Speaker] {
+            for supported_device in &[
+                DefaultDevice::HPOut,
+                DefaultDevice::Speaker,
+                DefaultDevice::LineOut,
+            ] {
                 for &out in outs {
                     let widget = self.widget_map.get(&out).unwrap();
                     let cd = widget.configuration_default();
@@ -498,7 +515,7 @@ impl IntelHDA {
 
         log::debug!(
             "Supported Formats: {:08X}",
-            self.get_supported_formats((0, 0x1))?
+            self.get_supported_formats((dac.0, 0x1))?
         );
         log::debug!("Capabilities: {:08X}", self.get_capabilities(path[0])?);
 
