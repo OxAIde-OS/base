@@ -26,3 +26,25 @@ ids = { 0x045e = [
     0x028e # Xbox 360 controller
 ] }
 command = ["usbhidd", "$SCHEME", "$PORT", "$IF_NUM", "xbox-360"]
+
+# ASIX AX88178A/AX88179/AX88179A USB 3.0 gigabit Ethernet.
+# Device list from FreeBSD if_axge(4) plus the Microsoft Surface adapter.
+[[drivers]]
+name = "ASIX AX88179 Ethernet"
+class = 255 # Vendor specific class
+subclass = -1
+ids = { 0x0b95 = [
+    0x178a, # ASIX AX88178A
+    0x1790, # ASIX AX88179 / AX88179A
+], 0x045e = [
+    0x07c6, # Microsoft Surface USB 3.0 Gigabit Ethernet Adapter
+], 0x050d = [
+    0x0128, # Belkin B2B128
+], 0x2001 = [
+    0x4a00, # D-Link DUB-1312
+], 0x17ef = [
+    0x304b, # Lenovo USB 3.0 Ethernet
+], 0x0df6 = [
+    0x0072, # Sitecom LN-032
+] }
+command = ["axged", "$SCHEME", "$PORT", "$IF_NUM"]

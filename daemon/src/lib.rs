@@ -58,6 +58,18 @@ impl Daemon {
         f(Daemon { write_pipe })
     }
 
+    /// Create a daemon that was not started by init, for example a USB class
+    /// driver spawned by xhcid. Nobody waits for readiness, so the
+    /// notification goes to a private pipe and is discarded.
+    pub fn new_unsupervised(f: impl FnOnce(Self) -> !) -> ! {
+        let (reader, write_pipe) = io::pipe().expect("daemon: failed to create notify pipe");
+        // Keep the read end open for the life of the process so that
+        // `ready()` never fails with EPIPE.
+        std::mem::forget(reader);
+
+        f(Daemon { write_pipe })
+    }
+
     /// Notify the process that the daemon is ready to accept requests.
     pub fn ready(mut self) {
         self.write_pipe.write_all(&[0]).unwrap();
