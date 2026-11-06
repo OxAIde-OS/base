@@ -16,6 +16,7 @@ use xhcid_interface::{
 use crate::descs::HidDescriptor;
 
 mod descs;
+mod digitizer;
 mod overrides;
 mod reqs;
 
@@ -371,6 +372,8 @@ fn main() -> Result<()> {
         }
     }
 
+    let digitizer_map = digitizer::DigitizerMap::new(&handler.descriptor);
+
     let mut display = ProducerHandle::new().context("Failed to open input socket")?;
 
     // Set LEDs on xbox 360 controller
@@ -459,6 +462,11 @@ fn main() -> Result<()> {
             .handle(&report_buffer)
             .expect("failed to parse report")
         {
+            let field_key = (event.report_id, event.field_id);
+            if digitizer_map.is_secondary(&field_key) {
+                // Orbital has no multitouch; follow the first finger only.
+                continue;
+            }
             let mut gamepad = false;
             if let Some(collections) = report_collections.get(&(event.report_id, event.field_id)) {
                 for collection in collections {
@@ -591,14 +599,14 @@ fn main() -> Result<()> {
                             if event.relative {
                                 mouse_dx += event.value as i32;
                             } else {
-                                mouse_pos.0 = event.value as i32;
+                                mouse_pos.0 = digitizer_map.scale_abs(&field_key, event.value);
                             }
                         }
                         Some(GenericDesktopUsage::Y) => {
                             if event.relative {
                                 mouse_dy += event.value as i32;
                             } else {
-                                mouse_pos.1 = event.value as i32;
+                                mouse_pos.1 = digitizer_map.scale_abs(&field_key, event.value);
                             }
                         }
                         Some(GenericDesktopUsage::Wheel) => {
@@ -645,6 +653,14 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+                Some(UsagePage::Digitizer) if event.usage == digitizer::DIG_TIP_SWITCH => {
+                    // Finger or pen touching the surface acts as a left click.
+                    buttons[0] = event.value != 0;
+                }
+                Some(UsagePage::Digitizer) => {
+                    // In Range, Contact ID, Contact Count, Confidence, Width, ...
+                    log::trace!("digitizer usage 0x{:X} value {}", event.usage, event.value);
+                }
                 _ => {
                     if event.usage_page >= 0xFF00 {
                         // Ignore vendor defined event
@@ -663,14 +679,11 @@ fn main() -> Result<()> {
         if mouse_pos != last_mouse_pos {
             last_mouse_pos = mouse_pos;
 
-            // TODO
-            // ps2d uses 0..=65535 as range, while usb uses 0..=32767. orbital
-            // expects the former range, so multiply by two here to temporarily
-            // align with orbital expectation. This workaround will make cursor
-            //  looks out of sync in QEMU using virtio-vga with usb-tablet.
+            // Absolute coordinates are already scaled to 0..=65535 (what
+            // orbital and ps2d use) from each field's logical range.
             let mouse_event = orbclient::event::MouseEvent {
-                x: mouse_pos.0 * 2,
-                y: mouse_pos.1 * 2,
+                x: mouse_pos.0,
+                y: mouse_pos.1,
             };
 
             match display.write_event(mouse_event.to_event()) {
