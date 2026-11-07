@@ -74,11 +74,10 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
             // already running; exiting without stopping it leaves the DMA
             // engine playing freed memory (heard as loud static on the SP3).
             log::error!("failed to register audiohw scheme: {}; stopping controller", err);
-            if let Err(err) = device.reset_controller() {
-                log::error!("failed to reset controller: {}", err);
-            }
+            device.shutdown();
             process::exit(1);
         }
+        log::info!("audiohw registered");
         daemon.ready();
 
         event_queue
