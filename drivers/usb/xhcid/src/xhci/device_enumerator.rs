@@ -63,6 +63,21 @@ impl<const N: usize> DeviceEnumerator<N> {
                 //If the port isn't enabled (i.e. it's a USB2 port), we need to reset it if it isn't resetting already
                 //A USB3 port won't generate a Connect Status Change until it's already enabled, so this check
                 //will always be skipped for USB3 ports
+                // A reset may already be in progress (firmware handoff, or a
+                // second status change during one). This used to panic and take
+                // down all of USB (seen on the Surface Pro 3, port 10 with PR
+                // set). Wait for it to finish instead.
+                let mut flags = flags;
+                if flags.contains(PortFlags::PR) {
+                    for _ in 0..50 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        flags = self.hci.ports.lock().unwrap()[port_array_index].flags();
+                        if !flags.contains(PortFlags::PR) {
+                            break;
+                        }
+                    }
+                    debug!("Port {} reset in progress finished: {:?}", port_id, flags);
+                }
                 if !flags.contains(PortFlags::PED) {
                     let disabled_state = flags.contains(PortFlags::PP)
                         && flags.contains(PortFlags::CCS)
@@ -70,10 +85,11 @@ impl<const N: usize> DeviceEnumerator<N> {
                         && !flags.contains(PortFlags::PR);
 
                     if !disabled_state {
-                        panic!(
-                            "Port {} isn't in the disabled state! Current flags: {:?}",
+                        warn!(
+                            "Port {} isn't in the disabled state, skipping it. Current flags: {:?}",
                             port_id, flags
                         );
+                        continue;
                     } else {
                         debug!("Port {} has entered the disabled state.", port_id);
                     }

@@ -69,8 +69,16 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         };
         let mut readiness_based = ReadinessBased::new(Box::new(socket), 16);
 
-        register_sync_scheme(readiness_based.socket(), "audiohw", &mut device)
-            .expect("ihdad: failed to register audiohw scheme to namespace");
+        if let Err(err) = register_sync_scheme(readiness_based.socket(), "audiohw", &mut device) {
+            // Another controller already owns audiohw. The output stream is
+            // already running; exiting without stopping it leaves the DMA
+            // engine playing freed memory (heard as loud static on the SP3).
+            log::error!("failed to register audiohw scheme: {}; stopping controller", err);
+            if let Err(err) = device.reset_controller() {
+                log::error!("failed to reset controller: {}", err);
+            }
+            process::exit(1);
+        }
         daemon.ready();
 
         event_queue
