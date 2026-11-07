@@ -96,6 +96,12 @@ pub struct IrqReactor<const N: usize> {
     irq_receiver: Receiver<NewPendingTrb>,
     device_enumerator_sender: Sender<DeviceEnumerationRequest>,
     states: Vec<State>,
+    /// Transfer events that matched no waiting state yet. The controller can
+    /// execute a TRB as soon as it is written to a running ring, before the
+    /// waiter has been registered (seen with QEMU usb-host passthrough). Keep
+    /// such completions so the waiter can pick them up when it arrives,
+    /// instead of dropping them and leaving the transfer hung forever.
+    early_events: std::collections::VecDeque<(Trb, std::time::Instant)>,
     // TODO: Since the IRQ reactor is the only part of this driver that gets event TRBs, perhaps
     // the event ring should be owned here?
 }
@@ -119,6 +125,7 @@ impl<const N: usize> IrqReactor<N> {
             irq_receiver,
             device_enumerator_sender,
             states: Vec::new(),
+            early_events: std::collections::VecDeque::new(),
         }
     }
     // TODO: Configure the amount of time wait when no more work can be done (for IRQ-less polling).
@@ -140,6 +147,10 @@ impl<const N: usize> IrqReactor<N> {
 
         'trb_loop: loop {
             self.pause();
+
+            // Pick up newly registered waiters even when no new event arrives,
+            // so one whose completion was already buffered isn't left waiting.
+            self.handle_requests();
 
             let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
 
@@ -382,6 +393,12 @@ impl<const N: usize> IrqReactor<N> {
             .try_iter()
             .inspect(|req| trace!("Received request: {:X?}", req))
             .collect();
+        // Early completions are claimed within milliseconds; anything older
+        // belongs to no one and must not match a later transfer that reuses
+        // the same ring slot after the ring wraps.
+        let now = std::time::Instant::now();
+        self.early_events
+            .retain(|(_, at)| now.duration_since(*at) < std::time::Duration::from_secs(2));
         for state in new {
             // A ring slot can only be in flight for one transfer at a time. An
             // older pending state on the same ring whose TRB range overlaps the
@@ -420,6 +437,36 @@ impl<const N: usize> IrqReactor<N> {
                         "xhcid: dropped {} stale transfer state(s) on {:?}",
                         removed, ring_id
                     );
+                }
+            }
+            if let StateKind::Transfer {
+                ring_id,
+                first_phys_ptr,
+                last_phys_ptr,
+            } = state.kind
+            {
+                let in_range = |p: u64| {
+                    if first_phys_ptr <= last_phys_ptr {
+                        p >= first_phys_ptr && p <= last_phys_ptr
+                    } else {
+                        p >= first_phys_ptr || p <= last_phys_ptr
+                    }
+                };
+                let early = self.early_events.iter().position(|(e, _)| {
+                    e.transfer_event_trb_pointer().is_some_and(|p| {
+                        in_range(p) && self.hci.get_transfer_trb(p, ring_id).is_some()
+                    })
+                });
+                if let Some(i) = early {
+                    let (event_trb, _) = self.early_events.remove(i).unwrap();
+                    let phys_ptr = event_trb.transfer_event_trb_pointer().unwrap();
+                    let src_trb = self.hci.get_transfer_trb(phys_ptr, ring_id);
+                    info!("xhcid: matched an early completion on {:?}", ring_id);
+                    state.finish(Some(NextEventTrb {
+                        src_trb,
+                        event_trb,
+                    }));
+                    continue;
                 }
             }
             self.states.push(state);
@@ -547,6 +594,16 @@ impl<const N: usize> IrqReactor<N> {
             }
 
             index += 1;
+        }
+        if trb.trb_type() == TrbType::Transfer as u8 && trb.transfer_event_trb_pointer().is_some() {
+            // Probably completed before its waiter registered; keep it.
+            debug!("buffering early transfer completion: {:X?}", trb);
+            if self.early_events.len() >= 256 {
+                let dropped = self.early_events.pop_front();
+                warn!("Lost event TRB (early-event buffer full): {:X?}", dropped);
+            }
+            self.early_events.push_back((trb, std::time::Instant::now()));
+            return;
         }
         warn!(
             "Lost event TRB type {}, completion code: {}: {:X?}",
