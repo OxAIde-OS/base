@@ -204,6 +204,7 @@ impl IntelHDA {
         log::info!("controller reset, codecs present: {:?}", module.codecs);
 
         module.info();
+        log::info!("reading codec widgets");
         // Once init() has run, the controller has interrupts enabled and may
         // raise them (e.g. codec state changes). If we bail out now without
         // quiescing it, its INTx line stays asserted with nobody to ack it;
@@ -301,58 +302,55 @@ impl IntelHDA {
     }
 
     pub fn node_get_connection_list(&mut self, node: &HDANode) -> Result<Vec<WidgetAddr>> {
+        // Only widgets advertising a connection list (capability bit 8) have
+        // one. Vendor-defined widgets (e.g. 0x04/0x05/0x07/0x20 on the SP3's
+        // ALC288) can report a nonzero length but return zero entries.
+        if node.addr.1 != 0 && node.capabilities & (1 << 8) == 0 {
+            return Ok(Vec::new());
+        }
+
         let len_field: u8 = (self.cmd.cmd12(node.addr, 0xF00, 0x0E)? & 0xFF) as u8;
 
         // Highest bit is if addresses are represented in longer notation
         // lower 7 is actual count
-
         let count: u8 = len_field & 0x7F;
         let use_long_addr: bool = (len_field >> 7) & 0x1 == 1;
-
-        let mut current: u8 = 0;
+        // HDA spec 7.3.3.3: Get Connection List Entry with index n returns
+        // entries n..n+3 (short form) or n..n+1 (long form). Advance by that
+        // fixed amount; the old code advanced by the number of entries parsed,
+        // which never moved on a zero entry and hung ihdad forever on the
+        // Surface Pro 3.
+        let per_response: u8 = if use_long_addr { 2 } else { 4 };
 
         let mut list = Vec::<WidgetAddr>::new();
-
+        let mut current: u8 = 0;
         while current < count {
             let response: u32 = (self.cmd.cmd12(node.addr, 0xF02, current)? & 0xFFFFFFFF) as u32;
-
-            if use_long_addr {
-                for i in 0..2 {
-                    let addr_field = ((response >> (16 * i)) & 0xFFFF) as u16;
-                    let addr = addr_field & 0x7FFF;
-
-                    if addr == 0 {
-                        break;
-                    }
-
-                    if (addr_field >> 15) & 0x1 == 0x1 {
-                        for i in list.pop().unwrap().1..(addr + 1) {
-                            list.push((node.addr.0, i));
-                        }
-                    } else {
-                        list.push((node.addr.0, addr));
-                    }
-                }
+            let (bits, mask, range_bit) = if use_long_addr {
+                (16, 0x7FFFu16, 15)
             } else {
-                for i in 0..4 {
-                    let addr_field = ((response >> (8 * i)) & 0xff) as u16;
-                    let addr = addr_field & 0x7F;
-
-                    if addr == 0 {
-                        break;
-                    }
-
-                    if (addr_field >> 7) & 0x1 == 0x1 {
-                        for i in list.pop().unwrap().1..(addr + 1) {
-                            list.push((node.addr.0, i));
+                (8, 0x7Fu16, 7)
+            };
+            for i in 0..u32::from(per_response) {
+                if u32::from(current) + i >= u32::from(count) {
+                    break;
+                }
+                let addr_field = ((response >> (bits * i)) & ((1u32 << bits) - 1)) as u16;
+                let addr = addr_field & mask;
+                if addr == 0 {
+                    continue;
+                }
+                let is_range = (addr_field >> range_bit) & 0x1 == 0x1;
+                match list.last() {
+                    Some(&(_, prev)) if is_range && prev < addr => {
+                        for n in (prev + 1)..=addr {
+                            list.push((node.addr.0, n));
                         }
-                    } else {
-                        list.push((node.addr.0, addr));
                     }
+                    _ => list.push((node.addr.0, addr)),
                 }
             }
-
-            current = list.len() as u8;
+            current = current.saturating_add(per_response);
         }
 
         Ok(list)
@@ -379,6 +377,10 @@ impl IntelHDA {
 
     fn enumerate_codec(&mut self, codec: CodecAddr) -> Result<()> {
         let root = self.read_node((codec, 0))?;
+        log::info!(
+            "codec {}: {} function group(s) from node {:#x}",
+            codec, root.subnode_count, root.subnode_start
+        );
 
         log::debug!("{}", root);
 
