@@ -2267,6 +2267,20 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
     ) -> Result<usize> {
         let offset = offset as usize;
         let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+        // Never hold a handles (CHashMap) guard across a blocking transfer: an
+        // interrupt/bulk IN read can wait indefinitely (idle keyboard, idle
+        // NIC), and the guard would block every handle sharing its bucket and
+        // any insert into the map (openat).
+        let data_ep = match &*guard {
+            Handle::Endpoint(port_num, endp_num, EndpointHandleTy::Data) => {
+                Some((*port_num, *endp_num))
+            }
+            _ => None,
+        };
+        if let Some((port_num, endp_num)) = data_ep {
+            drop(guard);
+            return block_on(self.on_read_endp_data(port_num, endp_num, buf));
+        }
         trace!(
             "READ fd={}, handle={:?}, buf=(addr {:p}, length {})",
             fd,
@@ -2337,6 +2351,46 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         _ctx: &CallerCtx,
     ) -> Result<usize> {
         let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+        // As in read(): run every blocking operation with the handles guard
+        // released.
+        enum Op {
+            Configure(PortId),
+            Attach(PortId),
+            Detach(PortId),
+            Ctl(PortId, EndpNum),
+            Data(PortId, EndpNum),
+        }
+        let op = match &*guard {
+            Handle::ConfigureEndpoints(p) => Some(Op::Configure(*p)),
+            Handle::AttachDevice(p) => Some(Op::Attach(*p)),
+            Handle::DetachDevice(p) => Some(Op::Detach(*p)),
+            Handle::Endpoint(p, e, EndpointHandleTy::Ctl) => Some(Op::Ctl(*p, *e)),
+            Handle::Endpoint(p, e, EndpointHandleTy::Data) => Some(Op::Data(*p, *e)),
+            _ => None,
+        };
+        if let Some(op) = op {
+            drop(guard);
+            return match op {
+                Op::Configure(port_num) => {
+                    block_on(self.configure_endpoints(port_num, buf))?;
+                    Ok(buf.len())
+                }
+                Op::Attach(port_num) => {
+                    block_on(self.attach_device(port_num))?;
+                    Ok(buf.len())
+                }
+                Op::Detach(port_num) => {
+                    block_on(self.detach_device(port_num))?;
+                    Ok(buf.len())
+                }
+                Op::Ctl(port_num, endp_num) => {
+                    block_on(self.on_write_endp_ctl(port_num, endp_num, buf))
+                }
+                Op::Data(port_num, endp_num) => {
+                    block_on(self.on_write_endp_data(port_num, endp_num, buf))
+                }
+            };
+        }
         trace!(
             "WRITE fd={}, handle={:?}, buf=(addr {:p}, length {})",
             fd,

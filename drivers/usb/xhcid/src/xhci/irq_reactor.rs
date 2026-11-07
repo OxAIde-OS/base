@@ -377,11 +377,53 @@ impl<const N: usize> IrqReactor<N> {
             .write((dequeue_pointer >> 32) as u32);
     }
     fn handle_requests(&mut self) {
-        self.states.extend(
-            self.irq_receiver
-                .try_iter()
-                .inspect(|req| trace!("Received request: {:X?}", req)),
-        );
+        let new: Vec<State> = self
+            .irq_receiver
+            .try_iter()
+            .inspect(|req| trace!("Received request: {:X?}", req))
+            .collect();
+        for state in new {
+            // A ring slot can only be in flight for one transfer at a time. An
+            // older pending state on the same ring whose TRB range overlaps the
+            // new one is stale (its completion was consumed elsewhere, or its
+            // request was abandoned). Left in place it would capture the new
+            // transfer's completion once the ring wraps, hanging that transfer.
+            if let StateKind::Transfer {
+                ring_id,
+                first_phys_ptr,
+                last_phys_ptr,
+            } = state.kind
+            {
+                let before = self.states.len();
+                self.states.retain(|old| match old.kind {
+                    StateKind::Transfer {
+                        ring_id: old_ring,
+                        first_phys_ptr: old_first,
+                        last_phys_ptr: old_last,
+                    } if old_ring == ring_id => {
+                        let contains = |f: u64, l: u64, p: u64| {
+                            if f <= l {
+                                p >= f && p <= l
+                            } else {
+                                p >= f || p <= l
+                            }
+                        };
+                        !(contains(first_phys_ptr, last_phys_ptr, old_first)
+                            || contains(first_phys_ptr, last_phys_ptr, old_last)
+                            || contains(old_first, old_last, first_phys_ptr))
+                    }
+                    _ => true,
+                });
+                let removed = before - self.states.len();
+                if removed > 0 {
+                    warn!(
+                        "xhcid: dropped {} stale transfer state(s) on {:?}",
+                        removed, ring_id
+                    );
+                }
+            }
+            self.states.push(state);
+        }
     }
     fn acknowledge(&mut self, trb: Trb) {
         //TODO: handle TRBs without an attached state
@@ -441,12 +483,18 @@ impl<const N: usize> IrqReactor<N> {
                     if trb.trb_type() == TrbType::Transfer as u8 {
                         match trb.transfer_event_trb_pointer() {
                             Some(phys_ptr) => {
-                                let matches = if first_phys_ptr <= last_phys_ptr {
+                                let in_range = if first_phys_ptr <= last_phys_ptr {
                                     phys_ptr >= first_phys_ptr && phys_ptr <= last_phys_ptr
                                 } else {
                                     // Handle ring buffer wrap
                                     phys_ptr >= first_phys_ptr || phys_ptr <= last_phys_ptr
                                 };
+                                // The event must also come from this state's own ring. For a
+                                // wrapped range the test above accepts any address >= first,
+                                // which used to let a transfer steal another endpoint's (or
+                                // device's) completion, leaving both transfers hung.
+                                let matches = in_range
+                                    && self.hci.get_transfer_trb(phys_ptr, ring_id).is_some();
                                 if matches {
                                     let src_trb = self.hci.get_transfer_trb(phys_ptr, ring_id);
                                     // Give the source transfer TRB together with the event TRB, to the future.
