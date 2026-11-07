@@ -397,9 +397,11 @@ impl IntelHDA {
 
     pub fn find_best_output_pin(&mut self) -> Result<WidgetAddr> {
         let outs = &self.output_pins;
-        if outs.len() == 1 {
-            return Ok(outs[0]);
-        } else if outs.len() > 1 {
+        // Only analog outputs (headphone, speaker, line out) are usable here.
+        // A lone pin used to be accepted whatever its type, so a display-audio
+        // controller (HDMI/DP pins only, e.g. Haswell 8086:0A0C on the Surface
+        // Pro 3) claimed audiohw before the real speaker controller could.
+        if !outs.is_empty() {
             //TODO: change output based on "unsolicited response" interrupts
             // Check for devices in this order: Headphone, Speaker, Line Out
             for supported_device in &[

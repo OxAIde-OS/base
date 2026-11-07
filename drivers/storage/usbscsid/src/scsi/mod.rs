@@ -134,19 +134,32 @@ impl Scsi {
         impl Iterator<Item = cmds::AnyModePage<'_>>,
     )> {
         let initial_alloc_len = size_of::<cmds::ModeParamHeader10>() as u16; // covers both mode_data_len and blk_desc_len.
-        let mode_sense10 = self.cmd_mode_sense10();
-        *mode_sense10 = cmds::ModeSense10::get_block_desc(initial_alloc_len, 0);
-        self.data_buffer
-            .resize(size_of::<cmds::ModeParamHeader10>(), 0);
-        if let SendCommandStatus {
-            kind: SendCommandStatusKind::Failed,
-            ..
-        } = protocol.send_command(
-            &self.command_buffer[..10],
-            DeviceReqData::In(&mut self.data_buffer[..initial_alloc_len as usize]),
-        )? {
-            self.get_ff_sense(protocol, 252)?;
-            panic!("{:?}", self.res_ff_sense_data());
+        // The first command after a reset commonly fails with UNIT ATTENTION
+        // (sense key 6, "power on or reset occurred"); retry it, as SCSI
+        // hosts are expected to, instead of panicking.
+        let mut attempt = 0;
+        loop {
+            let mode_sense10 = self.cmd_mode_sense10();
+            *mode_sense10 = cmds::ModeSense10::get_block_desc(initial_alloc_len, 0);
+            self.data_buffer
+                .resize(size_of::<cmds::ModeParamHeader10>(), 0);
+            if let SendCommandStatus {
+                kind: SendCommandStatusKind::Failed,
+                ..
+            } = protocol.send_command(
+                &self.command_buffer[..10],
+                DeviceReqData::In(&mut self.data_buffer[..initial_alloc_len as usize]),
+            )? {
+                self.get_ff_sense(protocol, 252)?;
+                let sense = *self.res_ff_sense_data();
+                attempt += 1;
+                if sense.b & 0x0F == 6 && attempt < 3 {
+                    eprintln!("usbscsid: unit attention (asc {:#x}), retrying MODE SENSE", sense.add_sense_code);
+                    continue;
+                }
+                panic!("{:?}", sense);
+            }
+            break;
         }
 
         let optimal_alloc_len = self.res_mode_param_header10().mode_data_len() + 2; // the length of the mode data field itself
