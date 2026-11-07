@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::io::{PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{env, process, thread};
@@ -27,6 +27,19 @@ use syscall::{Error, Result, EIO};
 use xhcid_interface::{
     ConfigureEndpointsReq, EndpDirection, EndpointTy, PortId, XhciClientHandle, XhciEndpHandle,
 };
+
+/// Traffic counters, logged periodically by the link thread.
+static RX_XFERS: AtomicU64 = AtomicU64::new(0);
+static RX_BYTES: AtomicU64 = AtomicU64::new(0);
+static RX_FRAMES: AtomicU64 = AtomicU64::new(0);
+static RX_BAD: AtomicU64 = AtomicU64::new(0);
+static TX_FRAMES: AtomicU64 = AtomicU64::new(0);
+static TX_ERRORS: AtomicU64 = AtomicU64::new(0);
+static TX_CALLS: AtomicU64 = AtomicU64::new(0);
+static TX_DROPPED: AtomicU64 = AtomicU64::new(0);
+static MAIN_EVENTS: AtomicU64 = AtomicU64::new(0);
+static MAIN_EVENTS_RX: AtomicU64 = AtomicU64::new(0);
+static RX_DELIVERED: AtomicU64 = AtomicU64::new(0);
 
 mod device;
 mod framing;
@@ -64,20 +77,27 @@ impl NetworkAdapter for UsbEthernet {
         let Some(frame) = self.rx_queue.lock().unwrap().pop_front() else {
             return Ok(None);
         };
+        RX_DELIVERED.fetch_add(1, Ordering::Relaxed);
         let n = frame.len().min(buf.len());
         buf[..n].copy_from_slice(&frame[..n]);
         Ok(Some(n))
     }
 
     fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
+        TX_CALLS.fetch_add(1, Ordering::Relaxed);
         if !self.link_up.load(Ordering::Relaxed) {
+            TX_DROPPED.fetch_add(1, Ordering::Relaxed);
             // No carrier: drop like a real NIC would.
             return Ok(buf.len());
         }
         framing::build_tx(buf, self.out_max_packet, &mut self.tx_buf);
         match self.bulk_out.transfer_write(&self.tx_buf) {
-            Ok(_) => Ok(buf.len()),
+            Ok(_) => {
+                TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                Ok(buf.len())
+            }
             Err(err) => {
+                TX_ERRORS.fetch_add(1, Ordering::Relaxed);
                 log::warn!("tx failed: {}", err);
                 if let Err(err) = self.bulk_out.reset(false) {
                     log::warn!("tx endpoint reset failed: {}", err);
@@ -167,6 +187,8 @@ fn rx_thread(
         let len = match bulk_in.transfer_read(&mut buf) {
             Ok(status) => {
                 failures = 0;
+                RX_XFERS.fetch_add(1, Ordering::Relaxed);
+                RX_BYTES.fetch_add(u64::from(status.bytes_transferred), Ordering::Relaxed);
                 status.bytes_transferred as usize
             }
             Err(err) => {
@@ -191,7 +213,9 @@ fn rx_thread(
                     new_frames += 1;
                 }
             });
+            RX_FRAMES.fetch_add(stats.frames as u64, Ordering::Relaxed);
             if stats.malformed {
+                RX_BAD.fetch_add(1, Ordering::Relaxed);
                 log::debug!("malformed rx transfer of {} bytes", len);
             }
         }
@@ -205,9 +229,28 @@ fn rx_thread(
     }
 }
 
-fn link_thread(dev: Axge, link_up: Arc<AtomicBool>) {
-    let mut current = None;
+fn link_thread(dev: Axge, link_up: Arc<AtomicBool>, initial: Option<device::Link>) {
+    let mut current = initial;
+    let mut ticks = 0u32;
     loop {
+        ticks += 1;
+        if ticks % 30 == 0 {
+            log::info!(
+                "stats: rx xfers {} bytes {} frames {} malformed {} delivered {}; tx calls {} dropped {} frames {} errors {}; main events {} (rx pipe {}) link {}",
+                RX_XFERS.load(Ordering::Relaxed),
+                RX_BYTES.load(Ordering::Relaxed),
+                RX_FRAMES.load(Ordering::Relaxed),
+                RX_BAD.load(Ordering::Relaxed),
+                RX_DELIVERED.load(Ordering::Relaxed),
+                TX_CALLS.load(Ordering::Relaxed),
+                TX_DROPPED.load(Ordering::Relaxed),
+                TX_FRAMES.load(Ordering::Relaxed),
+                TX_ERRORS.load(Ordering::Relaxed),
+                MAIN_EVENTS.load(Ordering::Relaxed),
+                MAIN_EVENTS_RX.load(Ordering::Relaxed),
+                link_up.load(Ordering::Relaxed),
+            );
+        }
         match dev.poll_link() {
             Ok(link) if link != current => {
                 match link {
@@ -309,8 +352,38 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         eps.out_max_packet
     );
 
-    let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
+    // Wait for autonegotiation before netstack/dhcpd see the adapter, so
+    // DHCP's first packets aren't dropped for lack of carrier (dhcpd doesn't
+    // retry). Poll the PHY with yield_now instead of sleeping: timed sleeps on
+    // Redox can overshoot by seconds or not return when the system is idle.
     let link_up = Arc::new(AtomicBool::new(false));
+    let start = std::time::Instant::now();
+    let mut initial_link = None;
+    while start.elapsed() < Duration::from_secs(6) {
+        match dev.poll_link() {
+            Ok(Some(link)) => {
+                initial_link = Some(link);
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!("failed to poll PHY: {}", err),
+        }
+        for _ in 0..1000 {
+            thread::yield_now();
+        }
+    }
+    match initial_link {
+        Some(link) => {
+            if let Err(err) = dev.apply_link(link) {
+                log::warn!("failed to apply link settings: {}", err);
+            }
+            link_up.store(true, Ordering::Relaxed);
+            log::info!("link up after {:?}: {:?}", start.elapsed(), link);
+        }
+        None => log::info!("no link yet (cable unplugged?), continuing"),
+    }
+
+    let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
     let (mut wake_rx, wake_tx) = std::io::pipe().expect("axged: failed to create pipe");
     let wake_pending = Arc::new(AtomicBool::new(false));
 
@@ -326,7 +399,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         let up = link_up.clone();
         thread::Builder::new()
             .name("axged-link".into())
-            .spawn(move || link_thread(dev, up))
+            .spawn(move || link_thread(dev, up, initial_link))
             .expect("axged: failed to spawn link thread");
     }
 
@@ -367,7 +440,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     let mut drain = [0u8; 1];
     for event in event_queue.map(|e| e.expect("axged: failed to get next event")) {
+        MAIN_EVENTS.fetch_add(1, Ordering::Relaxed);
         if let Source::Rx = event.user_data {
+            MAIN_EVENTS_RX.fetch_add(1, Ordering::Relaxed);
             // Clear the flag before consuming the byte: if rx sets it again in
             // between, its new byte keeps the pipe readable for the next event.
             wake_pending.store(false, Ordering::Release);

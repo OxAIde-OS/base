@@ -209,11 +209,13 @@ unsafe impl plain::Plain for Write16 {}
 impl Write16 {
     pub const fn new(lba: u64, transfer_len: u32, control: u8) -> Self {
         Self {
-            // TODO
+            // SCSI CDB fields are big-endian, as in Read16. These used to be
+            // sent in native byte order, so every write asked for a garbage
+            // LBA/length and real drives rejected it.
             opcode: Opcode::Write16 as u8,
             a: 0,
-            lba,
-            transfer_len,
+            lba: u64::to_be(lba),
+            transfer_len: u32::to_be(transfer_len),
             b: 0,
             control,
         }
