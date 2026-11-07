@@ -327,7 +327,9 @@ struct PortState<const N: usize> {
     slot: u8,
     protocol_speed: &'static ProtocolSpeed,
     cfg_idx: Option<u8>,
-    input_context: Mutex<Dma<InputContext<N>>>,
+    // Arc so callers can drop their port_states guard before awaiting with
+    // the input context locked (see attach_device).
+    input_context: Arc<Mutex<Dma<InputContext<N>>>>,
     dev_desc: Option<DevDesc>,
     endpoint_states: BTreeMap<EndpNum, EndpointState>,
 }
@@ -893,7 +895,7 @@ impl<const N: usize> Xhci<N> {
             let mut port_state = PortState {
                 slot,
                 protocol_speed,
-                input_context: Mutex::new(input),
+                input_context: Arc::new(Mutex::new(input)),
                 dev_desc: None,
                 cfg_idx: None,
                 endpoint_states: std::iter::once((
@@ -911,9 +913,12 @@ impl<const N: usize> Xhci<N> {
             // Ensure correct packet size is used
             let dev_desc_8_byte = self.fetch_dev_desc_8_byte(port_id, slot).await?;
             {
-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
-
-                let mut input = port_state.input_context.lock().unwrap();
+                // Never hold a port_states (CHashMap) guard across an await:
+                // the IRQ reactor needs port_states to complete the command,
+                // so holding it here can deadlock xhcid.
+                let input_context =
+                    Arc::clone(&self.port_states.get(&port_id).unwrap().input_context);
+                let mut input = input_context.lock().unwrap();
 
                 match self
                     .update_max_packet_size(&mut *input, slot, dev_desc_8_byte)
@@ -949,13 +954,17 @@ impl<const N: usize> Xhci<N> {
 
             debug!("Got the port states again!");
             {
-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
-
-                let mut input = port_state.input_context.lock().unwrap();
+                let (input_context, dev_desc) = {
+                    let port_state = self.port_states.get(&port_id).unwrap();
+                    (
+                        Arc::clone(&port_state.input_context),
+                        port_state.dev_desc.clone().unwrap(),
+                    )
+                };
+                let mut input = input_context.lock().unwrap();
                 debug!("Got the input context!");
-                let dev_desc = port_state.dev_desc.as_ref().unwrap();
 
-                self.update_default_control_pipe(&mut *input, slot, dev_desc)
+                self.update_default_control_pipe(&mut *input, slot, &dev_desc)
                     .await?;
             }
 

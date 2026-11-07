@@ -43,6 +43,7 @@ use crate::xhci::{InterruptMethod, Xhci};
 // mean anything.
 pub mod driver_interface;
 
+mod executor;
 mod intel_quirks;
 mod usb;
 mod xhci;
@@ -103,14 +104,13 @@ fn daemon_with_context_size<const N: usize>(
     log::info!("XHCI {}", pci_config.func.display());
 
     let scheme_name = format!("usb.{}", name);
-    let socket = Socket::create().expect("xhcid: failed to create usb scheme");
-    let handler = Blocking::new(Box::new(socket), 16);
+    let socket = Arc::new(Socket::create().expect("xhcid: failed to create usb scheme"));
 
     let hci = Arc::new(
         Xhci::<N>::new(scheme_name.clone(), address, interrupt_method, pcid_handle)
             .expect("xhcid: failed to allocate device"),
     );
-    register_sync_scheme(handler.socket(), &scheme_name, &mut &*hci)
+    register_sync_scheme(&socket, &scheme_name, &mut &*hci)
         .expect("xhcid: failed to regsiter scheme to namespace");
 
     daemon.ready();
@@ -120,10 +120,39 @@ fn daemon_with_context_size<const N: usize>(
 
     hci.poll();
 
-    handler
-        .process_requests_blocking(&*hci)
-        .expect("xhcid: failed to process requests");
+    // Serve the scheme from a pool of workers, one request per worker at a
+    // time. Endpoint reads block until the device answers (an idle keyboard
+    // or NIC can take indefinitely), so a single request loop let one
+    // driver's pending interrupt/bulk read stall every other USB driver,
+    // e.g. usbscsid's commands behind usbhidd's keyboard read. Requests from
+    // one client stay ordered because each client waits for its reply.
+    for i in 1..SCHEME_WORKERS {
+        let socket = Arc::clone(&socket);
+        let hci = Arc::clone(&hci);
+        std::thread::Builder::new()
+            .name(format!("xhcid-req-{i}"))
+            .spawn(move || serve_requests(socket, &*hci))
+            .expect("xhcid: failed to spawn request worker");
+    }
+    serve_requests(socket, &*hci)
 }
+
+/// One request worker. With several threads blocked reading the same scheme
+/// socket, a woken reader can find the request already taken (EAGAIN/EINTR),
+/// which `process_requests_blocking` treats as fatal; just try again.
+fn serve_requests<const N: usize>(socket: Arc<Socket>, hci: &Xhci<N>) -> ! {
+    let mut handler = Blocking::new(socket, 1);
+    let mut scheme = hci;
+    loop {
+        if let Err(err) = handler.process_requests_nonblocking(&mut scheme) {
+            panic!("xhcid: failed to process requests: {err}");
+        }
+    }
+}
+
+/// Number of threads serving xhcid's scheme. Each can be parked in one
+/// blocking transfer, so this bounds concurrent outstanding transfers.
+const SCHEME_WORKERS: usize = 32;
 
 fn main() {
     pcid_interface::pci_daemon(daemon);

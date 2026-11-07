@@ -1,12 +1,11 @@
-#TODO: causes XHCI errors. As of 2026-11-06 (surface-pro3 fork): usbscsid no
-# longer panics at startup (it now uses Daemon::new_unsupervised), but with a
-# QEMU usb-storage device it hangs during setup and never registers its
-# disk.usb-* scheme.
-#[[drivers]]
-#name = "SCSI over USB"
-#class = 8 # Mass Storage class
-#subclass = 6 # SCSI transparent command set
-#command = ["usbscsid", "$SCHEME", "$PORT", "$IF_PROTO"]
+# Re-enabled in the surface-pro3 fork (2026-11-06). The intermittent hangs
+# upstream disabled this for were in xhcid (lost thread wakeups, a single
+# blocking request loop, re-registered event waiters), not in usbscsid.
+[[drivers]]
+name = "SCSI over USB"
+class = 8 # Mass Storage class
+subclass = 6 # SCSI transparent command set
+command = ["usbscsid", "$SCHEME", "$PORT", "$IF_PROTO"]
 
 [[drivers]]
 name = "USB HUB"

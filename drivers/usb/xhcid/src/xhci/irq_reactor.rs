@@ -586,6 +586,9 @@ enum EventTrbFuture {
         state: FutureState,
         sender: Sender<State>,
         doorbell_opt: Option<EventDoorbell>,
+        /// Registered with the reactor already. Re-polling must not register
+        /// again, or duplicate states pile up in the reactor (one per poll).
+        registered: bool,
     },
     Finished,
 }
@@ -601,10 +604,16 @@ impl Future for EventTrbFuture {
                 ref state,
                 ref sender,
                 ref mut doorbell_opt,
+                ref mut registered,
             } => match state.message.lock().unwrap().take() {
                 Some(message) => message,
 
+                // Already registered: the reactor will store the message and
+                // wake us; nothing to do until then.
+                None if *registered => return task::Poll::Pending,
+
                 None => {
+                    *registered = true;
                     // Register state with IRQ reactor
                     trace!("Send state {:X?}", state.state_kind);
                     sender
@@ -693,6 +702,7 @@ impl<const N: usize> Xhci<N> {
             },
             sender: self.irq_reactor_sender.clone(),
             doorbell_opt: Some(doorbell),
+            registered: false,
         }
     }
     pub fn next_command_completion_event_trb(
@@ -719,6 +729,7 @@ impl<const N: usize> Xhci<N> {
             },
             sender: self.irq_reactor_sender.clone(),
             doorbell_opt: Some(doorbell),
+            registered: false,
         }
     }
     pub fn next_misc_event_trb(
@@ -744,6 +755,7 @@ impl<const N: usize> Xhci<N> {
             },
             sender: self.irq_reactor_sender.clone(),
             doorbell_opt: None,
+            registered: false,
         }
     }
 }

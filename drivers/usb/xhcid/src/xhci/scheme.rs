@@ -24,7 +24,7 @@ use std::{cmp, fmt, io, str};
 
 use common::dma::Dma;
 use common::io::Io;
-use futures::executor::block_on;
+use crate::executor::block_on;
 use log::{debug, error, info, trace, warn};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
@@ -836,18 +836,14 @@ impl<const N: usize> Xhci<N> {
     }
 
     async fn reset_endpoint(&self, port_num: PortId, endp_num: EndpNum, tsp: bool) -> Result<()> {
-        let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
-
-        let endp_desc = port_state
-            .get_endp_desc(endp_num)
-            .ok_or(Error::new(EBADFD))?;
-        let endp_xhci_dci = endp_desc.xhci_dci();
-
-        let slot = self
-            .port_states
-            .get(&port_num)
-            .ok_or(Error::new(EBADF))?
-            .slot;
+        // Copy what we need and drop the port_states guard before awaiting.
+        let (slot, endp_xhci_dci) = {
+            let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
+            let endp_desc = port_state
+                .get_endp_desc(endp_num)
+                .ok_or(Error::new(EBADFD))?;
+            (port_state.slot, endp_desc.xhci_dci())
+        };
 
         let (event_trb, command_trb) = self
             .execute_command(|trb, cycle| {
@@ -1193,9 +1189,12 @@ impl<const N: usize> Xhci<N> {
         }
 
         {
-            let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
-            let slot = port_state.slot;
-            let input_context_physical = port_state.input_context.lock().unwrap().physical();
+            // Copy what we need and drop the port_states guard before awaiting.
+            let (slot, input_context_physical) = {
+                let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
+                let physical = port_state.input_context.lock().unwrap().physical();
+                (port_state.slot, physical)
+            };
 
             let (event_trb, command_trb) = self
                 .execute_command(|trb, cycle| {
@@ -2543,13 +2542,14 @@ impl<const N: usize> Xhci<N> {
         endp_num: EndpNum,
         deque_ptr_and_cycle: u64,
     ) -> Result<()> {
-        let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
-        let slot = port_state.slot;
-
-        let endp_desc = port_state
-            .get_endp_desc(endp_num)
-            .ok_or(Error::new(EBADFD))?;
-        let endp_xhci_dci = endp_desc.xhci_dci();
+        // Copy what we need and drop the port_states guard before awaiting.
+        let (slot, endp_xhci_dci) = {
+            let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
+            let endp_desc = port_state
+                .get_endp_desc(endp_num)
+                .ok_or(Error::new(EBADFD))?;
+            (port_state.slot, endp_desc.xhci_dci())
+        };
 
         let (event_trb, command_trb) = self
             .execute_command(|trb, cycle| {
