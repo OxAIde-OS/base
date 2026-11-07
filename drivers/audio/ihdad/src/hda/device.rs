@@ -412,6 +412,12 @@ impl IntelHDA {
                 for &out in outs {
                     let widget = self.widget_map.get(&out).unwrap();
                     let cd = widget.configuration_default();
+                    // Firmware marks unused pins "no physical connection"
+                    // (e.g. 0x411111f0 on the SP3's ALC288) while their device
+                    // field still says Speaker; never route audio to those.
+                    if matches!(cd.port_connectivity(), PortConnectivity::NoPhysicalConnection) {
+                        continue;
+                    }
                     if cd.sequence() == 0 && &cd.default_device() == supported_device {
                         // Check for jack detect bit
                         let pin_caps = self.cmd.cmd12(widget.addr, 0xF00, 0x0C)?;
