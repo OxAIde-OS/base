@@ -201,13 +201,35 @@ impl IntelHDA {
         };
 
         module.init()?;
+        log::info!("controller reset, codecs present: {:?}", module.codecs);
 
         module.info();
-        module.enumerate()?;
-
-        module.configure()?;
-        log::debug!("IHDA: Initialization finished.");
+        // Once init() has run, the controller has interrupts enabled and may
+        // raise them (e.g. codec state changes). If we bail out now without
+        // quiescing it, its INTx line stays asserted with nobody to ack it;
+        // on the Surface Pro 3 every device shares IRQ 9, so that stalls the
+        // rest of the boot. Always shut the controller down on failure.
+        let result = module.enumerate().and_then(|()| module.configure());
+        if let Err(err) = result {
+            log::warn!("no usable output ({}), shutting the controller down", err);
+            module.shutdown();
+            return Err(err);
+        }
+        log::info!("initialization finished");
         Ok(module)
+    }
+
+    /// Stop everything and leave the controller in reset with interrupts off.
+    pub fn shutdown(&mut self) {
+        self.regs.intctl.write(0);
+        for i in 0..self.num_output_streams() {
+            if let Some(stream) = self.get_output_stream_descriptor(i) {
+                stream.stop();
+            }
+        }
+        let _ = self.cmd.stop();
+        self.regs.statests.write(0x7FFF);
+        self.regs.gctl.writef(CRST, false);
     }
 
     pub fn init(&mut self) -> Result<()> {
@@ -489,7 +511,7 @@ impl IntelHDA {
     pub fn configure(&mut self) -> Result<()> {
         let outpin = self.find_best_output_pin()?;
 
-        log::debug!("Best pin: {:01X}:{:02X}", outpin.0, outpin.1);
+        log::info!("output pin {:01X}:{:02X}", outpin.0, outpin.1);
 
         let Some(path) = self.find_path_to_dac(outpin) else {
             log::error!(
@@ -503,7 +525,7 @@ impl IntelHDA {
         let dac = *path.last().unwrap();
         let pin = *path.first().unwrap();
 
-        log::debug!("Path to DAC: {:X?}", path);
+        log::info!("path to DAC: {:X?}", path);
 
         // Set power state 0 (on) for all widgets in path
         for &addr in &path {
@@ -586,6 +608,7 @@ impl IntelHDA {
         //TODO: implement hda-verb?
 
         output.run();
+        log::info!("output stream running");
         {
             log::debug!("Waiting for output 0 to start running...");
             let timeout = Timeout::from_secs(1);
