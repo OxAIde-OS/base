@@ -315,6 +315,13 @@ impl<const N: usize> IrqReactor<N> {
                 trace!("Received a port status change!");
                 self.handle_port_status_change(event_trb.clone())
             } //TODO Handle the other unprompted events
+            _ if event_trb.trb_type() == TrbType::CommandCompletion as u8
+                && event_trb.completion_code() == TrbCompletionCode::CommandRingStopped as u8 =>
+            {
+                // Posted after a Command Abort. Its TRB pointer is the next
+                // queued command, so matching it would fail that command.
+                info!("command ring stopped (after abort)");
+            }
             _ => {
                 trace!("Received a non-status trb");
                 self.acknowledge(event_trb.clone());

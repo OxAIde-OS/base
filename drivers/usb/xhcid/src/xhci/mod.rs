@@ -915,6 +915,16 @@ impl<const N: usize> Xhci<N> {
     }
 
     pub async fn attach_device(&self, port_id: PortId) -> syscall::Result<()> {
+        self.attach_device_with_speed(port_id, None).await
+    }
+
+    /// `speed_override`: xHCI speed ID from the hub driver for a device behind
+    /// a hub (the root port's speed is the hub's, not the device's).
+    pub async fn attach_device_with_speed(
+        &self,
+        port_id: PortId,
+        speed_override: Option<u8>,
+    ) -> syscall::Result<()> {
         if self.port_states.contains_key(&port_id) {
             info!("Already contains port {}", port_id);
             return Err(syscall::Error::new(EAGAIN));
@@ -923,6 +933,10 @@ impl<const N: usize> Xhci<N> {
         let (data, state, speed, flags) = {
             let port = &self.ports.lock().unwrap()[port_id.root_hub_port_index()];
             (port.read(), port.state(), port.speed(), port.flags())
+        };
+        let speed = match speed_override {
+            Some(child_speed) if port_id.route_string != 0 => child_speed,
+            _ => speed,
         };
 
         info!(
@@ -1221,8 +1235,15 @@ impl<const N: usize> Xhci<N> {
                     //TODO: determine device speed (speed is not accurate as it comes from the port)
                     // 2. the device is superspeed and connected through a higher rank hub
                     //TODO: determine device speed (speed is not accurate as it comes from the port)
-                    // For now, this is just set to true to force things to work
-                    needs_parent_info = true;
+                    // Per xHCI 6.2.2 these fields describe the transaction
+                    // translator: only set them for a low/full-speed device
+                    // behind a high-speed hub (as Linux does). They were set
+                    // for every hub child, and on the SP3 the controller never
+                    // completed Address Device for a SuperSpeed device behind a
+                    // SuperSpeed hub, stalling every later command.
+                    needs_parent_info = (protocol_speed.is_lowspeed()
+                        || protocol_speed.is_fullspeed())
+                        && parent_state.protocol_speed.is_highspeed();
                     if needs_parent_info {
                         parent_hub_slot_id = parent_state.slot;
                         parent_port_num = port_num;

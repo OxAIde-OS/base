@@ -588,6 +588,21 @@ impl<const N: usize> Xhci<N> {
     ///
     /// # Locking
     /// This function will lock `Xhci::cmd` and `Xhci::dbs`.
+    /// Set Command Abort (CRCR.CA) if the command ring is running (xHCI
+    /// 4.6.1.2). The running command completes with Command Aborted and the
+    /// ring stops with a Command Ring Stopped event.
+    fn abort_command_ring(&self) {
+        let mut op = self.op.lock().unwrap();
+        const CRCR_CA: u32 = 1 << 2;
+        const CRCR_CRR: u32 = 1 << 3;
+        if op.crcr_low.read() & CRCR_CRR != 0 {
+            // While the ring runs, writes ignore everything but CS and CA.
+            op.crcr_low.write(CRCR_CA);
+        } else {
+            warn!("command ring not running; nothing to abort");
+        }
+    }
+
     pub async fn execute_command<F: FnOnce(&mut Trb, bool)>(&self, f: F) -> (Trb, Trb) {
         //TODO: find out why this bit is set earlier!
         if self.interrupt_is_pending(0) {
@@ -615,7 +630,24 @@ impl<const N: usize> Xhci<N> {
             )
         };
 
-        let trbs = next_event.await;
+        // A command the controller never completes would block every later
+        // command (seen on the SP3: Address Device behind a SuperSpeed hub,
+        // then every Enable Slot). Like Linux, abort it after 5 s.
+        let trbs = match with_deadline(next_event, std::time::Duration::from_secs(5)).await {
+            Ok(trbs) => trbs,
+            Err(next_event) => {
+                warn!("xHC command did not complete in 5 s, aborting it");
+                self.abort_command_ring();
+                let trbs = next_event.await;
+                // The ring stops after an abort; restart it for queued commands.
+                self.dbs.lock().unwrap()[0].write(0);
+                warn!(
+                    "aborted command finished with completion code {}",
+                    trbs.event_trb.completion_code()
+                );
+                trbs
+            }
+        };
         let event_trb = trbs.event_trb;
         let command_trb = trbs.src_trb.expect("Command completion event TRBs shall always have a valid pointer to a valid source command TRB");
 
@@ -2440,7 +2472,8 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                     Ok(buf.len())
                 }
                 Op::Attach(port_num) => {
-                    block_on(self.attach_device(port_num))?;
+                    let speed = buf.first().copied().filter(|&s| (1..=15).contains(&s));
+                    block_on(self.attach_device_with_speed(port_num, speed))?;
                     Ok(buf.len())
                 }
                 Op::Detach(port_num) => {
@@ -2469,8 +2502,8 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                 Ok(buf.len())
             }
             &mut Handle::AttachDevice(port_num) => {
-                //TODO: accept some arguments in buffer?
-                block_on(self.attach_device(port_num))?;
+                let speed = buf.first().copied().filter(|&s| (1..=15).contains(&s));
+                block_on(self.attach_device_with_speed(port_num, speed))?;
                 Ok(buf.len())
             }
             &mut Handle::DetachDevice(port_num) => {
@@ -2991,5 +3024,79 @@ where
         a / b + T::from(1u8)
     } else {
         a / b
+    }
+}
+
+
+/// Await `fut` for at most `timeout`; on expiry, give the future back so the
+/// caller can keep waiting after recovery. The executor only re-polls when
+/// woken, so a helper thread wakes it at the deadline.
+async fn with_deadline<F: std::future::Future>(
+    fut: F,
+    timeout: std::time::Duration,
+) -> std::result::Result<F::Output, std::pin::Pin<Box<F>>> {
+    struct Deadline<F: std::future::Future> {
+        fut: Option<std::pin::Pin<Box<F>>>,
+        deadline: std::time::Instant,
+        timer_started: bool,
+    }
+    impl<F: std::future::Future> std::future::Future for Deadline<F> {
+        type Output = std::result::Result<F::Output, std::pin::Pin<Box<F>>>;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let this = &mut *self;
+            if let std::task::Poll::Ready(out) = this.fut.as_mut().unwrap().as_mut().poll(cx) {
+                return std::task::Poll::Ready(Ok(out));
+            }
+            if std::time::Instant::now() >= this.deadline {
+                return std::task::Poll::Ready(Err(this.fut.take().unwrap()));
+            }
+            if !this.timer_started {
+                this.timer_started = true;
+                register_deadline_wake(this.deadline, cx.waker().clone());
+            }
+            std::task::Poll::Pending
+        }
+    }
+    Deadline {
+        fut: Some(Box::pin(fut)),
+        deadline: std::time::Instant::now() + timeout,
+        timer_started: false,
+    }
+    .await
+}
+
+/// One shared timer thread for `with_deadline`, started on first use.
+/// (A thread per command, created while xhcid forks driver processes,
+/// coincided with usbhidd crashing at startup.)
+fn register_deadline_wake(deadline: std::time::Instant, waker: std::task::Waker) {
+    use std::sync::{Mutex, OnceLock};
+    static PENDING: OnceLock<Mutex<Vec<(std::time::Instant, std::task::Waker)>>> = OnceLock::new();
+    let mut started = false;
+    let pending = PENDING.get_or_init(|| {
+        started = true;
+        Mutex::new(Vec::new())
+    });
+    pending.lock().unwrap().push((deadline, waker));
+    if started {
+        std::thread::Builder::new()
+            .name("xhcid-deadlines".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let now = std::time::Instant::now();
+                let due: Vec<_> = {
+                    let mut list = pending.lock().unwrap();
+                    let (due, rest): (Vec<_>, Vec<_>) =
+                        list.drain(..).partition(|(d, _)| *d <= now);
+                    *list = rest;
+                    due
+                };
+                for (_, waker) in due {
+                    waker.wake();
+                }
+            })
+            .expect("xhcid: failed to start deadline thread");
     }
 }
