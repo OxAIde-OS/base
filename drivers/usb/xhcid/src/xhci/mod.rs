@@ -18,7 +18,7 @@ use std::{process, slice, thread};
 
 use chashmap::CHashMap;
 use common::dma::Dma;
-use common::io::Io;
+use common::io::{Io, Mmio};
 use common::timeout::Timeout;
 use crossbeam_channel::{Receiver, Sender};
 use log::{debug, error, info, trace, warn};
@@ -375,6 +375,69 @@ impl EndpointState {
 }
 
 impl<const N: usize> Xhci<N> {
+    /// Take the controller from the firmware (xHCI 1.2 section 4.22.1, USB
+    /// Legacy Support capability), as FreeBSD's xhci_pci_take_controller and
+    /// Linux's quirk_usb_handoff_xhci do. Must run before the controller is
+    /// halted, reset or its ports rerouted.
+    ///
+    /// Firmware that supports USB keyboards before the OS (the Surface Pro 3
+    /// Type Cover works in UEFI) owns the xHC and handles its events in SMM.
+    /// Resetting the xHC without this handoff left the firmware's SMI handler
+    /// running, and the machine froze right after xhcid started.
+    pub fn bios_handoff(address: usize) {
+        let cap = unsafe { &*(address as *const CapabilityRegs) };
+        let xecp = cap.ext_caps_ptr_in_dwords() as usize;
+        if xecp == 0 {
+            info!("BIOS handoff: no extended capabilities");
+            return;
+        }
+        let iter = unsafe { ExtendedCapabilitiesIter::new((address as *const u8).add(xecp << 2)) };
+        for (ptr, id) in iter {
+            if id != CapabilityId::UsbLegacySupport as u8 {
+                continue;
+            }
+            let legsup = unsafe { &mut *ptr.cast::<Mmio<u32>>().as_ptr() };
+            let ctlsts = unsafe { &mut *ptr.cast::<Mmio<u32>>().as_ptr().add(1) };
+            const BIOS_OWNED: u32 = 1 << 16;
+            const OS_OWNED: u32 = 1 << 24;
+            let before = legsup.read();
+            let ctl_before = ctlsts.read();
+            info!(
+                "BIOS handoff: USBLEGSUP {:08X} USBLEGCTLSTS {:08X}",
+                before, ctl_before
+            );
+            if before & BIOS_OWNED != 0 {
+                legsup.write(before | OS_OWNED);
+                let start = std::time::Instant::now();
+                while legsup.read() & BIOS_OWNED != 0
+                    && start.elapsed() < std::time::Duration::from_secs(5)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if legsup.read() & BIOS_OWNED != 0 {
+                    // Linux does the same: take it anyway.
+                    warn!("BIOS handoff: firmware did not release the xHC in 5 s, forcing");
+                    legsup.write((legsup.read() & !BIOS_OWNED) | OS_OWNED);
+                } else {
+                    info!("BIOS handoff: firmware released the xHC after {:?}", start.elapsed());
+                }
+            } else {
+                legsup.write(before | OS_OWNED);
+            }
+            // Disable all SMI sources (enables in bits 0, 4, 13, 14, 15) and
+            // clear the RW1C SMI status bits 29-31.
+            let ctl = ctlsts.read();
+            ctlsts.write((ctl & !0x0000_E011) | 0xE000_0000);
+            info!(
+                "BIOS handoff: done, USBLEGSUP {:08X} USBLEGCTLSTS {:08X}",
+                legsup.read(),
+                ctlsts.read()
+            );
+            return;
+        }
+        info!("BIOS handoff: no USB Legacy Support capability");
+    }
+
     pub fn new(
         scheme_name: String,
         address: usize,

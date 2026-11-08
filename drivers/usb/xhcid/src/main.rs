@@ -91,13 +91,16 @@ fn daemon_with_context_size<const N: usize>(
 
     log::debug!("XHCI PCI CONFIG: {:?}", pci_config);
 
-    // Must happen before controller init so USB2 devices appear on this HC.
-    intel_quirks::route_all_ports_to_xhci(&mut pcid_handle);
-
     let address = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable) }
         .ptr
         .as_ptr()
         .expose_provenance();
+
+    // Take the controller from the firmware before touching it.
+    Xhci::<N>::bios_handoff(address);
+
+    // Must happen before controller init so USB2 devices appear on this HC.
+    intel_quirks::route_all_ports_to_xhci(&mut pcid_handle);
 
     let (irq_file, interrupt_method) = get_int_method(&mut pcid_handle);
 
