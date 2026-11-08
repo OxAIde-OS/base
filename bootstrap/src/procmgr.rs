@@ -2350,14 +2350,21 @@ impl<'a> ProcScheme<'a> {
             FullQ,
             Invalid,
         }
-        let (caller_euid, caller_ruid) = {
+        let (caller_euid, caller_ruid, caller_ppid) = {
             let caller = self
                 .processes
                 .get(&caller_pid)
                 .ok_or(Error::new(ESRCH))?
                 .borrow();
-            (caller.euid, caller.ruid)
+            (caller.euid, caller.ruid, caller.ppid)
         };
+        // The SIGCHLD procmgr sends on a child's behalf when it exits isn't a
+        // kill() and has no permission check on Unix. With one, a child
+        // running as another user (sshd's unprivileged auth/session helpers,
+        // anything after setuid) couldn't notify its root parent: "failed to
+        // send SIGCHLD to parent ... Operation not permitted", and sshd hung
+        // after authentication waiting for its child.
+        let exit_notification = usize::from(signal) == SIGCHLD as usize && caller_ppid == target_pid;
 
         let result = (|| {
             // XXX: It's not currently possible for procmgr to know what thread called, so the
@@ -2369,7 +2376,8 @@ impl<'a> ProcScheme<'a> {
             let mut target_proc_guard = target_proc_rc.borrow_mut();
             let mut target_proc = &mut *target_proc_guard;
 
-            if caller_euid != 0
+            if !exit_notification
+                && caller_euid != 0
                 && caller_euid != target_proc.ruid
                 && caller_ruid != target_proc.ruid
             {
