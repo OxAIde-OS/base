@@ -569,9 +569,11 @@ impl<const N: usize> Xhci<N> {
             cmd: Mutex::new(cmd),
             primary_event_ring: Mutex::new(EventRing::new::<N>(cap.ac64())?),
             drivers_config,
-            handles: CHashMap::new(),
+            // Pre-sized so inserts never resize (a resize waits for every
+            // outstanding guard, stalling all opens behind one slow holder).
+            handles: CHashMap::with_capacity(4096),
             next_handle: AtomicUsize::new(0),
-            port_states: CHashMap::new(),
+            port_states: CHashMap::with_capacity(256),
             drivers: CHashMap::new(),
             scheme_name,
 
