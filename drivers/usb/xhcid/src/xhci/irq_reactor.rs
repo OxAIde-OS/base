@@ -338,7 +338,7 @@ impl<const N: usize> IrqReactor<N> {
                 root_hub_port_num,
                 route_string: 0,
             };
-            trace!("Received Port Status Change Request on port {}", port_id);
+            info!("Port status change event on port {}", port_id);
             self.device_enumerator_sender
                 .send(DeviceEnumerationRequest { port_id })
                 .unwrap_or_else(|_| {
