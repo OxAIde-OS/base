@@ -1333,8 +1333,20 @@ impl<const N: usize> Xhci<N> {
 
         if let Some(interface_num) = req.interface_desc {
             if let Some(alternate_setting) = req.alternate_setting {
-                self.set_interface(port, interface_num, alternate_setting)
-                    .await?;
+                match self.set_interface(port, interface_num, alternate_setting).await {
+                    Ok(()) => {}
+                    // Devices with a single alternate setting may STALL
+                    // SET_INTERFACE (USB 2.0 9.4.10); Linux ignores that for
+                    // the default setting. A Genius keyboard on the SP3 did,
+                    // and both its HID drivers failed to configure.
+                    Err(err) if alternate_setting == 0 => {
+                        warn!(
+                            "port {}: SET_INTERFACE {} alt 0 rejected ({}), continuing",
+                            port, interface_num, err
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
 
