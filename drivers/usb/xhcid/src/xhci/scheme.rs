@@ -1535,11 +1535,19 @@ impl<const N: usize> Xhci<N> {
         Ok((event.completion_code(), bytes_transferred, dma_buf))
     }
     pub async fn get_desc(&self, port_id: PortId, slot: u8) -> Result<DevDesc> {
-        let ports = self.ports.lock().unwrap();
-        let port = ports
-            .get(port_id.root_hub_port_index())
-            .ok_or(Error::new(ENOENT))?;
-        if !port.flags().contains(port::PortFlags::CCS) {
+        // Check the port, then release the `ports` lock before awaiting. It
+        // used to be held across the descriptor fetches: when a port status
+        // change arrived meanwhile, the IRQ reactor blocked on `ports`, the
+        // fetch could never complete, and all of USB deadlocked (SP3: a hub
+        // child's attach vs. the Type Cover's port change, ~1 s into boot).
+        let connected = {
+            let ports = self.ports.lock().unwrap();
+            let port = ports
+                .get(port_id.root_hub_port_index())
+                .ok_or(Error::new(ENOENT))?;
+            port.flags().contains(port::PortFlags::CCS)
+        };
+        if !connected {
             return Err(Error::new(ENOENT));
         }
 
