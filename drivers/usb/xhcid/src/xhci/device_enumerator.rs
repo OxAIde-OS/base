@@ -152,7 +152,7 @@ impl<const N: usize> DeviceEnumerator<N> {
                     }
                 }
             } else {
-                debug!(
+                info!(
                     "Device Enumerator received Detach request on port {} which is in state {}",
                     port_id,
                     self.hci.get_pls(port_id)
