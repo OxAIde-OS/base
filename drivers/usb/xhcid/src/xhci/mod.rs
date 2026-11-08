@@ -926,7 +926,7 @@ impl<const N: usize> Xhci<N> {
         speed_override: Option<u8>,
     ) -> syscall::Result<()> {
         if self.port_states.contains_key(&port_id) {
-            info!("Already contains port {}", port_id);
+            debug!("Already contains port {}", port_id);
             return Err(syscall::Error::new(EAGAIN));
         }
 
@@ -953,8 +953,8 @@ impl<const N: usize> Xhci<N> {
                 }
             };
 
-            info!("Slot type: {}", slot_ty);
-            info!("Enabling slot.");
+            debug!("Slot type: {}", slot_ty);
+            debug!("Enabling slot.");
             let slot = match self.enable_port_slot(slot_ty).await {
                 Ok(ok) => ok,
                 Err(err) => {
@@ -963,7 +963,7 @@ impl<const N: usize> Xhci<N> {
                 }
             };
 
-            info!("Enabled port {}, which the xHC mapped to {}", port_id, slot);
+            debug!("Enabled port {}, which the xHC mapped to {}", port_id, slot);
 
             //TODO: get correct speed for child devices
             let protocol_speed = self
@@ -972,7 +972,7 @@ impl<const N: usize> Xhci<N> {
 
             let mut input = unsafe { self.alloc_dma_zeroed::<InputContext<N>>()? };
 
-            info!("Attempting to address the device");
+            debug!("Attempting to address the device");
             let mut ring = match self
                 .address_device(&mut input, port_id, slot_ty, slot, protocol_speed, speed)
                 .await
@@ -984,7 +984,7 @@ impl<const N: usize> Xhci<N> {
                 }
             };
 
-            info!("Addressed device");
+            debug!("Addressed device");
 
             // TODO: Should the descriptors be cached in PortState, or refetched?
 
@@ -1004,7 +1004,7 @@ impl<const N: usize> Xhci<N> {
                 .collect::<BTreeMap<_, _>>(),
             };
             self.port_states.insert(port_id, port_state);
-            info!("Got port states!");
+            debug!("Got port states!");
 
             // Ensure correct packet size is used
             let dev_desc_8_byte = self.fetch_dev_desc_8_byte(port_id, slot).await?;
@@ -1031,11 +1031,11 @@ impl<const N: usize> Xhci<N> {
                 }
             }
 
-            info!("Got the 8 byte dev descriptor: {:X?}", dev_desc_8_byte);
+            debug!("Got the 8 byte dev descriptor: {:X?}", dev_desc_8_byte);
 
             let dev_desc = match self.get_desc(port_id, slot).await {
                 Ok(ok) => {
-                    info!("Got the full device descriptor!");
+                    debug!("Got the full device descriptor!");
                     ok
                 }
                 Err(err) => {
@@ -1048,7 +1048,7 @@ impl<const N: usize> Xhci<N> {
             };
             self.port_states.get_mut(&port_id).unwrap().dev_desc = Some(dev_desc);
 
-            info!("Got the port states again!");
+            debug!("Got the port states again!");
             {
                 let (input_context, dev_desc) = {
                     let port_state = self.port_states.get(&port_id).unwrap();
@@ -1058,13 +1058,13 @@ impl<const N: usize> Xhci<N> {
                     )
                 };
                 let mut input = input_context.lock().unwrap();
-                info!("Got the input context!");
+                debug!("Got the input context!");
 
                 self.update_default_control_pipe(&mut *input, slot, &dev_desc)
                     .await?;
             }
 
-            info!("Updated the default control pipe");
+            debug!("Updated the default control pipe");
 
             match self.spawn_drivers(port_id) {
                 Ok(()) => (),
@@ -1082,10 +1082,10 @@ impl<const N: usize> Xhci<N> {
     pub async fn detach_device(&self, port_id: PortId) -> Result<bool> {
         if let Some(children) = self.drivers.remove(&port_id) {
             for mut child in children {
-                info!("killing driver process {} for port {}", child.id(), port_id);
+                debug!("killing driver process {} for port {}", child.id(), port_id);
                 match child.kill() {
                     Ok(()) => {
-                        info!("killed driver process {} for port {}", child.id(), port_id);
+                        debug!("killed driver process {} for port {}", child.id(), port_id);
                         match child.try_wait() {
                             Ok(status_opt) => match status_opt {
                                 Some(status) => {
@@ -1248,7 +1248,7 @@ impl<const N: usize> Xhci<N> {
                         parent_hub_slot_id = parent_state.slot;
                         parent_port_num = port_num;
                     }
-                    info!(
+                    debug!(
                         "port {} parent_hub_slot_id {} parent_port_num {}",
                         port, parent_hub_slot_id, parent_port_num
                     );
