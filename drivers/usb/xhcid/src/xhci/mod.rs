@@ -318,6 +318,12 @@ pub struct Xhci<const N: usize> {
     device_enumerator: Mutex<Option<thread::JoinHandle<()>>>,
     device_enumerator_sender: Sender<DeviceEnumerationRequest>,
     device_enumerator_receiver: Receiver<DeviceEnumerationRequest>,
+    /// One control transfer per device at a time. Drivers for different
+    /// interfaces of one device (keyboard + media keys) share its control
+    /// endpoint; recovering from a STALL moves the ring's dequeue pointer to
+    /// the enqueue pointer, which would silently drop a request another
+    /// driver had queued behind the failed one.
+    pub(crate) control_locks: Mutex<std::collections::HashMap<PortId, Arc<Mutex<()>>>>,
 }
 
 unsafe impl<const N: usize> Send for Xhci<N> {}
@@ -578,6 +584,7 @@ impl<const N: usize> Xhci<N> {
             device_enumerator: Mutex::new(None),
             device_enumerator_sender,
             device_enumerator_receiver,
+            control_locks: Mutex::new(std::collections::HashMap::new()),
         };
 
         xhci.init(max_slots)?;

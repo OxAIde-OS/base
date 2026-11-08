@@ -427,6 +427,14 @@ fn main() -> Result<()> {
     let mut last_mouse_pos = (0, 0);
     let mut last_buttons = [false, false, false];
     let mut gamepad_state = HashMap::new();
+    // Diagnostics (SP3 Type Cover gave no input): log the first reports.
+    let mut reports_seen: u32 = 0;
+    let mut last_report = vec![0u8; report_len];
+    log::info!(
+        "reading reports: {} bytes per read, {} input report kinds",
+        report_len,
+        handler.descriptor.input_reports().len()
+    );
     loop {
         //TODO: get frequency from device
         //TODO: use sleeps when accuracy is better: thread::sleep(time::Duration::from_millis(10));
@@ -458,10 +466,24 @@ fn main() -> Result<()> {
         let mut mouse_dy = 0i32;
         let mut scroll_y = 0i32;
         let mut buttons = last_buttons;
-        for event in handler
-            .handle(&report_buffer)
-            .expect("failed to parse report")
-        {
+        let events: Vec<_> = match handler.handle(&report_buffer) {
+            Ok(events) => events.collect(),
+            Err(err) => {
+                log::warn!("failed to parse report {:02X?}: {:?}", &report_buffer[..report_buffer.len().min(16)], err);
+                continue;
+            }
+        };
+        if reports_seen < 32 && report_buffer != last_report {
+            reports_seen += 1;
+            last_report.copy_from_slice(&report_buffer);
+            log::info!(
+                "changed report #{}: {:02X?} -> {} events",
+                reports_seen,
+                &report_buffer[..report_buffer.len().min(20)],
+                events.len()
+            );
+        }
+        for event in events {
             let field_key = (event.report_id, event.field_id);
             if digitizer_map.is_secondary(&field_key) {
                 // Orbital has no multitouch; follow the first finger only.

@@ -400,7 +400,9 @@ impl str::FromStr for PortId {
 }
 
 pub struct XhciClientHandle {
-    fd: libredox::Fd,
+    // Opened on first use: the port directory only exists once a device is
+    // attached, and a hub driver holds handles for its empty ports.
+    fd: std::sync::OnceLock<libredox::Fd>,
     scheme: String,
     port: PortId,
 }
@@ -539,12 +541,37 @@ impl DeviceReqData<'_> {
 
 impl XhciClientHandle {
     pub fn new(scheme: String, port: PortId) -> result::Result<Self, XhciClientHandleError> {
-        let path = format!("/scheme/{}/port{}", scheme, port);
+        // Don't open the port directory yet (see the field comment): usbhubd
+        // creates handles for every downstream port, and failing here with
+        // ENOENT panicked usbhubd on any hub with an empty port (SP3).
+        Ok(Self {
+            fd: std::sync::OnceLock::new(),
+            scheme,
+            port,
+        })
+    }
+    fn dir(&self) -> result::Result<&libredox::Fd, XhciClientHandleError> {
+        if let Some(fd) = self.fd.get() {
+            return Ok(fd);
+        }
+        let path = format!("/scheme/{}/port{}", self.scheme, self.port);
         let fd = libredox::Fd::open(&path, libredox::flag::O_DIRECTORY, 0)?;
-        Ok(Self { fd, scheme, port })
+        // Another thread may have raced us; either fd is fine.
+        let _ = self.fd.set(fd);
+        Ok(self.fd.get().expect("set above"))
+    }
+    /// Open a per-port file by full path, which works before the port
+    /// directory exists (attach/detach on a hub's downstream port).
+    fn open_port_file(
+        &self,
+        name: &str,
+        flags: i32,
+    ) -> result::Result<libredox::Fd, XhciClientHandleError> {
+        let path = format!("/scheme/{}/port{}/{}", self.scheme, self.port, name);
+        Ok(libredox::Fd::open(&path, flags, 0)?)
     }
     fn read(&self, path: &str) -> result::Result<Vec<u8>, XhciClientHandleError> {
-        let target_fd = self.fd.openat(path, libredox::flag::O_RDONLY, 0)?;
+        let target_fd = self.dir()?.openat(path, libredox::flag::O_RDONLY, 0)?;
         let stat = target_fd.stat()?;
         let mut buf: Vec<u8> = vec![0u8; stat.st_size as usize];
         let count = target_fd.read(&mut buf)?;
@@ -556,12 +583,12 @@ impl XhciClientHandle {
         Ok(String::from_utf8(buf)?)
     }
     pub fn attach(&self) -> result::Result<(), XhciClientHandleError> {
-        let file = self.fd.openat("attach", libredox::flag::O_WRONLY, 0)?;
+        let file = self.open_port_file("attach", libredox::flag::O_WRONLY)?;
         let _bytes_written = file.write(&[])?;
         Ok(())
     }
     pub fn detach(&self) -> result::Result<(), XhciClientHandleError> {
-        let file = self.fd.openat("detach", libredox::flag::O_WRONLY, 0)?;
+        let file = self.open_port_file("detach", libredox::flag::O_WRONLY)?;
         let _bytes_written = file.write(&[])?;
         Ok(())
     }
@@ -574,7 +601,7 @@ impl XhciClientHandle {
         req: &ConfigureEndpointsReq,
     ) -> result::Result<(), XhciClientHandleError> {
         let json = serde_json::to_vec(req)?;
-        let file = self.fd.openat("configure", libredox::flag::O_WRONLY, 0)?;
+        let file = self.dir()?.openat("configure", libredox::flag::O_WRONLY, 0)?;
         let json_bytes_written = file.write(&json)?;
         if json_bytes_written != json.len() {
             return Err(XhciClientHandleError::InvalidResponse(Invalid(
@@ -589,12 +616,12 @@ impl XhciClientHandle {
     }
     pub fn open_endpoint_ctl(&self, num: u8) -> result::Result<File, XhciClientHandleError> {
         let path = format!("endpoints/{}/ctl", num);
-        let fd = self.fd.openat(&path, libredox::flag::O_RDWR, 0)?;
+        let fd = self.dir()?.openat(&path, libredox::flag::O_RDWR, 0)?;
         Ok(unsafe { File::from_raw_fd(fd.into_raw() as RawFd) })
     }
     pub fn open_endpoint_data(&self, num: u8) -> result::Result<File, XhciClientHandleError> {
         let path = format!("endpoints/{}/data", num);
-        let fd = self.fd.openat(&path, libredox::flag::O_RDWR, 0)?;
+        let fd = self.dir()?.openat(&path, libredox::flag::O_RDWR, 0)?;
         Ok(unsafe { File::from_raw_fd(fd.into_raw() as RawFd) })
     }
     pub fn open_endpoint(&self, num: u8) -> result::Result<XhciEndpHandle, XhciClientHandleError> {
@@ -627,7 +654,7 @@ impl XhciClientHandle {
         };
         let json = serde_json::to_vec(&req)?;
 
-        let file = self.fd.openat("request", libredox::flag::O_RDWR, 0)?;
+        let file = self.dir()?.openat("request", libredox::flag::O_RDWR, 0)?;
 
         let json_bytes_written = file.write(&json)?;
         if json_bytes_written != json.len() {

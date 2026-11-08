@@ -638,6 +638,19 @@ impl<const N: usize> Xhci<N> {
     where
         D: FnMut(&mut Trb, bool) -> ControlFlow,
     {
+        // Serialize control transfers per device (see Xhci::control_locks).
+        // Held across the awaits below; block_on runs each request on its
+        // own worker thread, so this only blocks other requests to the same
+        // device.
+        let control_lock = std::sync::Arc::clone(
+            self.control_locks
+                .lock()
+                .unwrap()
+                .entry(port_num)
+                .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(()))),
+        );
+        let _control_guard = control_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         let future = {
             let mut port_state = self.port_state_mut(port_num)?;
             let slot = port_state.slot;
@@ -687,11 +700,62 @@ impl<const N: usize> Xhci<N> {
         let event_trb = trbs.event_trb;
         let status_trb = trbs.src_trb.ok_or(Error::new(EIO))?;
 
+        if event_trb.completion_code() == TrbCompletionCode::Stall as u8 {
+            // A STALLed control request (e.g. SET_IDLE, which many HID
+            // devices reject) halts the default control endpoint. Until it is
+            // reset, every later control request on the device hangs: the
+            // SP3 Type Cover and a USB keyboard stopped right after "failed
+            // to set idle". Recover, then report the request as failed.
+            log::warn!("{} {}: STALL, resetting default control endpoint", name, port_num);
+            if let Err(err) = self.recover_halted_ep0(port_num).await {
+                log::error!("port {}: control endpoint recovery failed: {}", port_num, err);
+            }
+            return Err(Error::new(EIO));
+        }
         handle_transfer_event_trb("CONTROL_TRANSFER", &event_trb, &status_trb)?;
 
         //self.event_handler_finished();
 
         Ok(event_trb)
+    }
+
+    /// Reset a halted default control endpoint (DCI 1) and move its dequeue
+    /// pointer past the failed TD (xHCI 1.2 section 4.6.8).
+    async fn recover_halted_ep0(&self, port_num: PortId) -> Result<()> {
+        const EP0_DCI: u8 = 1;
+        let slot = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?.slot;
+
+        let (event_trb, command_trb) = self
+            .execute_command(|trb, cycle| {
+                trb.reset_endpoint(slot, EP0_DCI, false, cycle);
+            })
+            .await;
+        handle_event_trb("RESET_ENDPOINT", &event_trb, &command_trb)?;
+
+        let deque_ptr_and_cycle = {
+            let mut port_state = self.port_state_mut(port_num)?;
+            let endpoint_state = port_state
+                .endpoint_states
+                .get_mut(&EndpNum::new(0))
+                .ok_or(Error::new(EIO))?;
+            endpoint_state.ring().ok_or(Error::new(EIO))?.register()
+        };
+
+        let (event_trb, command_trb) = self
+            .execute_command(|trb, cycle| {
+                trb.set_tr_deque_ptr(
+                    deque_ptr_and_cycle,
+                    cycle,
+                    StreamContextType::PrimaryRing,
+                    0,
+                    EP0_DCI,
+                    slot,
+                )
+            })
+            .await;
+        handle_event_trb("SET_TR_DEQUEUE_PTR", &event_trb, &command_trb)?;
+        log::info!("port {}: default control endpoint recovered", port_num);
+        Ok(())
     }
     /// NOTE: There has to be AT LEAST one successful invocation of `d`, that actually updates the
     /// TRB (it could be a NO-OP in the worst case).

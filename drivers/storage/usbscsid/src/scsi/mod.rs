@@ -157,6 +157,12 @@ impl Scsi {
                     eprintln!("usbscsid: unit attention (asc {:#x}), retrying MODE SENSE", sense.add_sense_code);
                     continue;
                 }
+                if sense.b & 0x0F == 2 && sense.add_sense_code == 0x3A {
+                    // NOT READY, MEDIUM NOT PRESENT: an empty card reader
+                    // (the SP3's SD slot). TODO: poll for media insertion.
+                    eprintln!("usbscsid: no medium present (empty card reader?), exiting");
+                    std::process::exit(0);
+                }
                 panic!("{:?}", sense);
             }
             break;
