@@ -738,9 +738,11 @@ impl Future for EventTrbFuture {
                         .expect("IRQ reactor thread unexpectedly stopped");
 
                     // Doorbell must be rung after sending state
+                    crate::req_track::set_stage("future: state sent, ringing doorbell");
                     if let Some(doorbell) = doorbell_opt.take() {
                         doorbell.ring();
                     }
+                    crate::req_track::set_stage("future: doorbell rung, pending");
                     return task::Poll::Pending;
                 }
             },

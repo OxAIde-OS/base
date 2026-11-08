@@ -1517,6 +1517,33 @@ impl<const N: usize> Xhci<N> {
 
         Ok(())
     }
+    /// Diagnostics: the controller's view of a slot and its control endpoint.
+    pub fn dump_slot_ep0(&self, slot: u8) -> String {
+        let Some(ctx) = self.dev_ctx.contexts.get(slot as usize) else {
+            return format!("no device context for slot {}", slot);
+        };
+        let slot_d = ctx.slot.d.read();
+        let state = ctx.endpoints[0].a.read() & 0x7;
+        let deq = (u64::from(ctx.endpoints[0].trh.read()) << 32)
+            | u64::from(ctx.endpoints[0].trl.read());
+        let state_name = match state {
+            0 => "disabled",
+            1 => "running",
+            2 => "halted",
+            3 => "stopped",
+            4 => "error",
+            _ => "reserved",
+        };
+        format!(
+            "slot state {} addr {}, EP0 {} ({}) dequeue {:#x} DCS {}",
+            slot_d >> 27,
+            slot_d & 0xFF,
+            state,
+            state_name,
+            deq & !0xF,
+            deq & 1
+        )
+    }
     pub fn capabilities_iter(&self) -> ExtendedCapabilitiesIter {
         unsafe {
             ExtendedCapabilitiesIter::new(

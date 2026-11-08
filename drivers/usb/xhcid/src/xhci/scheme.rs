@@ -681,7 +681,9 @@ impl<const N: usize> Xhci<N> {
                 .entry(port_num)
                 .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(()))),
         );
+        crate::req_track::set_stage("control: waiting for per-device lock");
         let _control_guard = control_lock.lock().unwrap_or_else(|e| e.into_inner());
+        crate::req_track::set_stage("control: building TRBs");
 
         let future = {
             let mut port_state = self.port_state_mut(port_num)?;
@@ -719,6 +721,14 @@ impl<const N: usize> Xhci<N> {
             let ent = false;
             cmd.status(interrupter, input, ioc, ch, ent, cycle);
 
+            {
+                let base = ring.trbs.physical() as u64;
+                crate::req_track::set_ctl_info(
+                    slot,
+                    base + first_index as u64 * 16,
+                    base + last_index as u64 * 16,
+                );
+            }
             self.next_transfer_event_trb(
                 RingId::default_control_pipe(port_num),
                 ring,
@@ -728,7 +738,9 @@ impl<const N: usize> Xhci<N> {
             )
         };
 
+        crate::req_track::set_stage("control: submitted, waiting for completion event");
         let trbs = future.await;
+        crate::req_track::set_stage("control: completed");
         let event_trb = trbs.event_trb;
         let status_trb = trbs.src_trb.ok_or(Error::new(EIO))?;
 
@@ -2262,6 +2274,7 @@ impl<const N: usize> Xhci<N> {
 
 impl<const N: usize> SchemeSync for &Xhci<N> {
     fn scheme_root(&mut self) -> Result<usize> {
+        let _t = crate::req_track::Track::start("scheme_root".into());
         let fd = self.next_handle.fetch_add(1, atomic::Ordering::Relaxed);
         self.handles.insert(fd, Handle::SchemeRoot);
         Ok(fd)
@@ -2274,6 +2287,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
+        let _t = crate::req_track::Track::start(format!("openat dirfd {} {:?}", dirfd, path_str));
         let full_path = match *self.handles.get(&dirfd).ok_or(Error::new(EBADF))? {
             Handle::SchemeRoot => path_str.trim_start_matches('/').to_string(),
             Handle::Port(port_num, _) => {
@@ -2286,6 +2300,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
             }
             _ => return Err(Error::new(EACCES)),
         };
+        _t.stage("dirfd resolved, dispatching");
         if ctx.uid != 0 {
             return Err(Error::new(EACCES));
         }
@@ -2341,6 +2356,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
     }
 
     fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
+        let _t = crate::req_track::Track::start(format!("fstat fd {}", id));
         let guard = self.handles.get(&id).ok_or(Error::new(EBADF))?;
 
         stat.st_mode = match (&*guard).get_handle_type() {
@@ -2382,7 +2398,9 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         _ctx: &CallerCtx,
     ) -> Result<usize> {
         let offset = offset as usize;
+        let _t = crate::req_track::Track::start(format!("read fd {} len {}", fd, buf.len()));
         let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+        _t.stage("got handle");
         // Never hold a handles (CHashMap) guard across a blocking transfer: an
         // interrupt/bulk IN read can wait indefinitely (idle keyboard, idle
         // NIC), and the guard would block every handle sharing its bucket and
@@ -2395,6 +2413,9 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         };
         if let Some((port_num, endp_num)) = data_ep {
             drop(guard);
+            // Waiting for device data (HID reports, hub status, NIC RX) is
+            // expected to block indefinitely; don't report it.
+            _t.stage(crate::req_track::EXPECTED_WAIT);
             return block_on(self.on_read_endp_data(port_num, endp_num, buf));
         }
         trace!(
@@ -2466,7 +2487,9 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
+        let _t = crate::req_track::Track::start(format!("write fd {} len {}", fd, buf.len()));
         let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+        _t.stage("got handle");
         // As in read(): run every blocking operation with the handles guard
         // released.
         enum Op {
@@ -2550,6 +2573,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
     }
 
     fn on_close(&mut self, fd: usize) {
+        let _t = crate::req_track::Track::start(format!("close fd {}", fd));
         self.handles.remove(&fd);
     }
 }

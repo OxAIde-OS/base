@@ -44,6 +44,7 @@ use crate::xhci::{InterruptMethod, Xhci};
 pub mod driver_interface;
 
 mod executor;
+mod req_track;
 mod intel_quirks;
 mod usb;
 mod xhci;
@@ -117,6 +118,11 @@ fn daemon_with_context_size<const N: usize>(
         .expect("xhcid: failed to regsiter scheme to namespace");
 
     daemon.ready();
+    {
+        let hci = Arc::clone(&hci);
+        req_track::set_dump(Box::new(move |slot| hci.dump_slot_ep0(slot)));
+    }
+    req_track::start_monitor();
     log::info!("controller initialized, starting event reactor and device enumerator");
 
     xhci::start_irq_reactor(&hci, irq_file);
