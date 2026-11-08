@@ -125,7 +125,20 @@ impl<const N: usize> DeviceEnumerator<N> {
                     }
                 }
 
-                let result = crate::executor::block_on(self.hci.attach_device(port_id));
+                info!("Port {}: attaching device (flags {:?})", port_id, flags);
+                let result = match crate::executor::block_on_timeout(
+                    self.hci.attach_device(port_id),
+                    Duration::from_secs(10),
+                ) {
+                    Some(result) => result,
+                    None => {
+                        log::error!(
+                            "Port {}: device attach timed out after 10 s, skipping this port",
+                            port_id
+                        );
+                        continue;
+                    }
+                };
                 match result {
                     Ok(_) => {
                         info!("Device on port {} was attached", port_id);

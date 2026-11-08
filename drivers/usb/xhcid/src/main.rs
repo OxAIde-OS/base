@@ -114,6 +114,7 @@ fn daemon_with_context_size<const N: usize>(
         .expect("xhcid: failed to regsiter scheme to namespace");
 
     daemon.ready();
+    log::info!("controller initialized, starting event reactor and device enumerator");
 
     xhci::start_irq_reactor(&hci, irq_file);
     xhci::start_device_enumerator(&hci);

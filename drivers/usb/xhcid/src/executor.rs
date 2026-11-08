@@ -64,3 +64,31 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
         }
     }
 }
+
+/// Like `block_on`, but gives up after `timeout` and returns `None`. Used for
+/// device attach so one port whose commands never complete can't stall all
+/// USB enumeration (the future is dropped; its reactor state goes stale).
+pub fn block_on_timeout<F: Future>(future: F, timeout: Duration) -> Option<F::Output> {
+    let notify = Arc::new(Notify {
+        notified: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&notify));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    let deadline = std::time::Instant::now() + timeout;
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return Some(output);
+        }
+        let mut naps = 0;
+        while !notify.notified.swap(false, Ordering::Acquire) {
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            nap(naps);
+            naps = naps.saturating_add(1);
+        }
+    }
+}
+
