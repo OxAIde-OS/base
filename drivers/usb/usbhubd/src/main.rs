@@ -129,7 +129,26 @@ fn main() {
             }
 
             if attached {
-                self.handle.attach().expect("Failed to attach");
+                // Tell xhcid the device's speed: it can't read a hub port's
+                // speed itself, and the root port's speed is wrong whenever
+                // they differ (e.g. a low-speed mouse behind a high-speed hub).
+                // xHCI default PSIVs: 1 full, 2 low, 3 high, 4 super speed.
+                let speed = match self.port_sts {
+                    usb::HubPortStatus::V3(_) => 4,
+                    usb::HubPortStatus::V2(sts) => {
+                        if sts.contains(usb::HubPortStatusV2::LOW_SPEED) {
+                            2
+                        } else if sts.contains(usb::HubPortStatusV2::HIGH_SPEED) {
+                            3
+                        } else {
+                            1
+                        }
+                    }
+                };
+                log::info!("attaching {} with speed id {}", self.port_id, speed);
+                self.handle
+                    .attach_with_speed(speed)
+                    .expect("Failed to attach");
             } else {
                 self.handle.detach().expect("Failed to detach");
             }

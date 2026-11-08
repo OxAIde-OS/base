@@ -587,6 +587,12 @@ impl XhciClientHandle {
         let _bytes_written = file.write(&[])?;
         Ok(())
     }
+    /// Attach the device on this (hub) port, giving its xHCI speed ID.
+    pub fn attach_with_speed(&self, speed: u8) -> result::Result<(), XhciClientHandleError> {
+        let file = self.open_port_file("attach", libredox::flag::O_WRONLY)?;
+        let _bytes_written = file.write(&[speed])?;
+        Ok(())
+    }
     pub fn detach(&self) -> result::Result<(), XhciClientHandleError> {
         let file = self.open_port_file("detach", libredox::flag::O_WRONLY)?;
         let _bytes_written = file.write(&[])?;
