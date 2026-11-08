@@ -598,14 +598,26 @@ impl<const N: usize> Xhci<N> {
             debug!("Writing IMODC and IMODI: {} and {}", 0, 0);
             int.imod.write(0);
 
-            debug!("Enabling Primary Interrupter.");
-            int.iman.writef(1 << 1 | 1, true);
+            // In polling mode nothing ever acknowledges an interrupt, so the
+            // controller must not raise one. On the Surface Pro 3 the xHCI's
+            // INTx shares IRQ 9 with the ACPI SCI; with IE/INTE set, the first
+            // port event left that line asserted forever and the interrupt
+            // storm froze the whole machine right after xhcid started.
+            // Clear IP (RW1C) and leave IE off.
+            if matches!(self.interrupt_method, InterruptMethod::Polling) {
+                info!("Polling mode: controller interrupts left disabled");
+                int.iman.write(1);
+            } else {
+                debug!("Enabling Primary Interrupter.");
+                int.iman.writef(1 << 1 | 1, true);
+            }
         }
+        let use_irqs = !matches!(self.interrupt_method, InterruptMethod::Polling);
         self.op
             .get_mut()
             .unwrap()
             .usb_cmd
-            .writef(USB_CMD_INTE, true);
+            .writef(USB_CMD_INTE, use_irqs);
 
         // Setup the scratchpad buffers that are required for the xHC to function.
         self.setup_scratchpads()?;
