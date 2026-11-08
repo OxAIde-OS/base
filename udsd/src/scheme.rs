@@ -107,8 +107,8 @@ pub trait Socket: Sized {
     fn sendfd_inner(
         scheme: &UdsScheme<Self>,
         socket: &RefCell<Self>,
-        sendfd_request: &SendFdRequest,
-    ) -> Result<usize>;
+        new_fds: &[usize],
+    ) -> Result<()>;
     fn recvfd_inner(
         scheme: &UdsScheme<Self>,
         socket: &RefCell<Self>,
@@ -412,7 +412,18 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
     }
 
     fn on_sendfd(&mut self, sendfd_request: &SendFdRequest) -> Result<usize> {
-        S::sendfd_inner(self, self.get_socket(sendfd_request.id())?, sendfd_request)
+        let mut new_fds = Vec::new();
+        new_fds.resize(sendfd_request.num_fds(), usize::MAX);
+        if let Err(e) =
+            sendfd_request.obtain_fd(self.socket, FobtainFdFlags::UPPER_TBL, &mut new_fds)
+        {
+            eprintln!("sendfd_inner: obtain_fd failed with error: {:?}", e);
+            return Err(e);
+        }
+
+        S::sendfd_inner(self, self.get_socket(sendfd_request.id())?, &new_fds)?;
+
+        Ok(new_fds.len())
     }
 
     fn on_recvfd(&mut self, recvfd_request: &RecvFdRequest) -> Result<OpenResult> {

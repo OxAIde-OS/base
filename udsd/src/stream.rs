@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::{cmp, slice};
 
 use libc::{ucred, AF_UNIX};
-use redox_scheme::{CallerCtx, OpenResult, RecvFdRequest, SendFdRequest};
+use redox_scheme::{CallerCtx, OpenResult, RecvFdRequest};
 use syscall::error::*;
 use syscall::flag::*;
 use syscall::schemev2::NewFdFlags;
@@ -865,30 +865,21 @@ impl super::scheme::Socket for Socket {
     fn sendfd_inner(
         scheme: &UdsScheme<Self>,
         socket: &RefCell<Self>,
-        sendfd_request: &SendFdRequest,
-    ) -> Result<usize> {
+        new_fds: &[usize],
+    ) -> Result<()> {
         let (receiver_id, receiver_rc) = Self::get_connected_peer(scheme, socket)?;
 
-        let mut new_fds = Vec::new();
-        new_fds.resize(sendfd_request.num_fds(), usize::MAX);
-        if let Err(e) =
-            sendfd_request.obtain_fd(scheme.socket, FobtainFdFlags::UPPER_TBL, &mut new_fds)
-        {
-            eprintln!("sendfd_inner: obtain_fd failed with error: {:?}", e);
-            return Err(e);
-        }
         {
             let mut receiver = receiver_rc.borrow_mut();
-
             let connection = receiver.require_connected_connection(MsgFlags::default())?;
-            for new_fd in &new_fds {
-                connection.fds.push_back(*new_fd);
+            for &new_fd in new_fds {
+                connection.fds.push_back(new_fd);
             }
         }
 
         scheme.post_fevent(receiver_id, EVENT_READ)?;
 
-        Ok(new_fds.len())
+        Ok(())
     }
 
     fn recvfd_inner(

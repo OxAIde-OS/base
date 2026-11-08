@@ -8,11 +8,11 @@ use std::rc::Rc;
 
 use libc::{AF_UNIX, SO_DOMAIN, SO_PASSCRED};
 use libredox::Fd;
-use redox_scheme::{CallerCtx, OpenResult, RecvFdRequest, SendFdRequest};
+use redox_scheme::{CallerCtx, OpenResult, RecvFdRequest};
 use syscall::error::*;
 use syscall::flag::*;
 use syscall::schemev2::NewFdFlags;
-use syscall::{Error, FobtainFdFlags};
+use syscall::Error;
 
 use crate::common::{
     get_uid_gid_from_pid, path_buf_to_str, read_msghdr_info, read_num, AncillaryData, Credential,
@@ -524,29 +524,21 @@ impl super::scheme::Socket for Socket {
     fn sendfd_inner(
         scheme: &UdsScheme<Self>,
         socket: &RefCell<Self>,
-        sendfd_request: &SendFdRequest,
-    ) -> Result<usize> {
-        if sendfd_request.num_fds() == 0 {
-            return Ok(0);
-        }
-        let mut new_fds = Vec::new();
-        new_fds.resize(sendfd_request.num_fds(), usize::MAX);
-        if let Err(e) =
-            sendfd_request.obtain_fd(scheme.socket, FobtainFdFlags::UPPER_TBL, &mut new_fds)
-        {
-            eprintln!("sendfd_inner: obtain_fd failed with error: {:?}", e);
-            return Err(e);
+        new_fds: &[usize],
+    ) -> Result<()> {
+        if new_fds.is_empty() {
+            return Ok(());
         }
         let (remote_id, remote_rc) = Self::get_connected_peer(scheme, socket)?;
         {
             let mut remote = remote_rc.borrow_mut();
-            for new_fd in &new_fds {
-                remote.fds.push_back(*new_fd);
+            for &new_fd in new_fds {
+                remote.fds.push_back(new_fd);
             }
         }
 
         scheme.post_fevent(remote_id, EVENT_READ)?;
-        Ok(new_fds.len())
+        Ok(())
     }
 
     fn recvfd_inner(
