@@ -396,6 +396,14 @@ impl IntelHDA {
             for j in 0..afg_count {
                 let mut widget = self.read_node((codec, afg_start + j))?;
                 widget.is_widget = true;
+                log::info!(
+                    "widget {:02X}: type {:?} caps {:08X} conns {:X?} cfg {:08X}",
+                    widget.addr.1,
+                    widget.widget_type(),
+                    widget.capabilities,
+                    widget.connections,
+                    widget.config_default
+                );
                 match widget.widget_type() {
                     HDAWidgetType::AudioOutput => self.outputs.push(widget.addr),
                     HDAWidgetType::AudioInput => self.inputs.push(widget.addr),

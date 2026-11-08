@@ -470,11 +470,17 @@ impl CommandBuffer {
     }
 
     pub fn cmd(&mut self, cmd: u32) -> Result<u64> {
-        if self.use_immediate_cmd {
+        let start = std::time::Instant::now();
+        let result = if self.use_immediate_cmd {
             self.cmd_imm(cmd)
         } else {
             self.cmd_buff(cmd)
+        };
+        let elapsed = start.elapsed();
+        if elapsed > std::time::Duration::from_millis(100) {
+            log::warn!("codec command {:08X} took {:?} ({:?})", cmd, elapsed, result.as_ref().map(|r| *r));
         }
+        result
     }
 
     pub fn cmd_imm(&mut self, cmd: u32) -> Result<u64> {

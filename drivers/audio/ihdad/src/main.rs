@@ -46,6 +46,12 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
 
     let irq_file = pci_allocate_interrupt_vector(&mut pcid_handle, "ihdad");
 
+    // Report readiness before touching the codec: pcid-spawner waits for
+    // each driver, so a codec that hangs initialization (seen on the Surface
+    // Pro 3's ALC288) used to block the whole boot. Audio is optional;
+    // audiod copes with audiohw appearing late or not at all.
+    daemon.ready();
+
     {
         let vend_prod: u32 = ((pci_config.func.full_device_id.vendor_id as u32) << 16)
             | (pci_config.func.full_device_id.device_id as u32);
@@ -78,7 +84,6 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
             process::exit(1);
         }
         log::info!("audiohw registered");
-        daemon.ready();
 
         event_queue
             .subscribe(
