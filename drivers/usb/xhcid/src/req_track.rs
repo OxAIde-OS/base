@@ -51,7 +51,10 @@ fn thread_key() -> u64 {
 /// Set the stage of the request running on this thread (no-op if none).
 pub fn set_stage(stage: &'static str) {
     if let Some(e) = table().lock().unwrap().get_mut(&thread_key()) {
-        e.stage = stage;
+        // Device-data reads may legitimately wait forever; keep that marker.
+        if e.stage != EXPECTED_WAIT {
+            e.stage = stage;
+        }
     }
 }
 

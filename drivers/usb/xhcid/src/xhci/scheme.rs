@@ -2411,6 +2411,24 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
             }
             _ => None,
         };
+        // Control-endpoint status and port state reads lock port_states; do
+        // that without holding the handles guard. Otherwise a slow
+        // port_states access holds a handles bucket, and every openat (which
+        // inserts into handles) stalls behind it: on the SP3 all new opens
+        // into xhcid hung and each held a worker thread.
+        let sync_read = match &*guard {
+            Handle::Endpoint(p, e, EndpointHandleTy::Ctl) => Some((*p, Some(*e))),
+            Handle::PortState(p) => Some((*p, None)),
+            _ => None,
+        };
+        if let Some((port_num, endp)) = sync_read {
+            drop(guard);
+            _t.stage("sync read (handles guard released)");
+            return match endp {
+                Some(endp_num) => self.on_read_endp_ctl(port_num, endp_num, buf),
+                None => self.read_port_state(port_num, buf, offset),
+            };
+        }
         if let Some((port_num, endp_num)) = data_ep {
             drop(guard);
             // Waiting for device data (HID reports, hub status, NIC RX) is
@@ -2448,30 +2466,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                 EndpointHandleTy::Data => block_on(self.on_read_endp_data(port_num, endp_num, buf)),
                 EndpointHandleTy::Root(_) => Err(Error::new(EBADF)),
             },
-            &mut Handle::PortState(port_num) => {
-                let ps = self.port_states.get(&port_num).ok_or(Error::new(EBADF))?;
-                let ctx = self
-                    .dev_ctx
-                    .contexts
-                    .get(ps.slot as usize)
-                    .ok_or(Error::new(EBADF))?;
-                let state = ((ctx.slot.d.read() & SLOT_CONTEXT_STATE_MASK)
-                    >> SLOT_CONTEXT_STATE_SHIFT) as u8;
-
-                let string = match state {
-                    0 => Some(PortState::EnabledOrDisabled),
-                    1 => Some(PortState::Default),
-                    2 => Some(PortState::Addressed),
-                    3 => Some(PortState::Configured),
-                    _ => None,
-                }
-                .as_ref()
-                .map(PortState::as_str)
-                .unwrap_or("unknown")
-                .as_bytes();
-
-                Ok(Xhci::<N>::write_dyn_string(string, buf, offset))
-            }
+            &mut Handle::PortState(port_num) => self.read_port_state(port_num, buf, offset),
             &mut Handle::PortReq(port_num, ref mut st) => {
                 let state = std::mem::replace(st, PortReqState::Tmp);
                 drop(guard); // release the lock
@@ -2918,6 +2913,31 @@ impl<const N: usize> Xhci<N> {
             _ => return Err(Error::new(EBADF)),
         }
     }
+    fn read_port_state(&self, port_num: PortId, buf: &mut [u8], offset: usize) -> Result<usize> {
+            let ps = self.port_states.get(&port_num).ok_or(Error::new(EBADF))?;
+            let ctx = self
+                .dev_ctx
+                .contexts
+                .get(ps.slot as usize)
+                .ok_or(Error::new(EBADF))?;
+            let state = ((ctx.slot.d.read() & SLOT_CONTEXT_STATE_MASK)
+                >> SLOT_CONTEXT_STATE_SHIFT) as u8;
+
+            let string = match state {
+                0 => Some(PortState::EnabledOrDisabled),
+                1 => Some(PortState::Default),
+                2 => Some(PortState::Addressed),
+                3 => Some(PortState::Configured),
+                _ => None,
+            }
+            .as_ref()
+            .map(PortState::as_str)
+            .unwrap_or("unknown")
+            .as_bytes();
+
+            Ok(Xhci::<N>::write_dyn_string(string, buf, offset))
+    }
+
     pub fn on_read_endp_ctl(
         &self,
         port_num: PortId,
