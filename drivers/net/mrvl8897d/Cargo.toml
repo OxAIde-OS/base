@@ -1,0 +1,12 @@
+[package]
+name = "mrvl8897d"
+description = "Marvell 88W8897 PCIe Wi-Fi driver (Surface Pro 3), work in progress"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../../common" }
+pcid = { path = "../../pcid" }
+
+[lints]
+workspace = true

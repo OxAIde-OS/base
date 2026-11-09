@@ -53,6 +53,7 @@ members = [
     "drivers/net/e1000d",
     "drivers/net/ixgbed",
     "drivers/net/axged",
+    "drivers/net/mrvl8897d",
     "drivers/net/rtl8139d",
     "drivers/net/rtl8168d",
     "drivers/net/virtio-netd",
