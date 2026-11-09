@@ -1,0 +1,12 @@
+[package]
+name = "pciprobe"
+description = "Read-only PCI probe: config space and selected BAR registers"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../common" }
+pcid = { path = "../pcid" }
+
+[lints]
+workspace = true
