@@ -1443,14 +1443,21 @@ impl<const N: usize> Xhci<N> {
         // TODO: Now that there are some good error crates, I don't think errno.h error codes are
         // suitable here.
 
-        let ps = self.port_states.get(&port).unwrap();
+        // Copy the descriptor out: holding a port_states guard while spawning
+        // blocked the new driver's first request (Configure Endpoint on the
+        // same port) until the spawn finished.
+        let dev_desc = self
+            .port_states
+            .get(&port)
+            .ok_or(Error::new(EBADF))?
+            .dev_desc
+            .clone()
+            .ok_or_else(|| {
+                log::warn!("Missing device descriptor");
+                Error::new(EBADF)
+            })?;
+        let dev_desc = &dev_desc;
         trace!("Spawning driver on port: {}", port);
-
-        //TODO: support choosing config?
-        let dev_desc = ps.dev_desc.as_ref().ok_or_else(|| {
-            log::warn!("Missing device descriptor");
-            Error::new(EBADF)
-        })?;
         let config_desc = dev_desc.config_descs.first().ok_or_else(|| {
             log::warn!("Missing config descriptor");
             Error::new(EBADF)
@@ -1526,6 +1533,15 @@ impl<const N: usize> Xhci<N> {
                 } else {
                     "/usr/lib/drivers/".to_owned() + command
                 };
+                // One spawn at a time. Drivers are spawned from the enumerator
+                // and from scheme worker threads (hub children); concurrent
+                // fork/exec from several threads hung xhcid: once a forked
+                // child never reached exec (QEMU), once the spawning thread
+                // never returned although the child had started (SP3, SD
+                // reader + stick + NIC spawned within 100 ms). Every later
+                // attach then stalled behind it.
+                static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+                let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let process = process::Command::new(command)
                     .args(
                         args.into_iter()
@@ -1540,6 +1556,7 @@ impl<const N: usize> Xhci<N> {
                     .stdin(process::Stdio::null())
                     .spawn()
                     .or(Err(Error::new(ENOENT)))?;
+                drop(spawn_guard);
                 self.drivers.alter(port, |children_opt| {
                     let mut children = children_opt.unwrap_or_else(|| Vec::new());
                     children.push(process);
