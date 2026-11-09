@@ -432,7 +432,32 @@ impl KeymapData {
                 c[0]
             }
         } else {
-            '\0'
+            keypad_char(scancode)
         }
+    }
+}
+
+/// Keypad keys, the same in every layout. USB keyboards only send keypad
+/// usages when their own Num Lock is on (compact keyboards with an embedded
+/// number pad do so for the letter keys under it), so treat them as the
+/// digits and operators; they produced nothing before.
+fn keypad_char(scancode: u8) -> char {
+    match scancode {
+        orbclient::K_NUM_0 => '0',
+        orbclient::K_NUM_1 => '1',
+        orbclient::K_NUM_2 => '2',
+        orbclient::K_NUM_3 => '3',
+        orbclient::K_NUM_4 => '4',
+        orbclient::K_NUM_5 => '5',
+        orbclient::K_NUM_6 => '6',
+        orbclient::K_NUM_7 => '7',
+        orbclient::K_NUM_8 => '8',
+        orbclient::K_NUM_9 => '9',
+        orbclient::K_NUM_PERIOD => '.',
+        orbclient::K_NUM_PLUS => '+',
+        orbclient::K_NUM_MINUS => '-',
+        orbclient::K_NUM_ASTERISK => '*',
+        orbclient::K_NUM_SLASH => '/',
+        _ => '\0',
     }
 }

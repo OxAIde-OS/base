@@ -108,7 +108,8 @@ fn send_key_event(display: &mut ProducerHandle, usage_page: u16, usage: u16, pre
             0x55 => orbclient::K_NUM_ASTERISK,
             0x56 => orbclient::K_NUM_MINUS,
             0x57 => orbclient::K_NUM_PLUS,
-            0x58 => orbclient::K_NUM_ENTER,
+            // Keypad Enter acts as Enter (consoles key on K_ENTER).
+            0x58 => orbclient::K_ENTER,
             0x59 => orbclient::K_NUM_1,
             0x5A => orbclient::K_NUM_2,
             0x5B => orbclient::K_NUM_3,

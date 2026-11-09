@@ -761,6 +761,8 @@ impl<const N: usize> Xhci<N> {
                     self.device_enumerator_sender
                         .send(DeviceEnumerationRequest { port_id })
                         .expect("Failed to generate the port enumeration request!");
+
+                    crate::xhci::device_enumerator::notify_enumerator();
                 }
             }
         }
