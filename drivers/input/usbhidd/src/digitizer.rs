@@ -38,6 +38,11 @@ pub enum FieldRole {
 }
 
 pub struct DigitizerMap {
+    /// Tip Switch fields that mean "click": inside a Touch Screen or Pen
+    /// collection. A touchpad's tip switch only means a finger is resting on
+    /// it (its click is a Button usage); treating it as a click made resting
+    /// fingers press and release the left button and broke mouse drags.
+    pub tip_click: std::collections::HashSet<FieldKey>,
     /// Logical range of every absolute variable field, used for scaling.
     pub abs_ranges: HashMap<FieldKey, (i64, i64)>,
     /// Role of fields inside Finger collections.
@@ -59,6 +64,7 @@ impl DigitizerMap {
         let mut abs_ranges = HashMap::new();
         let mut roles = HashMap::new();
         let mut is_digitizer = false;
+        let mut tip_click = std::collections::HashSet::new();
 
         for report in descriptor.input_reports() {
             let report_id = report.report_id().map(u8::from);
@@ -86,6 +92,12 @@ impl DigitizerMap {
                 }
 
                 let collections = field.collections();
+                if (page, usage) == (PAGE_DIGITIZER, DIG_TIP_SWITCH)
+                    && (has_usage(collections, PAGE_DIGITIZER, DIG_TOUCH_SCREEN)
+                        || has_usage(collections, PAGE_DIGITIZER, DIG_PEN))
+                {
+                    tip_click.insert(key);
+                }
                 if has_usage(collections, PAGE_DIGITIZER, DIG_TOUCH_SCREEN)
                     || has_usage(collections, PAGE_DIGITIZER, DIG_PEN)
                 {
@@ -124,6 +136,7 @@ impl DigitizerMap {
             abs_ranges,
             roles,
             is_digitizer,
+            tip_click,
         }
     }
 

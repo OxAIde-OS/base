@@ -710,8 +710,11 @@ fn main() -> Result<()> {
                     }
                 }
                 Some(UsagePage::Digitizer) if event.usage == digitizer::DIG_TIP_SWITCH => {
-                    // Finger or pen touching the surface acts as a left click.
-                    buttons[0] = event.value != 0;
+                    // Touch screen / pen contact acts as a left click; a
+                    // touchpad's resting finger does not (see DigitizerMap).
+                    if digitizer_map.tip_click.contains(&field_key) {
+                        buttons[0] = event.value != 0;
+                    }
                 }
                 Some(UsagePage::Digitizer) => {
                     // In Range, Contact ID, Contact Count, Confidence, Width, ...
@@ -779,6 +782,11 @@ fn main() -> Result<()> {
         }
 
         if buttons != last_buttons {
+            // Diagnostics for lost clicks on the SP3: which device sent what.
+            log::info!(
+                "button event l={} r={} m={} (was {:?})",
+                buttons[0], buttons[1], buttons[2], last_buttons
+            );
             last_buttons = buttons;
 
             let button_event = orbclient::event::ButtonEvent {
