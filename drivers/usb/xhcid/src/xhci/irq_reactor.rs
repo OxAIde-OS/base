@@ -130,7 +130,13 @@ impl<const N: usize> IrqReactor<N> {
     }
     // TODO: Configure the amount of time wait when no more work can be done (for IRQ-less polling).
     fn pause(&self) {
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        // No thread::sleep: on Redox a timed wait occasionally never wakes
+        // (see executor.rs), and a reactor stuck in one stops every USB
+        // device at once. On the SP3 all of USB (network, mouse, keyboard)
+        // froze during sustained network traffic. Yield instead; this keeps
+        // a core busy while USB is idle until interrupts or the kernel bug
+        // are fixed.
+        std::thread::yield_now();
     }
     fn run_polling(mut self) -> ! {
         debug!("Running IRQ reactor in polling mode.");
