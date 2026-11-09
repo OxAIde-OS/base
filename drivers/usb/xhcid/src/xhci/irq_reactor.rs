@@ -354,6 +354,8 @@ impl<const N: usize> IrqReactor<N> {
                         port_id
                     )
                 });
+
+            crate::xhci::device_enumerator::notify_enumerator();
             {
                 let mut ports = self.hci.ports.lock().unwrap();
                 let root_port_index = port_id.root_hub_port_index();

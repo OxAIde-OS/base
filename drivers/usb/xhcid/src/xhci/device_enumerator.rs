@@ -9,6 +9,23 @@ use syscall::EAGAIN;
 use crate::xhci::port::PortFlags;
 use crate::xhci::{PortId, Xhci};
 
+/// Wakeup pipe for the enumerator thread. Waiting in
+/// `crossbeam_channel::recv` parks the thread, and on Redox parked threads
+/// sometimes never woke (see executor.rs): on the SP3 the Type Cover's
+/// connect events were queued but never handled. One byte is written per
+/// request sent; the enumerator blocks reading it when the queue is empty.
+fn wake_pipe() -> &'static (std::io::PipeReader, std::io::PipeWriter) {
+    static PIPE: std::sync::OnceLock<(std::io::PipeReader, std::io::PipeWriter)> =
+        std::sync::OnceLock::new();
+    PIPE.get_or_init(|| std::io::pipe().expect("xhcid: failed to create enumerator pipe"))
+}
+
+/// Call after sending a DeviceEnumerationRequest.
+pub fn notify_enumerator() {
+    use std::io::Write;
+    let _ = (&wake_pipe().1).write(&[1]);
+}
+
 pub struct DeviceEnumerationRequest {
     pub port_id: PortId,
 }
@@ -27,10 +44,17 @@ impl<const N: usize> DeviceEnumerator<N> {
     pub fn run(&mut self) {
         loop {
             debug!("Start Device Enumerator Loop");
-            let request = match self.request_queue.recv() {
-                Ok(req) => req,
-                Err(err) => {
-                    panic!("Failed to received an enumeration request! error: {}", err)
+            let request = loop {
+                match self.request_queue.try_recv() {
+                    Ok(req) => break req,
+                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                        use std::io::Read;
+                        let mut byte = [0u8; 1];
+                        let _ = (&wake_pipe().0).read(&mut byte);
+                    }
+                    Err(err) => {
+                        panic!("Failed to received an enumeration request! error: {}", err)
+                    }
                 }
             };
 
