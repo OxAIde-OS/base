@@ -622,15 +622,21 @@ impl AcpiContext {
         };
 
         log::trace!("Shutdown SLP_TYPa {:X}, SLP_TYPb {:X}", slp_typa, slp_typb);
-        val |= slp_typa as u16;
+        // SLP_TYP is bits 10..12 of PM1 control (SLP_EN is bit 13). It was
+        // OR'd in unshifted, which only worked where SLP_TYP is 0 (QEMU);
+        // the SP3 (Intel PCH) has \_S5 SLP_TYP 7, so shutdown did nothing.
+        val |= ((slp_typa as u16) & 0x7) << 10;
+        let val_b = (1u16 << 13) | (((slp_typb as u16) & 0x7) << 10);
+        let port_b = fadt.pm1b_control_block as u16;
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             log::warn!("Shutdown with ACPI outw(0x{:X}, 0x{:X})", port, val);
+            if port_b != 0 {
+                Pio::<u16>::new(port_b).write(val_b);
+            }
             Pio::<u16>::new(port).write(val);
         }
-
-        // TODO: Handle SLP_TYPb
 
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
