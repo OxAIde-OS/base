@@ -324,6 +324,11 @@ pub struct Xhci<const N: usize> {
     /// the enqueue pointer, which would silently drop a request another
     /// driver had queued behind the failed one.
     pub(crate) control_locks: Mutex<std::collections::HashMap<PortId, Arc<Mutex<()>>>>,
+    /// Slots enabled by an attach that has not finished yet. If the attach
+    /// future is dropped (enumerator timeout), the enumerator disables the
+    /// slot from here; otherwise each hung attach leaked a slot until Enable
+    /// Slot failed with "No Slots Available" (SP3 Type Cover replugs).
+    pub(crate) attaching_slots: Mutex<std::collections::HashMap<PortId, u8>>,
 }
 
 unsafe impl<const N: usize> Send for Xhci<N> {}
@@ -587,6 +592,7 @@ impl<const N: usize> Xhci<N> {
             device_enumerator_sender,
             device_enumerator_receiver,
             control_locks: Mutex::new(std::collections::HashMap::new()),
+            attaching_slots: Mutex::new(std::collections::HashMap::new()),
         };
 
         xhci.init(max_slots)?;
@@ -969,6 +975,41 @@ impl<const N: usize> Xhci<N> {
 
             debug!("Enabled port {}, which the xHC mapped to {}", port_id, slot);
 
+            self.attaching_slots.lock().unwrap().insert(port_id, slot);
+            let result = self
+                .attach_enabled_slot(port_id, slot, slot_ty, speed)
+                .await;
+            self.attaching_slots.lock().unwrap().remove(&port_id);
+            if let Err(err) = result {
+                // Give the slot back, or every failed attach leaks one.
+                self.release_failed_attach(port_id, slot).await;
+                return Err(err);
+            }
+        } else {
+            warn!("Attempted to attach a device that didnt have CCS=1");
+        }
+        Ok(())
+    }
+
+    /// Undo a failed or abandoned attach: forget the port state and disable
+    /// the slot.
+    pub async fn release_failed_attach(&self, port_id: PortId, slot: u8) {
+        self.port_states.remove(&port_id);
+        match self.disable_port_slot(slot).await {
+            Ok(()) => debug!("Port {}: released slot {}", port_id, slot),
+            Err(err) => warn!("Port {}: failed to disable slot {}: {}", port_id, slot, err),
+        }
+    }
+
+    async fn attach_enabled_slot(
+        &self,
+        port_id: PortId,
+        slot: u8,
+        slot_ty: u8,
+        speed: u8,
+    ) -> syscall::Result<()> {
+        {
+
             //TODO: get correct speed for child devices
             let protocol_speed = self
                 .lookup_psiv(port_id, speed)
@@ -1076,8 +1117,6 @@ impl<const N: usize> Xhci<N> {
                     error!("Failed to spawn driver for port {}: `{}`", port_id, err)
                 }
             }
-        } else {
-            warn!("Attempted to attach a device that didnt have CCS=1");
         }
 
         Ok(())
