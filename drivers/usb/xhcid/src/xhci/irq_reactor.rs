@@ -515,7 +515,12 @@ impl<const N: usize> IrqReactor<N> {
                         {
                             Some(command_trb) => {
                                 let t = command_trb.clone();
-                                command_trb.reserved(false);
+                                // Keep the TRB's cycle bit. Writing cycle 0
+                                // made every completed entry look like a new
+                                // command once the ring wrapped (its cycle
+                                // state toggles to 0): the xHC then ran the
+                                // whole ring as reserved TRBs (TRB errors).
+                                command_trb.reserved(t.cycle());
                                 t
                             }
                             None => {

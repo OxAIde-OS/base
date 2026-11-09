@@ -126,6 +126,15 @@ impl<const N: usize> DeviceEnumerator<N> {
                 (len, ports[port_array_index].flags())
             };
 
+            // A new connection (CSC) is a new chance: the SP3 Type Cover
+            // first connects low-speed, fails to address, then disconnects
+            // and reconnects at full speed. That reconnect can be over
+            // before we look, so CCS alone never shows the disconnect.
+            if flags.contains(PortFlags::CSC) && self.given_up.remove(&port_array_index) {
+                info!("Port {}: new connection, retrying a device we gave up on", port_id);
+                self.power_cycles.remove(&port_array_index);
+            }
+
             // USB 2.0 7.1.7.3: let a new connection settle before using it
             // (TATTDB, 100 ms). The Type Cover's magnetic connector bounces;
             // addressing it straight away failed with transaction errors.
@@ -265,6 +274,18 @@ impl<const N: usize> DeviceEnumerator<N> {
                                 "Port {}: device attach timed out after 10 s, skipping this port",
                                 port_id
                             );
+                            // The dropped attach may hold a slot (and a port
+                            // state); release them or slots run out.
+                            let slot = self.hci.attaching_slots.lock().unwrap().remove(&port_id);
+                            if let Some(slot) = slot {
+                                let released = crate::executor::block_on_timeout(
+                                    self.hci.release_failed_attach(port_id, slot),
+                                    Duration::from_secs(5),
+                                );
+                                if released.is_none() {
+                                    warn!("Port {}: releasing slot {} timed out", port_id, slot);
+                                }
+                            }
                             break;
                         }
                     };
