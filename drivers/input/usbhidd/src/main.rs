@@ -421,6 +421,18 @@ fn main() -> Result<()> {
 
     let mut report_buffer = vec![0u8; report_len];
     let report_ty = ReportTy::Input;
+
+    // Keyboard LED state (bit 0 Num, 1 Caps, 2 Scroll Lock). Start with all
+    // off, as Linux does: a compact keyboard left in Num Lock mode by the
+    // firmware types digits from its embedded number pad.
+    let mut leds: u8 = 0;
+    if if_desc.protocol == 1 {
+        if let Err(err) =
+            reqs::set_report(&handle, ReportTy::Output, 0, interface_num as u16, &[leds])
+        {
+            log::warn!("failed to reset keyboard LEDs: {}", err);
+        }
+    }
     let report_id = 0;
 
     let mut left_shift = false;
@@ -661,6 +673,27 @@ fn main() -> Result<()> {
                         left_shift = pressed;
                     } else if event.usage == 0xE5 {
                         right_shift = pressed;
+                    }
+                    // Lock keys: the host owns Num/Caps/Scroll Lock and tells the
+                    // keyboard via its LED output report. Compact keyboards also
+                    // switch their embedded number pad on the Num Lock LED.
+                    let lock_bit = match event.usage {
+                        0x53 => 0x01, // Num Lock
+                        0x39 => 0x02, // Caps Lock
+                        0x47 => 0x04, // Scroll Lock
+                        _ => 0,
+                    };
+                    if pressed && lock_bit != 0 {
+                        leds ^= lock_bit;
+                        if let Err(err) = reqs::set_report(
+                            &handle,
+                            ReportTy::Output,
+                            0,
+                            interface_num as u16,
+                            &[leds],
+                        ) {
+                            log::warn!("failed to set keyboard LEDs to {:#x}: {}", leds, err);
+                        }
                     }
                     send_key_event(&mut display, event.usage_page, event.usage, pressed);
                 }

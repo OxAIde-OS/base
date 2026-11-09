@@ -79,6 +79,15 @@ impl<const N: usize> DeviceEnumerator<N> {
                 (len, ports[port_array_index].flags())
             };
 
+            // USB 2.0 7.1.7.3: let a new connection settle before using it
+            // (TATTDB, 100 ms). The Type Cover's magnetic connector bounces;
+            // addressing it straight away failed with transaction errors.
+            let flags = if flags.contains(PortFlags::CSC) && flags.contains(PortFlags::CCS) {
+                crate::executor::delay(Duration::from_millis(100));
+                self.hci.ports.lock().unwrap()[port_array_index].flags()
+            } else {
+                flags
+            };
             if flags.contains(PortFlags::CCS) {
                 debug!(
                     "Received Device Connect Port Status Change Event with port flags {:?}",
@@ -150,28 +159,47 @@ impl<const N: usize> DeviceEnumerator<N> {
                 }
 
                 info!("Port {}: attaching device (flags {:?})", port_id, flags);
-                let result = match crate::executor::block_on_timeout(
-                    self.hci.attach_device(port_id),
-                    Duration::from_secs(10),
-                ) {
-                    Some(result) => result,
-                    None => {
-                        log::error!(
-                            "Port {}: device attach timed out after 10 s, skipping this port",
-                            port_id
-                        );
-                        continue;
+                // Retry with a fresh port reset if addressing fails, as Linux
+                // does (hub_port_init); devices that bounce or come up slowly
+                // often fail the first SET_ADDRESS with a transaction error.
+                for attempt in 1..=3 {
+                    if attempt > 1 {
+                        let still_connected = self.hci.ports.lock().unwrap()[port_array_index]
+                            .flags()
+                            .contains(PortFlags::CCS);
+                        if !still_connected {
+                            info!("Port {}: device gone, not retrying", port_id);
+                            break;
+                        }
+                        info!("Port {}: attach attempt {} after a port reset", port_id, attempt);
+                        let _ = self.hci.reset_port(port_id);
+                        self.hci.ports.lock().unwrap()[port_array_index].clear_prc();
+                        crate::executor::delay(Duration::from_millis(100));
                     }
-                };
-                match result {
-                    Ok(_) => {
-                        info!("Device on port {} was attached", port_id);
-                    }
-                    Err(err) => {
-                        if err.errno == EAGAIN {
-                            debug!("Received a device connect notification for an already connected device. Ignoring...")
-                        } else {
-                            warn!("processing of device attach request failed! Error: {}", err);
+                    let result = match crate::executor::block_on_timeout(
+                        self.hci.attach_device(port_id),
+                        Duration::from_secs(10),
+                    ) {
+                        Some(result) => result,
+                        None => {
+                            log::error!(
+                                "Port {}: device attach timed out after 10 s, skipping this port",
+                                port_id
+                            );
+                            break;
+                        }
+                    };
+                    match result {
+                        Ok(_) => {
+                            info!("Device on port {} was attached", port_id);
+                            break;
+                        }
+                        Err(err) if err.errno == EAGAIN => {
+                            debug!("Received a device connect notification for an already connected device. Ignoring...");
+                            break;
+                        }
+                        Err(err) => {
+                            warn!("Port {}: attach attempt {} failed: {}", port_id, attempt, err);
                         }
                     }
                 }
