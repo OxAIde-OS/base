@@ -70,6 +70,13 @@ impl Port {
             .write((self.flags_preserved() | PortFlags::PRC).bits());
     }
 
+    /// Port Power (PP); only effective if HCCPARAMS1.PPC is set.
+    pub fn set_power(&mut self, on: bool) {
+        let mut flags = self.flags_preserved();
+        flags.set(PortFlags::PP, on);
+        self.portsc.write(flags.bits());
+    }
+
     pub fn set_pr(&mut self) {
         self.portsc
             .write((self.flags_preserved() | PortFlags::PR).bits());

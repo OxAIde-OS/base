@@ -33,12 +33,18 @@ pub struct DeviceEnumerationRequest {
 pub struct DeviceEnumerator<const N: usize> {
     hci: Arc<Xhci<N>>,
     request_queue: crossbeam_channel::Receiver<DeviceEnumerationRequest>,
+    /// Consecutive port power cycles per root port index (reset on attach).
+    power_cycles: std::collections::HashMap<usize, u32>,
 }
 
 impl<const N: usize> DeviceEnumerator<N> {
     pub fn new(hci: Arc<Xhci<N>>) -> Self {
         let request_queue = hci.device_enumerator_receiver.clone();
-        DeviceEnumerator { hci, request_queue }
+        DeviceEnumerator {
+            hci,
+            request_queue,
+            power_cycles: std::collections::HashMap::new(),
+        }
     }
 
     /// USB 2.0 7.1.7.3 / Linux hub_port_debounce: poll every 25 ms until the
@@ -189,7 +195,19 @@ impl<const N: usize> DeviceEnumerator<N> {
                         // Gone during the reset (bouncing connector, e.g. the
                         // SP3 Type Cover). Its reconnect raises a new status
                         // change; attaching now only creates a phantom device.
-                        info!("Port {}: device disconnected during reset, waiting for it to return", port_id);
+                        info!("Port {}: device disconnected during reset", port_id);
+                        // Release the ports lock: power_cycle_port takes it.
+                        drop(ports);
+                        // The SP3 Type Cover dropped off during the reset and
+                        // never reconnected; power-cycling the port brings it
+                        // back. Limit the attempts so this can't loop.
+                        let tries = self.power_cycles.entry(port_array_index).or_insert(0);
+                        if *tries < 2 {
+                            *tries += 1;
+                            self.hci.power_cycle_port(port_id);
+                        } else {
+                            info!("Port {}: already power-cycled twice, waiting for a reconnect", port_id);
+                        }
                         continue;
                     }
                     if !enabled_state {
@@ -239,6 +257,7 @@ impl<const N: usize> DeviceEnumerator<N> {
                     match result {
                         Ok(_) => {
                             info!("Device on port {} was attached", port_id);
+                            self.power_cycles.remove(&port_array_index);
                             break;
                         }
                         Err(err) if err.errno == EAGAIN => {
