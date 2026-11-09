@@ -124,3 +124,12 @@ pub fn block_on_timeout<F: Future>(future: F, timeout: Duration) -> Option<F::Ou
         thread::yield_now();
     }
 }
+
+/// Busy-wait (yielding) for `d`. Used instead of `thread::sleep` for USB
+/// timing delays, since timed kernel waits can fail to wake (module comment).
+pub fn delay(d: Duration) {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        thread::yield_now();
+    }
+}

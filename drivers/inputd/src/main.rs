@@ -84,6 +84,7 @@ struct InputScheme<'a> {
     active_keymap: KeymapData,
     lshift: bool,
     rshift: bool,
+    caps_lock: bool,
 
     has_new_events: bool,
     pending_activate: Option<usize>,
@@ -105,6 +106,7 @@ impl<'a> InputScheme<'a> {
             active_keymap: KeymapData::new(KeymapKind::US),
             lshift: false,
             rshift: false,
+            caps_lock: false,
             has_new_events: false,
             pending_activate: None,
         }
@@ -428,10 +430,23 @@ impl SchemeSync for InputScheme<'_> {
                     orbclient::K_RIGHT_SHIFT => {
                         self.rshift = key_event.pressed;
                     }
+                    orbclient::K_CAPS => {
+                        if key_event.pressed {
+                            self.caps_lock = !self.caps_lock;
+                        }
+                    }
 
                     key => {
                         let shift = self.lshift | self.rshift;
-                        let ev = self.active_keymap.get_char(key, shift);
+                        let mut ev = self.active_keymap.get_char(key, shift);
+                        // Caps Lock inverts the case of letters only.
+                        if self.caps_lock && ev.is_alphabetic() {
+                            ev = if ev.is_lowercase() {
+                                ev.to_uppercase().next().unwrap_or(ev)
+                            } else {
+                                ev.to_lowercase().next().unwrap_or(ev)
+                            };
+                        }
                         key_event.character = ev;
                         events.to_mut()[i] = key_event.to_event();
                     }
