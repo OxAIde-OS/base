@@ -41,6 +41,41 @@ impl<const N: usize> DeviceEnumerator<N> {
         DeviceEnumerator { hci, request_queue }
     }
 
+    /// USB 2.0 7.1.7.3 / Linux hub_port_debounce: poll every 25 ms until the
+    /// connection has been stable (connected, no new connect change) for
+    /// 100 ms, giving up after 2 s. Returns the settled port flags.
+    fn debounce(&self, port_array_index: usize) -> Option<PortFlags> {
+        const STEP: Duration = Duration::from_millis(25);
+        const STABLE: Duration = Duration::from_millis(100);
+        const TIMEOUT: Duration = Duration::from_millis(2000);
+        let mut stable_for = Duration::ZERO;
+        let mut waited = Duration::ZERO;
+        loop {
+            let flags = {
+                let mut ports = self.hci.ports.lock().unwrap();
+                let port = &mut ports[port_array_index];
+                let flags = port.flags();
+                if flags.contains(PortFlags::CSC) {
+                    port.clear_csc();
+                }
+                flags
+            };
+            if flags.contains(PortFlags::CCS) && !flags.contains(PortFlags::CSC) {
+                stable_for += STEP;
+                if stable_for >= STABLE {
+                    return Some(flags);
+                }
+            } else {
+                stable_for = Duration::ZERO;
+            }
+            if waited >= TIMEOUT {
+                return None;
+            }
+            crate::executor::delay(STEP);
+            waited += STEP;
+        }
+    }
+
     pub fn run(&mut self) {
         loop {
             debug!("Start Device Enumerator Loop");
@@ -83,8 +118,13 @@ impl<const N: usize> DeviceEnumerator<N> {
             // (TATTDB, 100 ms). The Type Cover's magnetic connector bounces;
             // addressing it straight away failed with transaction errors.
             let flags = if flags.contains(PortFlags::CSC) && flags.contains(PortFlags::CCS) {
-                crate::executor::delay(Duration::from_millis(100));
-                self.hci.ports.lock().unwrap()[port_array_index].flags()
+                match self.debounce(port_array_index) {
+                    Some(flags) => flags,
+                    None => {
+                        info!("Port {}: connection never became stable, ignoring", port_id);
+                        continue;
+                    }
+                }
             } else {
                 flags
             };
@@ -103,7 +143,7 @@ impl<const N: usize> DeviceEnumerator<N> {
                 let mut flags = flags;
                 if flags.contains(PortFlags::PR) {
                     for _ in 0..50 {
-                        std::thread::sleep(Duration::from_millis(10));
+                        crate::executor::delay(Duration::from_millis(10));
                         flags = self.hci.ports.lock().unwrap()[port_array_index].flags();
                         if !flags.contains(PortFlags::PR) {
                             break;
@@ -136,7 +176,7 @@ impl<const N: usize> DeviceEnumerator<N> {
 
                     port.clear_prc();
 
-                    std::thread::sleep(Duration::from_millis(16)); //Some controllers need some extra time to make the transition.
+                    crate::executor::delay(Duration::from_millis(16)); // Some controllers need extra time to make the transition.
 
                     let flags = port.flags();
 
@@ -145,6 +185,13 @@ impl<const N: usize> DeviceEnumerator<N> {
                         && flags.contains(PortFlags::PED)
                         && !flags.contains(PortFlags::PR);
 
+                    if !flags.contains(PortFlags::CCS) {
+                        // Gone during the reset (bouncing connector, e.g. the
+                        // SP3 Type Cover). Its reconnect raises a new status
+                        // change; attaching now only creates a phantom device.
+                        info!("Port {}: device disconnected during reset, waiting for it to return", port_id);
+                        continue;
+                    }
                     if !enabled_state {
                         warn!(
                             "Port {} isn't in the enabled state! Current flags: {:?}",
