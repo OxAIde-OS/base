@@ -1548,6 +1548,24 @@ impl<const N: usize> Xhci<N> {
             deq & 1
         )
     }
+    /// Turn a root port's power off and on so a wedged device does a clean
+    /// power-on connect (Linux does this when enumeration keeps failing).
+    /// Returns false if the controller has no port power control.
+    pub fn power_cycle_port(&self, port_id: PortId) -> bool {
+        const PPC: u32 = 1 << 3;
+        if self.cap.hcc_params1.read() & PPC == 0 {
+            warn!("Port {}: no port power control, cannot power-cycle", port_id);
+            return false;
+        }
+        let index = port_id.root_hub_port_index();
+        info!("Port {}: power-cycling the port", port_id);
+        self.ports.lock().unwrap()[index].set_power(false);
+        crate::executor::delay(std::time::Duration::from_millis(200));
+        self.ports.lock().unwrap()[index].set_power(true);
+        crate::executor::delay(std::time::Duration::from_millis(100));
+        true
+    }
+
     pub fn capabilities_iter(&self) -> ExtendedCapabilitiesIter {
         unsafe {
             ExtendedCapabilitiesIter::new(
