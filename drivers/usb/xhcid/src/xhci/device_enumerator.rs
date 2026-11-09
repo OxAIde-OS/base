@@ -35,6 +35,11 @@ pub struct DeviceEnumerator<const N: usize> {
     request_queue: crossbeam_channel::Receiver<DeviceEnumerationRequest>,
     /// Consecutive port power cycles per root port index (reset on attach).
     power_cycles: std::collections::HashMap<usize, u32>,
+    /// Ports whose device failed every attach attempt (after a power
+    /// cycle). Their own resets keep raising status changes; ignore those
+    /// until the device really disconnects, or the retries never end (SP3
+    /// Type Cover: hundreds of attempts in a loop).
+    given_up: std::collections::HashSet<usize>,
 }
 
 impl<const N: usize> DeviceEnumerator<N> {
@@ -44,6 +49,7 @@ impl<const N: usize> DeviceEnumerator<N> {
             hci,
             request_queue,
             power_cycles: std::collections::HashMap::new(),
+            given_up: std::collections::HashSet::new(),
         }
     }
 
@@ -134,6 +140,13 @@ impl<const N: usize> DeviceEnumerator<N> {
             } else {
                 flags
             };
+            if !flags.contains(PortFlags::CCS) {
+                self.given_up.remove(&port_array_index);
+                self.power_cycles.remove(&port_array_index);
+            } else if self.given_up.contains(&port_array_index) {
+                debug!("Port {}: gave up on this device; waiting for a disconnect", port_id);
+                continue;
+            }
             if flags.contains(PortFlags::CCS) {
                 debug!(
                     "Received Device Connect Port Status Change Event with port flags {:?}",
@@ -227,6 +240,7 @@ impl<const N: usize> DeviceEnumerator<N> {
                 // Retry with a fresh port reset if addressing fails, as Linux
                 // does (hub_port_init); devices that bounce or come up slowly
                 // often fail the first SET_ADDRESS with a transaction error.
+                let mut attached = false;
                 for attempt in 1..=3 {
                     if attempt > 1 {
                         let still_connected = self.hci.ports.lock().unwrap()[port_array_index]
@@ -257,16 +271,29 @@ impl<const N: usize> DeviceEnumerator<N> {
                     match result {
                         Ok(_) => {
                             info!("Device on port {} was attached", port_id);
+                            attached = true;
                             self.power_cycles.remove(&port_array_index);
                             break;
                         }
                         Err(err) if err.errno == EAGAIN => {
                             debug!("Received a device connect notification for an already connected device. Ignoring...");
+                            attached = true;
                             break;
                         }
                         Err(err) => {
                             warn!("Port {}: attach attempt {} failed: {}", port_id, attempt, err);
                         }
+                    }
+                }
+                if !attached && self.hci.ports.lock().unwrap()[port_array_index].flags().contains(PortFlags::CCS) {
+                    let tries = self.power_cycles.entry(port_array_index).or_insert(0);
+                    if *tries < 1 {
+                        *tries += 1;
+                        warn!("Port {}: every attach attempt failed, power-cycling the port", port_id);
+                        self.hci.power_cycle_port(port_id);
+                    } else {
+                        warn!("Port {}: device still not responding; giving up until it is unplugged", port_id);
+                        self.given_up.insert(port_array_index);
                     }
                 }
             } else {
