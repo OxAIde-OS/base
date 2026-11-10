@@ -4,6 +4,9 @@
 //! `backlight 40`     set 40 %
 //! `backlight +10`    / `-10` step up or down
 //! `backlight raw`    print the PWM registers
+//! `backlight --lid`  daemon: backlight off while the Type Cover is closed
+//!                    (ACPI \_SB.PCI0.SBRG.LID0._LID, kept current by
+//!                    acpid's EC event polling), restored when opened
 //!
 //! On the SP3 the panel follows the CPU-side PWM, BLC_PWM_CPU_CTL (MMIO
 //! 0x48254): period in the high half, duty cycle in the low half (tested
@@ -60,6 +63,7 @@ fn main() {
         BLC_PWM_CPU_CTL
     };
     let arg = args.first().cloned();
+    let lid_mode = arg.as_deref() == Some("--lid");
 
     let mut handle = match PciFunctionHandle::connect_by_path(&Path::new("/scheme/pci").join(GPU)) {
         Ok(h) => h,
@@ -88,9 +92,21 @@ fn main() {
     let period = ctl2 >> 16;
     let current = percent(ctl2);
 
+    if lid_mode {
+        watch_lid(&regs, reg);
+    }
+
     let target = match arg.as_deref() {
         None => {
             println!("{current}");
+            return;
+        }
+        Some("lid") => {
+            match lid_open() {
+                Some(true) => println!("open"),
+                Some(false) => println!("closed"),
+                None => println!("unknown"),
+            }
             return;
         }
         Some("raw") => {
@@ -126,4 +142,52 @@ fn main() {
     let duty = (period * target + 50) / 100;
     regs.write(reg, (period << 16) | duty);
     println!("{}", percent(regs.read(reg)));
+}
+
+/// `_LID` via acpid: Some(true) when open, Some(false) when closed.
+fn lid_open() -> Option<bool> {
+    use syscall::CallFlags;
+    let fd = libredox::Fd::open(
+        "/scheme/acpi/symbols/_SB.PCI0.SBRG.LID0._LID",
+        libredox::flag::O_RDWR,
+        0,
+    )
+    .ok()?;
+    let mut buf = [0u8; 256];
+    let args = b"[]";
+    buf[..args.len()].copy_from_slice(args);
+    // acpid parses the RON argument list from the whole payload; pad with
+    // spaces so trailing bytes are whitespace.
+    for b in buf[args.len()..].iter_mut() {
+        *b = b' ';
+    }
+    let n = fd.call_rw(&mut buf, CallFlags::empty(), &[]).ok()?;
+    let s = core::str::from_utf8(&buf[..n]).ok()?;
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    Some(digits.parse::<u64>().ok()? != 0)
+}
+
+fn watch_lid(regs: &Regs, reg: usize) -> ! {
+    let mut saved: Option<u32> = None;
+    let mut last: Option<bool> = None;
+    loop {
+        if let Some(open) = lid_open() {
+            if last != Some(open) {
+                let cur = regs.read(reg);
+                if !open {
+                    saved = Some(cur);
+                    regs.write(reg, cur & 0xffff_0000); // duty 0: backlight off
+                    println!("backlight: lid closed, backlight off");
+                } else if let Some(v) = saved.take() {
+                    regs.write(reg, v);
+                    println!("backlight: lid open, backlight restored to {}%", percent(v));
+                }
+                last = Some(open);
+            }
+        } else if last.is_none() {
+            eprintln!("backlight: cannot read the lid state from acpid");
+            last = Some(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }

@@ -164,9 +164,14 @@ impl Ec {
         self.write_reg_sc(BD_EC);
         trace!("done");
     }
+    /// The EC has an event (SCI_EVT) waiting to be queried.
+    pub(crate) fn sci_event_pending(&self) -> bool {
+        let sc = self.read_reg_sc();
+        // 0xFF: no EC at this port (e.g. QEMU); every bit would read as set.
+        sc.0 != 0xFF && sc.sci_evt()
+    }
     //OSPM driver sends this command when the SCI_EVT flag in the EC_SC register is set.
-    #[allow(dead_code)]
-    fn queue_query(&mut self) -> u8 {
+    pub(crate) fn queue_query(&mut self) -> u8 {
         trace!("ec query");
         self.wait_for_write_ready();
 

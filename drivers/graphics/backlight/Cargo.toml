@@ -6,6 +6,8 @@ edition = "2021"
 
 [dependencies]
 common = { path = "../../common" }
+libredox.workspace = true
+redox_syscall.workspace = true
 pcid = { path = "../../pcid" }
 
 [lints]
