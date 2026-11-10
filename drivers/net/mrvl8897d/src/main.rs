@@ -47,6 +47,9 @@ fn main() {
     let mut run_scan = false;
     let mut connect_files: Option<(String, String)> = None;
     let mut dhcp_test = false;
+    // MLAN downloads the firmware by default: after src/fw.rs's download
+    // the firmware ran commands and RX but never consumed TX descriptors.
+    let mut mlan_fw = true;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -63,6 +66,9 @@ fn main() {
                 run_scan = true;
             }
             "--dhcp-test" => dhcp_test = true,
+            "--mlan-fw" => mlan_fw = true,
+            // Use our own downloader (src/fw.rs); TX does not work after it.
+            "--own-fw" => mlan_fw = false,
             "--scan" => {
                 run_mlan = true;
                 run_scan = true;
@@ -124,6 +130,8 @@ fn main() {
     };
     if fw::firmware_running(&bar) {
         println!("mrvl8897d: firmware already running");
+    } else if mlan_fw && (run_mlan || status_only) {
+        println!("mrvl8897d: leaving the firmware download to MLAN");
     } else {
         println!("mrvl8897d: downloading {} ({} bytes)", fw_path, image.len());
         match fw::download(&bar, &image, &mut |m| println!("mrvl8897d: {m}")) {

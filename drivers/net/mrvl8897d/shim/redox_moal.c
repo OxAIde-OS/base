@@ -444,13 +444,13 @@ static mlan_status moal_shutdown_fw_complete(t_void *pmoal, mlan_status status)
 }
 
 static volatile t_u32 g_tx_inflight;
-int g_tx_doorbell = 1;
 
 static mlan_status moal_send_packet_complete(t_void *pmoal, pmlan_buffer pmbuf,
 					     mlan_status status)
 {
 	/* Our TX buffers (flag set in redox_mlan_tx) go back to the arena. */
-	logf_("tx complete: status %d", (int)status);
+	if (status != MLAN_STATUS_SUCCESS)
+		logf_("tx complete: status %d", (int)status);
 	if (pmbuf && pmbuf->pdesc == (t_void *)&g_tx_inflight) {
 		rs_dma_free(g_ctx, pmbuf);
 		if (g_tx_inflight)
@@ -604,7 +604,7 @@ int redox_mlan_start(void *ctx, const t_u8 *fw, t_u32 fw_len)
 	dev.auto_ds = MLAN_INIT_PARA_DISABLED;
 	dev.ps_mode = MLAN_INIT_PARA_DISABLED;
 #ifdef DEBUG_LEVEL1
-	dev.drvdbg = MMSG | MFATAL | MERROR | MCMND | MEVENT | MINFO | MDATA | MINTR;
+	dev.drvdbg = MMSG | MFATAL | MERROR | MCMND | MEVENT;
 #endif
 
 	mlan_callbacks *cb = &dev.callbacks;
@@ -999,12 +999,8 @@ int redox_mlan_tx(const t_u8 *frame, t_u32 len)
 	memcpy(b->pbuf + b->data_offset, frame, len);
 	g_tx_inflight++;
 	mlan_status st = mlan_send_packet(g_adapter, b);
-	/* Push it to the card now, then (experiment) ring the data doorbell:
-	 * firmware 15.68 did not consume TX descriptors on the write pointer
-	 * update alone. */
+	/* Push it to the card now. */
 	mlan_main_process(g_adapter);
-	if (g_tx_doorbell)
-		rs_reg_write(g_ctx, PCIE_CPU_INT_EVENT, CPU_INTR_DNLD_RDY);
 	if (st == MLAN_STATUS_PENDING)
 		return 0;
 	/* Completed (or failed) synchronously: no completion callback. */
