@@ -94,6 +94,14 @@ impl<const N: usize> DeviceEnumerator<N> {
         const STEP: Duration = Duration::from_millis(25);
         const STABLE: Duration = Duration::from_millis(100);
         const TIMEOUT: Duration = Duration::from_millis(2000);
+        // The reactor clears CSC as soon as the event arrives, so a second
+        // connect can be invisible here. Also treat a change of the speed
+        // field as a new connection: the SP3 Type Cover connects low-speed
+        // and ~100 ms later reconnects full-speed (Linux sees PORTSC 0xae1
+        // then 0x6e1 and restarts its debounce). Resetting before that
+        // latched low-speed and the cover never answered.
+        let speed_mask = (PortFlags::SPEED_0 | PortFlags::SPEED_1 | PortFlags::SPEED_2 | PortFlags::SPEED_3).bits();
+        let mut last_speed: Option<u32> = None;
         let mut stable_for = Duration::ZERO;
         let mut waited = Duration::ZERO;
         loop {
@@ -106,7 +114,18 @@ impl<const N: usize> DeviceEnumerator<N> {
                 }
                 flags
             };
-            if flags.contains(PortFlags::CCS) && !flags.contains(PortFlags::CSC) {
+            let speed = flags.bits() & speed_mask;
+            let speed_changed = last_speed.is_some_and(|s| s != speed);
+            if speed_changed {
+                info!(
+                    "Port {}: speed changed during debounce ({} -> {}), waiting again",
+                    port_array_index + 1,
+                    last_speed.unwrap_or(0) >> 10,
+                    speed >> 10
+                );
+            }
+            last_speed = Some(speed);
+            if flags.contains(PortFlags::CCS) && !flags.contains(PortFlags::CSC) && !speed_changed {
                 stable_for += STEP;
                 if stable_for >= STABLE {
                     return Some(flags);
