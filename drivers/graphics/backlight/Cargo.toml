@@ -1,0 +1,12 @@
+[package]
+name = "backlight"
+description = "Panel backlight brightness for Intel Haswell ULT (Surface Pro 3)"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../../common" }
+pcid = { path = "../../pcid" }
+
+[lints]
+workspace = true

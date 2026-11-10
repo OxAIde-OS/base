@@ -249,6 +249,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "backlight"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "pcid",
+]
+
+[[package]]
 name = "base64"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1500,8 +1508,13 @@ dependencies = [
 name = "mrvl8897d"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "common",
+ "daemon",
+ "driver-network",
  "pcid",
+ "redox_event",
+ "redox_syscall 0.9.5",
 ]
 
 [[package]]

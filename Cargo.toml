@@ -27,6 +27,7 @@ members = [
     "drivers/pcid",
     "drivers/pcid-spawner",
     "drivers/pciprobe",
+    "drivers/graphics/backlight",
     "drivers/rtcd",
     "drivers/vboxd",
     "drivers/inputd",
