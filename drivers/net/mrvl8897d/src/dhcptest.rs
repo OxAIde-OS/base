@@ -16,7 +16,7 @@ fn csum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn discover(mac: [u8; 6], xid: u32) -> Vec<u8> {
+pub fn discover(mac: [u8; 6], xid: u32) -> Vec<u8> {
     let mut bootp = vec![0u8; 240];
     bootp[0] = 1; // BOOTREQUEST
     bootp[1] = 1; // Ethernet
@@ -121,4 +121,28 @@ pub fn run(ctx: &crate::mlan::Ctx, mac: [u8; 6]) -> Result<String, String> {
         }
     }
     Err(format!("no DHCP OFFER ({frames_seen} frames received)"))
+}
+
+/// If `f` is a DHCP OFFER for `xid`, describe it.
+pub fn parse_offer(f: &[u8], xid: u32) -> Option<String> {
+    if f.len() < 14 + 20 + 8 + 240 || f[12] != 0x08 || f[13] != 0x00 {
+        return None;
+    }
+    let ip = &f[14..];
+    let ihl = usize::from(ip[0] & 0x0f) * 4;
+    if ip[9] != 17 || ip.len() < ihl + 8 + 240 {
+        return None;
+    }
+    let udp = &ip[ihl..];
+    if u16::from_be_bytes([udp[2], udp[3]]) != 68 {
+        return None;
+    }
+    let b = &udp[8..];
+    if b[0] != 2 || u32::from_be_bytes([b[4], b[5], b[6], b[7]]) != xid {
+        return None;
+    }
+    Some(format!(
+        "DHCP OFFER of {}.{}.{}.{} from {}.{}.{}.{}",
+        b[16], b[17], b[18], b[19], ip[12], ip[13], ip[14], ip[15]
+    ))
 }

@@ -12,6 +12,7 @@ mod dhcptest;
 mod fw;
 mod mlan;
 mod regs;
+mod serve;
 
 use std::path::Path;
 use std::ptr::NonNull;
@@ -50,6 +51,7 @@ fn main() {
     // MLAN downloads the firmware by default: after src/fw.rs's download
     // the firmware ran commands and RX but never consumed TX descriptors.
     let mut mlan_fw = true;
+    let mut serve = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -66,6 +68,19 @@ fn main() {
                 run_scan = true;
             }
             "--dhcp-test" => dhcp_test = true,
+            // After connecting, serve the link as network.wlan0.
+            "--daemon" => serve = true,
+            // Test a running daemon through its scheme, then exit.
+            "--scheme-test" => {
+                match serve::scheme_test("wlan0") {
+                    Ok(m) => println!("mrvl8897d: {m}"),
+                    Err(m) => {
+                        eprintln!("mrvl8897d: {m}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             "--mlan-fw" => mlan_fw = true,
             // Use our own downloader (src/fw.rs); TX does not work after it.
             "--own-fw" => mlan_fw = false,
@@ -128,6 +143,12 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if run_mlan && fw::firmware_running(&bar) {
+        // A second driver session on running firmware gets commands and RX
+        // but no TX, and neither FUNC_SHUTDOWN nor the CPU reset doorbell
+        // restarts the firmware: restarting the driver needs a reboot.
+        println!("mrvl8897d: firmware left running by an earlier session; TX will not work until reboot");
+    }
     if fw::firmware_running(&bar) {
         println!("mrvl8897d: firmware already running");
     } else if mlan_fw && (run_mlan || status_only) {
@@ -213,6 +234,7 @@ fn main() {
                 if dhcp_test {
                     let r = dhcptest::run(ctx, our_mac);
                     mlan::disconnect();
+                    mlan::shutdown();
                     match r {
                         Ok(msg) => println!("mrvl8897d: {msg}"),
                         Err(msg) => {
@@ -220,6 +242,11 @@ fn main() {
                             std::process::exit(1);
                         }
                     }
+                } else if serve {
+                    // Detach from the shell, then serve until killed.
+                    daemon::Daemon::new_unsupervised(move |d| {
+                        serve::run(d, &mut handle, ctx, our_mac, "wlan0")
+                    });
                 } else {
                     mlan::disconnect();
                 }

@@ -118,6 +118,11 @@ pub fn download(bar: &Bar, image: &[u8], log: &mut dyn FnMut(String)) -> Result<
     log(format!("DMA buffer at {phys:#x}"));
 
     bar.write(HOST_INT_MASK, 0);
+    // "Driver ready" before the download, as MLAN's wlan_pcie_init does
+    // (REG_DRV_READY = scratch 12). Written only afterwards, the firmware
+    // came up with commands and RX working but never consumed TX
+    // descriptors.
+    bar.write(SCRATCH12, FW_READY);
 
     let mut sent = 0usize;
     let mut blocks = 0u32;
@@ -175,7 +180,6 @@ pub fn download(bar: &Bar, image: &[u8], log: &mut dyn FnMut(String)) -> Result<
     }
 
     bar.write(HOST_INT_STATUS_MASK, HOST_INT_ALL);
-    bar.write(SCRATCH12, FW_READY);
     wait_ready(bar, Duration::from_secs(30))?;
 
     Ok(Stats {
@@ -185,3 +189,4 @@ pub fn download(bar: &Bar, image: &[u8], log: &mut dyn FnMut(String)) -> Result<
         elapsed: start.elapsed(),
     })
 }
+

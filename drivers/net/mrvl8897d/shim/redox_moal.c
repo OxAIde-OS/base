@@ -438,8 +438,12 @@ static mlan_status moal_init_fw_complete(t_void *pmoal, mlan_status status)
 	return MLAN_STATUS_SUCCESS;
 }
 
+static volatile int g_shutdown_done;
+
 static mlan_status moal_shutdown_fw_complete(t_void *pmoal, mlan_status status)
 {
+	logf_("firmware shutdown complete: status %d", (int)status);
+	g_shutdown_done = 1;
 	return MLAN_STATUS_SUCCESS;
 }
 
@@ -755,6 +759,17 @@ static mlan_status do_ioctl(pmlan_ioctl_req req, t_u32 timeout_ms)
 
 /* Full active scan, then log the scan table. Returns the number of BSSs
  * found, or -1. */
+static int g_scan_quiet;
+
+static int scan_quiet(void)
+{
+	extern int redox_mlan_scan(void);
+	g_scan_quiet = 1;
+	int n = redox_mlan_scan();
+	g_scan_quiet = 0;
+	return n;
+}
+
 int redox_mlan_scan(void)
 {
 	static mlan_ds_scan scan;
@@ -790,7 +805,7 @@ int redox_mlan_scan(void)
 	}
 	BSSDescriptor_t *t = (BSSDescriptor_t *)scan.param.scan_resp.pscan_table;
 	t_u32 n = scan.param.scan_resp.num_in_scan_table;
-	for (t_u32 i = 0; i < n; i++) {
+	for (t_u32 i = 0; i < n && !g_scan_quiet; i++) {
 		char ssid[33];
 		t_u32 len = t[i].ssid.ssid_len > 32 ? 32 : t[i].ssid.ssid_len;
 		memcpy(ssid, t[i].ssid.ssid, len);
@@ -865,6 +880,24 @@ static int rsn_force_psk(t_u8 *ie)
 	return 1;
 }
 
+static int scan_quiet(void);
+
+/* Reduce the target BSSs' RSN elements to plain PSK (see rsn_force_psk). */
+static void prepare_targets(const t_u8 *ssid, t_u32 ssid_len)
+{
+	mlan_adapter *a = (mlan_adapter *)g_adapter;
+	int n = 0;
+	for (t_u32 i = 0; i < a->num_in_scan_table; i++) {
+		BSSDescriptor_t *b = &a->pscan_table[i];
+		if (b->ssid.ssid_len != ssid_len ||
+		    memcmp(b->ssid.ssid, ssid, ssid_len) || !b->prsn_ie)
+			continue;
+		if (rsn_force_psk((t_u8 *)b->prsn_ie))
+			n++;
+	}
+	logf_("%d target BSSs offer WPA2-PSK", n);
+}
+
 /* Connect to a WPA2-PSK network with the firmware supplicant, using a
  * precomputed PMK (PBKDF2 of passphrase and SSID). Needs a scan first.
  * Returns 2 when the port is released, 1 if only associated, <= 0 on
@@ -913,8 +946,8 @@ int redox_mlan_connect(const t_u8 *ssid, t_u32 ssid_len, const t_u8 pmk[32])
 	}
 	logf_("PMK handed to firmware supplicant");
 
-	/* Diagnostics: RSN AKM and cipher suites of the target BSSs. */
-	{
+	prepare_targets(ssid, ssid_len);
+	if (0) {
 		mlan_adapter *a = (mlan_adapter *)g_adapter;
 		for (t_u32 i = 0; i < a->num_in_scan_table; i++) {
 			BSSDescriptor_t *b = &a->pscan_table[i];
@@ -963,6 +996,10 @@ int redox_mlan_connect(const t_u8 *ssid, t_u32 ssid_len, const t_u8 pmk[32])
 			redox_mlan_poll();
 			sched_yield();
 		}
+		/* The failed attempt leaves MLAN without a usable scan entry
+		 * (later attempts failed with INVALID_PARAMETER): rescan. */
+		scan_quiet();
+		prepare_targets(ssid, ssid_len);
 	}
 	logf_("association command complete");
 
@@ -1068,4 +1105,24 @@ void redox_mlan_txdiag(void)
 	      (int)wlan_bypass_tx_list_empty(a), (int)wlan_wmm_lists_empty(a),
 	      p ? (int)p->media_connected : -1, p ? (int)p->port_open : -1,
 	      p ? (int)p->wmm.tx_pkts_queued.value : -1, g_tx_inflight);
+}
+
+/* Shut the firmware down (FUNC_SHUTDOWN), so the next driver start gets a
+ * fresh firmware download: a second driver instance on firmware left
+ * running by the first could not transmit. */
+void redox_mlan_shutdown(void)
+{
+	if (!g_adapter)
+		return;
+	g_shutdown_done = 0;
+	mlan_status st = mlan_shutdown_fw(g_adapter);
+	if (st == MLAN_STATUS_PENDING) {
+		t_u64 until = now_ms() + 5000;
+		while (!g_shutdown_done && now_ms() < until) {
+			redox_mlan_poll();
+			sched_yield();
+		}
+	}
+	logf_("shutdown: %d, scratch3 now 0x%x", (int)st,
+	      rs_reg_read(g_ctx, PCIE_SCRATCH_3_REG));
 }
