@@ -118,10 +118,11 @@ impl<const N: usize> DeviceEnumerator<N> {
             let speed_changed = last_speed.is_some_and(|s| s != speed);
             if speed_changed {
                 info!(
-                    "Port {}: speed changed during debounce ({} -> {}), waiting again",
+                    "Port {}: speed changed during debounce ({} -> {}), PORTSC {:#x}, waiting again",
                     port_array_index + 1,
                     last_speed.unwrap_or(0) >> 10,
-                    speed >> 10
+                    speed >> 10,
+                    flags.bits()
                 );
             }
             last_speed = Some(speed);
@@ -134,6 +135,11 @@ impl<const N: usize> DeviceEnumerator<N> {
                 stable_for = Duration::ZERO;
             }
             if waited >= TIMEOUT {
+                info!(
+                    "Port {}: debounce gave up, last PORTSC {:#x}",
+                    port_array_index + 1,
+                    flags.bits()
+                );
                 return None;
             }
             crate::executor::delay(STEP);

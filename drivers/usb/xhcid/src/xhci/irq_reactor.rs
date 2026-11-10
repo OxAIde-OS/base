@@ -374,6 +374,7 @@ impl<const N: usize> IrqReactor<N> {
                 }
 
                 let port = &mut ports[root_port_index];
+                info!("Port {}: PORTSC {:#x} at status change", port_id, port.read());
                 port.clear_changes();
             }
         } else {
