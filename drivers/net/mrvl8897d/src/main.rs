@@ -9,6 +9,7 @@
 //! docs/SP3-WIFI-GPU.md in the redox fork).
 
 mod fw;
+mod mlan;
 mod regs;
 
 use std::path::Path;
@@ -41,12 +42,14 @@ fn main() {
     let mut addr = String::from("0000--01--00.0");
     let mut fw_path = String::from("/usr/lib/firmware/mrvl/pcie8897_uapsta.bin");
     let mut status_only = false;
+    let mut run_mlan = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--addr" => addr = args.next().expect("--addr needs a value"),
             "--fw" => fw_path = args.next().expect("--fw needs a value"),
             "--status" => status_only = true,
+            "--mlan" => run_mlan = true,
             other => {
                 eprintln!("mrvl8897d: unknown argument {other}");
                 std::process::exit(2);
@@ -95,11 +98,6 @@ fn main() {
     if status_only {
         return;
     }
-    if fw::firmware_running(&bar) {
-        println!("mrvl8897d: firmware already running");
-        return;
-    }
-
     let image = match std::fs::read(&fw_path) {
         Ok(img) => img,
         Err(err) => {
@@ -107,17 +105,48 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("mrvl8897d: downloading {} ({} bytes)", fw_path, image.len());
-    match fw::download(&bar, &image, &mut |m| println!("mrvl8897d: {m}")) {
-        Ok(s) => println!(
-            "mrvl8897d: firmware ready: {} bytes in {} blocks ({} CRC retries), {:?}",
-            s.bytes, s.blocks, s.retries, s.elapsed
+    if fw::firmware_running(&bar) {
+        println!("mrvl8897d: firmware already running");
+    } else {
+        println!("mrvl8897d: downloading {} ({} bytes)", fw_path, image.len());
+        match fw::download(&bar, &image, &mut |m| println!("mrvl8897d: {m}")) {
+            Ok(s) => println!(
+                "mrvl8897d: firmware ready: {} bytes in {} blocks ({} CRC retries), {:?}",
+                s.bytes, s.blocks, s.retries, s.elapsed
+            ),
+            Err(err) => {
+                eprintln!(
+                    "mrvl8897d: firmware download failed: {err:?} (firmware status now {:#010x})",
+                    bar.read(regs::SCRATCH3_FW_STATUS)
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+    if !run_mlan {
+        return;
+    }
+
+    let arena = match mlan::Arena::new() {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("mrvl8897d: {err}");
+            std::process::exit(1);
+        }
+    };
+    println!("mrvl8897d: DMA arena at {:#x}", arena.phys_base());
+    let ctx: &'static mlan::Ctx = Box::leak(Box::new(mlan::Ctx {
+        bar,
+        arena: std::sync::Mutex::new(arena),
+    }));
+    match mlan::init(ctx, &image, std::time::Duration::from_secs(20)) {
+        Ok((rel, mac)) => println!(
+            "mrvl8897d: MLAN up: firmware release {:#010x}, MAC {}",
+            rel,
+            mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
         ),
         Err(err) => {
-            eprintln!(
-                "mrvl8897d: firmware download failed: {err:?} (firmware status now {:#010x})",
-                bar.read(regs::SCRATCH3_FW_STATUS)
-            );
+            eprintln!("mrvl8897d: {err}");
             std::process::exit(1);
         }
     }
