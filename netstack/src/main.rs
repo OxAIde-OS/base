@@ -20,21 +20,61 @@ mod router;
 mod scheme;
 
 /// USB network adapters are enumerated by xhcid asynchronously and can show
-/// up a few seconds after netstack starts, so keep looking for a while.
-const ADAPTER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// up a few seconds after netstack starts, and Wi-Fi registers its scheme
+/// only once it is associated, so keep looking for a while.
+const ADAPTER_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 const ADAPTER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+/// When only Wi-Fi is up, give a wired adapter this long to appear first.
+const WIRED_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
+fn is_wireless(scheme: &str) -> bool {
+    scheme.starts_with("network.wlan")
+}
+
+/// Prefer a wired adapter; fall back to Wi-Fi (`network.wlan*`) when no
+/// wired adapter has shown up within `WIRED_GRACE`.
 fn get_network_adapter() -> Result<String> {
     let start = std::time::Instant::now();
     loop {
-        match find_network_adapter() {
-            Ok(adapter) => return Ok(adapter),
-            Err(err) if start.elapsed() >= ADAPTER_WAIT => return Err(err),
-            Err(_) => std::thread::sleep(ADAPTER_POLL),
+        let adapters = list_network_adapters().unwrap_or_default();
+        if let Some(wired) = adapters.iter().find(|a| !is_wireless(a)) {
+            if adapters.len() > 1 {
+                warn!("Multiple network adapters found ({adapters:?}); using {wired}");
+            }
+            return Ok(wired.clone());
         }
+        if let Some(wireless) = adapters.first() {
+            if start.elapsed() >= WIRED_GRACE {
+                info!("No wired network adapter; using {wireless}");
+                return Ok(wireless.clone());
+            }
+        }
+        if start.elapsed() >= ADAPTER_WAIT {
+            bail!("no network adapter found");
+        }
+        std::thread::sleep(ADAPTER_POLL);
     }
 }
 
+fn list_network_adapters() -> Result<Vec<String>> {
+    use std::fs;
+    let mut adapters = vec![];
+    for entry_res in fs::read_dir("/scheme")? {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(scheme) = entry.file_name().into_string() else {
+            continue;
+        };
+        if scheme.starts_with("network") {
+            adapters.push(scheme);
+        }
+    }
+    adapters.sort();
+    Ok(adapters)
+}
+
+#[allow(dead_code)]
 fn find_network_adapter() -> Result<String> {
     use std::fs;
 
