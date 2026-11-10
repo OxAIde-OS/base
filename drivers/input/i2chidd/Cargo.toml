@@ -1,0 +1,13 @@
+[package]
+name = "i2chidd"
+description = "Intel Serial-IO (DesignWare) I2C + HID-over-I2C (Surface Pro 3 touch screen and pen)"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../../common" }
+libredox.workspace = true
+redox_syscall.workspace = true
+
+[lints]
+workspace = true

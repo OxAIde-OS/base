@@ -253,7 +253,9 @@ name = "backlight"
 version = "0.1.0"
 dependencies = [
  "common",
+ "libredox 0.2.0",
  "pcid",
+ "redox_syscall 0.9.5",
 ]
 
 [[package]]
@@ -1144,6 +1146,15 @@ dependencies = [
  "log",
  "redox_syscall 0.9.5",
  "ron",
+]
+
+[[package]]
+name = "i2chidd"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "libredox 0.2.0",
+ "redox_syscall 0.9.5",
 ]
 
 [[package]]

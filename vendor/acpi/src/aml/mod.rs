@@ -1993,16 +1993,22 @@ where
                 (left, right)
             }
             Object::Buffer(ref left) => {
-                let Object::Buffer(ref right) = *right else { panic!() };
-                let left = {
-                    let mut bytes = [0u8; 4];
-                    (bytes[0..left.len()]).copy_from_slice(left);
-                    u32::from_le_bytes(bytes) as u64
-                };
-                let right = {
-                    let mut bytes = [0u8; 4];
-                    (bytes[0..right.len()]).copy_from_slice(right);
-                    u32::from_le_bytes(bytes) as u64
+                /*
+                 * Small field reads (e.g. a 1-bit GPIO field) come back as buffers here, and
+                 * firmware compares them with integers (`If ((RDGP (0x59) == One))`). Take up
+                 * to 8 bytes little-endian, and convert the right operand the same way instead
+                 * of panicking when it is not a buffer.
+                 */
+                fn buf_int(b: &[u8]) -> u64 {
+                    let mut bytes = [0u8; 8];
+                    let n = usize::min(8, b.len());
+                    bytes[..n].copy_from_slice(&b[..n]);
+                    u64::from_le_bytes(bytes)
+                }
+                let left = buf_int(left);
+                let right = match *right {
+                    Object::Buffer(ref right) => buf_int(right),
+                    _ => right.as_integer()?,
                 };
                 (left, right)
             }
