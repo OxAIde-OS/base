@@ -137,6 +137,17 @@ impl Arena {
 pub struct Ctx {
     pub bar: Bar,
     pub arena: Mutex<Arena>,
+    /// Ethernet frames received from MLAN, oldest first.
+    pub rx: Mutex<std::collections::VecDeque<Vec<u8>>>,
+}
+
+#[no_mangle]
+extern "C" fn rs_rx_frame(c: *mut c_void, data: *const u8, len: u32) {
+    let frame = unsafe { core::slice::from_raw_parts(data, len as usize) }.to_vec();
+    let mut q = ctx(c).rx.lock().unwrap();
+    if q.len() < 256 {
+        q.push_back(frame);
+    }
 }
 
 fn ctx<'a>(p: *mut c_void) -> &'a Ctx {
@@ -198,6 +209,34 @@ extern "C" {
     fn redox_mlan_info(fw_release: *mut u32, mac: *mut u8);
     fn redox_mlan_scan() -> c_int;
     fn redox_mlan_connect(ssid: *const u8, ssid_len: u32, pmk: *const u8) -> c_int;
+    fn redox_mlan_tx(frame: *const u8, len: u32) -> c_int;
+    fn redox_mlan_disconnect();
+    fn redox_mlan_txdiag();
+}
+
+pub fn txdiag() {
+    unsafe { redox_mlan_txdiag() }
+}
+
+/// Deauthenticate from the current BSS.
+pub fn disconnect() {
+    unsafe { redox_mlan_disconnect() }
+}
+
+/// Run MLAN's interrupt handling and main process once.
+pub fn poll() {
+    unsafe { redox_mlan_poll() }
+}
+
+/// Queue an Ethernet frame for transmission.
+pub fn tx(frame: &[u8]) -> Result<(), i32> {
+    match unsafe { redox_mlan_tx(frame.as_ptr(), frame.len() as u32) } {
+        0 => {
+            poll(); // let MLAN hand it to the card
+            Ok(())
+        }
+        e => Err(e),
+    }
 }
 
 /// Connect with the firmware supplicant (WPA2-PSK, precomputed PMK).
