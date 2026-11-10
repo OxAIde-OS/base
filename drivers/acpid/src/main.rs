@@ -110,6 +110,23 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     register_sync_scheme(&socket, "acpi", &mut scheme)
         .expect("acpid: failed to register acpi scheme to namespace");
 
+    // EC events (lid, battery, AC) are polled: no SCI/GPE handling yet.
+    // Opened before entering the null namespace.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let mut ec_tick = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
+        .ok();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(t) = ec_tick.as_mut() {
+        use std::os::fd::AsRawFd;
+        event_queue
+            .subscribe(t.as_raw_fd() as usize, 2, EventFlags::READ)
+            .expect("acpid: failed to register EC poll timer");
+        arm_ec_tick(t);
+    }
+
     libredox::call::setrens(0, 0).expect("acpid: failed to enter null namespace");
 
     daemon.ready();
@@ -149,6 +166,15 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             }
             log::info!("Received shutdown request from kernel.");
             mounted = false;
+        } else if ec_tick_fd(&ec_tick) == Some(event.fd) {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if let Some(t) = ec_tick.as_mut() {
+                use std::io::Read;
+                let mut buf = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
+                let _ = t.read(&mut buf);
+                poll_ec_events(&acpi_context);
+                arm_ec_tick(t);
+            }
         } else {
             log::debug!("Received request to unknown fd: {}", event.fd);
             continue;
@@ -161,6 +187,68 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     acpi_context.set_global_s_state(5);
 
     unreachable!("System should have shut down before this is entered");
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn ec_tick_fd(t: &Option<std::fs::File>) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    t.as_ref().map(|f| f.as_raw_fd() as usize)
+}
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn ec_tick_fd(_t: &Option<std::fs::File>) -> Option<usize> {
+    None
+}
+
+/// Re-arm the EC poll timer 200 ms from now.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn arm_ec_tick(t: &mut std::fs::File) {
+    use std::io::{Read, Write};
+    let mut now = syscall::TimeSpec::default();
+    let buf = unsafe {
+        core::slice::from_raw_parts_mut(
+            &mut now as *mut _ as *mut u8,
+            core::mem::size_of::<syscall::TimeSpec>(),
+        )
+    };
+    if t.read(buf).is_ok() {
+        now.tv_nsec += 200_000_000;
+        if now.tv_nsec >= 1_000_000_000 {
+            now.tv_nsec -= 1_000_000_000;
+            now.tv_sec += 1;
+        }
+        let out = unsafe {
+            core::slice::from_raw_parts(
+                &now as *const _ as *const u8,
+                core::mem::size_of::<syscall::TimeSpec>(),
+            )
+        };
+        let _ = t.write(out);
+    }
+}
+
+/// Run the EC's _Qxx handlers for pending EC events (SCI_EVT), as an OSPM
+/// does on the EC's GPE. On the SP3 _Q36/_Q37 update the lid state LIDS.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn poll_ec_events(ctx: &self::acpi::AcpiContext) {
+    use std::str::FromStr;
+    let mut ec = ec::Ec::new();
+    for _ in 0..8 {
+        if !ec.sci_event_pending() {
+            return;
+        }
+        let q = ec.queue_query();
+        if q == 0 {
+            return;
+        }
+        let path = format!("\\_SB.PCI0.SBRG.EC0._Q{q:02X}");
+        match ::acpi::aml::namespace::AmlName::from_str(&path) {
+            Ok(name) => match ctx.aml_eval(name, Vec::new()) {
+                Ok(_) => log::info!("EC event {q:#04x}: ran {path}"),
+                Err(err) => log::debug!("EC event {q:#04x}: {path}: {err:?}"),
+            },
+            Err(_) => log::warn!("EC event {q:#04x}: bad method name {path}"),
+        }
+    }
 }
 
 fn main() {
