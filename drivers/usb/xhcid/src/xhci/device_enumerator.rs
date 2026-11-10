@@ -191,7 +191,13 @@ impl<const N: usize> DeviceEnumerator<N> {
             // USB 2.0 7.1.7.3: let a new connection settle before using it
             // (TATTDB, 100 ms). The Type Cover's magnetic connector bounces;
             // addressing it straight away failed with transaction errors.
-            let flags = if flags.contains(PortFlags::CSC) && flags.contains(PortFlags::CCS) {
+            // Debounce every new, not yet enabled connection. Gating this on
+            // CSC missed it: the reactor clears CSC when the event arrives,
+            // so the enumerator usually saw CSC=0 and reset the port right
+            // away (SP3 Type Cover: still low-speed at that point).
+            let flags = if flags.contains(PortFlags::CCS)
+                && (flags.contains(PortFlags::CSC) || !flags.contains(PortFlags::PED))
+            {
                 match self.debounce(port_array_index) {
                     Some(flags) => flags,
                     None => {
