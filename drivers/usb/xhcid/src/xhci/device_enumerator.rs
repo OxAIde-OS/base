@@ -295,9 +295,36 @@ impl<const N: usize> DeviceEnumerator<N> {
                             info!("Port {}: device gone, not retrying", port_id);
                             break;
                         }
-                        info!("Port {}: attach attempt {} after a port reset", port_id, attempt);
+                        // A device that came up low-speed on a root port and
+                        // never answered: the SP3 Type Cover after a hot
+                        // attach (full speed at cold boot). Its speed is
+                        // latched at the port reset, so give it time to finish
+                        // powering up before resetting again (its own
+                        // reconnect comes ~7.8 s after the last reset).
+                        let low_speed_root = port_id.route_string == 0
+                            && self.hci.ports.lock().unwrap()[port_array_index].speed() == 2;
+                        let settle = if low_speed_root {
+                            Duration::from_millis(if attempt == 2 { 500 } else { 2000 })
+                        } else {
+                            Duration::ZERO
+                        };
+                        info!(
+                            "Port {}: attach attempt {} after {:?} and a port reset",
+                            port_id, attempt, settle
+                        );
+                        crate::executor::delay(settle);
                         let _ = self.hci.reset_port(port_id);
-                        self.hci.ports.lock().unwrap()[port_array_index].clear_prc();
+                        {
+                            let mut ports = self.hci.ports.lock().unwrap();
+                            let port = &mut ports[port_array_index];
+                            port.clear_prc();
+                            info!(
+                                "Port {}: after reset PORTSC {:#x}, speed {}",
+                                port_id,
+                                port.read(),
+                                port.speed()
+                            );
+                        }
                         crate::executor::delay(Duration::from_millis(100));
                     }
                     let result = match crate::executor::block_on_timeout(
