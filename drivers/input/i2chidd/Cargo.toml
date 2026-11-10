@@ -8,6 +8,9 @@ edition = "2021"
 common = { path = "../../common" }
 libredox.workspace = true
 redox_syscall.workspace = true
+log.workspace = true
+inputd = { path = "../../inputd" }
+hidinput = { path = "../hidinput" }
 
 [lints]
 workspace = true

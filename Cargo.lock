@@ -1110,6 +1110,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hidinput"
+version = "0.1.0"
+dependencies = [
+ "inputd",
+ "log",
+ "orbclient",
+ "rehid",
+]
+
+[[package]]
 name = "hidreport"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1153,7 +1163,10 @@ name = "i2chidd"
 version = "0.1.0"
 dependencies = [
  "common",
+ "hidinput",
+ "inputd",
  "libredox 0.2.0",
+ "log",
  "redox_syscall 0.9.5",
 ]
 
@@ -2653,6 +2666,7 @@ dependencies = [
  "anyhow",
  "bitflags 2.13.1",
  "common",
+ "hidinput",
  "inputd",
  "log",
  "orbclient",

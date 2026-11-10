@@ -21,6 +21,7 @@ xhcid = { path = "../../usb/xhcid" }
 
 common = { path = "../../common" }
 inputd = { path = "../../inputd" }
+hidinput = { path = "../hidinput" }
 
 [lints]
 workspace = true

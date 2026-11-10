@@ -1,8 +1,11 @@
 //! HID over I2C on the Surface Pro 3 (N-trig touch screen and pen,
 //! ACPI NTRG0001 at I2C1 0x60). Work in progress.
 //!
-//! `i2chidd --probe`: power up I2C1 and the touch controller through ACPI,
-//! initialise the controller and read the HID and report descriptors.
+//! `i2chidd`: power up I2C1 and the touch controller through ACPI, set up
+//! the controller, reset the device and feed its input reports to inputd
+//! (report handling shared with usbhidd via the hidinput crate).
+//! `i2chidd --probe`: only read the descriptors (report descriptor saved
+//! to /tmp/ntrg-report-desc.bin).
 
 mod acpi;
 mod dw;
@@ -20,36 +23,66 @@ fn le16(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
 }
 
-fn main() {
-    common::init();
-    if std::env::args().nth(1).as_deref() != Some("--probe") {
-        eprintln!("usage: i2chidd --probe");
-        std::process::exit(2);
-    }
+const OP_RESET: u8 = 0x01;
+const OP_SET_POWER: u8 = 0x08;
 
-    for sym in ["_SB.PCI0.I2C1._PS0", "_SB.PCI0.I2C1.TPWR._STA"] {
-        match acpi::eval(sym) {
-            Ok(r) => println!("i2chidd: {sym} -> {}", r.trim()),
-            Err(e) => println!("i2chidd: {e}"),
+/// The parts of the HID-over-I2C descriptor we use.
+struct HidDesc {
+    report_desc_len: u16,
+    report_desc_reg: u16,
+    max_input_len: u16,
+    cmd_reg: u16,
+    vendor: u16,
+    product: u16,
+}
+
+impl HidDesc {
+    fn parse(d: &[u8]) -> Option<HidDesc> {
+        if d.len() < 30 || le16(d, 0) != 30 || le16(d, 2) != 0x0100 {
+            return None;
+        }
+        Some(HidDesc {
+            report_desc_len: le16(d, 4),
+            report_desc_reg: le16(d, 6),
+            max_input_len: le16(d, 10),
+            cmd_reg: le16(d, 16),
+            vendor: le16(d, 20),
+            product: le16(d, 22),
+        })
+    }
+}
+
+fn command(dw: &dw::Dw, desc: &HidDesc, opcode: u8, arg: u8) -> Result<(), dw::Error> {
+    let r = desc.cmd_reg.to_le_bytes();
+    dw.xfer(TOUCH_ADDR, &[r[0], r[1], arg, opcode], 0).map(|_| ())
+}
+
+/// Power on through ACPI (I2C1 D0, touch power resource) and set up the
+/// controller.
+fn bring_up() -> dw::Dw {
+    if let Err(e) = acpi::eval("_SB.PCI0.I2C1._PS0") {
+        log::warn!("i2chidd: {e}");
+    }
+    match acpi::eval("_SB.PCI0.I2C1.TPWR._STA") {
+        Ok(r) if r.contains('1') => {}
+        other => {
+            log::info!("i2chidd: touch power {other:?}, switching it on");
+            if let Err(e) = acpi::eval("_SB.PCI0.I2C1.TPWR._ON") {
+                log::warn!("i2chidd: {e}");
+            }
         }
     }
-    if let Ok(r) = acpi::eval("_SB.PCI0.I2C1.TPWR._STA") {
-        if !r.contains('1') {
-            println!("i2chidd: touch power on: {:?}", acpi::eval("_SB.PCI0.I2C1.TPWR._ON"));
-        }
-    }
-
     let base = match unsafe {
         common::physmap(I2C1_BASE, 4096, Prot { read: true, write: true }, MemoryType::Uncacheable)
     } {
         Ok(p) => p as *mut u8,
         Err(e) => {
-            eprintln!("i2chidd: cannot map I2C1 at {I2C1_BASE:#x}: {e}");
+            log::error!("i2chidd: cannot map I2C1 at {I2C1_BASE:#x}: {e}");
             std::process::exit(1);
         }
     };
     let dw = unsafe { dw::Dw::new(base) };
-    println!(
+    log::info!(
         "i2chidd: I2C1 COMP_TYPE {:#010x} COMP_VER {:#010x} PARAM1 {:#010x} CLK {:#x} RESETS {:#x} GENERAL {:#x}",
         dw.read(dw::COMP_TYPE),
         dw.read(dw::COMP_VER),
@@ -61,46 +94,136 @@ fn main() {
     // Fast mode (400 kHz) counts from the I2C1 FMCN method on the SP3.
     let timing = dw::Timing { hcnt: 0x48, lcnt: 0xA0, hold: 0x09, fast: true };
     if let Err(e) = dw.init(&timing) {
-        eprintln!("i2chidd: controller init failed: {e:?}");
+        log::error!("i2chidd: controller init failed: {e:?}");
         std::process::exit(1);
     }
-    println!("i2chidd: controller initialised (400 kHz)");
+    dw
+}
 
-    let reg = TOUCH_HID_DESC_REG.to_le_bytes();
-    let desc = match dw.xfer(TOUCH_ADDR, &reg, 30) {
+fn read_descriptors(dw: &dw::Dw) -> (HidDesc, Vec<u8>) {
+    let raw = match dw.xfer(TOUCH_ADDR, &TOUCH_HID_DESC_REG.to_le_bytes(), 30) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("i2chidd: reading the HID descriptor failed: {e:?}");
+            log::error!("i2chidd: reading the HID descriptor failed: {e:?}");
             std::process::exit(1);
         }
     };
-    println!("i2chidd: HID descriptor {desc:02x?}");
-    println!(
-        "i2chidd: len {} bcd {:#06x} report desc len {} reg {:#x} input reg {:#x} max input {} output reg {:#x} cmd reg {:#x} data reg {:#x} vendor {:#06x} product {:#06x} version {:#06x}",
-        le16(&desc, 0),
-        le16(&desc, 2),
-        le16(&desc, 4),
-        le16(&desc, 6),
-        le16(&desc, 8),
-        le16(&desc, 10),
-        le16(&desc, 12),
-        le16(&desc, 16),
-        le16(&desc, 18),
-        le16(&desc, 20),
-        le16(&desc, 22),
-        le16(&desc, 24)
+    let Some(desc) = HidDesc::parse(&raw) else {
+        log::error!("i2chidd: not a HID-over-I2C descriptor: {raw:02x?}");
+        std::process::exit(1);
+    };
+    log::info!(
+        "i2chidd: HID {:04x}:{:04x}, report descriptor {} bytes, max input {} bytes",
+        desc.vendor,
+        desc.product,
+        desc.report_desc_len,
+        desc.max_input_len
     );
-    let rlen = le16(&desc, 4) as usize;
-    let rreg = le16(&desc, 6).to_le_bytes();
-    match dw.xfer(TOUCH_ADDR, &rreg, rlen) {
-        Ok(rd) => {
-            let _ = std::fs::write("/tmp/ntrg-report-desc.bin", &rd);
-            println!(
-                "i2chidd: report descriptor {} bytes (saved to /tmp/ntrg-report-desc.bin), starts {:02x?}",
-                rd.len(),
-                &rd[..rd.len().min(16)]
-            );
+    let rd = match dw.xfer(
+        TOUCH_ADDR,
+        &desc.report_desc_reg.to_le_bytes(),
+        usize::from(desc.report_desc_len),
+    ) {
+        Ok(rd) => rd,
+        Err(e) => {
+            log::error!("i2chidd: reading the report descriptor failed: {e:?}");
+            std::process::exit(1);
         }
-        Err(e) => eprintln!("i2chidd: reading the report descriptor failed: {e:?}"),
+    };
+    (desc, rd)
+}
+
+/// Read one input report: the device returns a 2-byte length (including
+/// itself) followed by the report. Length 0 means no report (also the reply
+/// to RESET).
+fn read_input(dw: &dw::Dw, desc: &HidDesc) -> Result<Option<Vec<u8>>, dw::Error> {
+    let buf = dw.xfer(TOUCH_ADDR, &[], usize::from(desc.max_input_len))?;
+    let len = usize::from(le16(&buf, 0));
+    if len <= 2 || len > buf.len() {
+        return Ok(None);
+    }
+    Ok(Some(buf[2..len].to_vec()))
+}
+
+fn main() {
+    common::init();
+    common::setup_logging(
+        "input",
+        "i2c",
+        "i2chidd",
+        common::output_level(),
+        common::file_level(),
+    );
+    let probe = match std::env::args().nth(1).as_deref() {
+        Some("--probe") => true,
+        None => false,
+        Some(_) => {
+            eprintln!("usage: i2chidd [--probe]");
+            std::process::exit(2);
+        }
+    };
+
+    let dw = bring_up();
+    let (desc, report_desc) = read_descriptors(&dw);
+    if probe {
+        let _ = std::fs::write("/tmp/ntrg-report-desc.bin", &report_desc);
+        println!(
+            "i2chidd: {:04x}:{:04x} report descriptor {} bytes saved to /tmp/ntrg-report-desc.bin",
+            desc.vendor,
+            desc.product,
+            report_desc.len()
+        );
+        return;
+    }
+
+    if let Err(e) = command(&dw, &desc, OP_SET_POWER, 0) {
+        log::warn!("i2chidd: SET_POWER ON failed: {e:?}");
+    }
+    if let Err(e) = command(&dw, &desc, OP_RESET, 0) {
+        log::warn!("i2chidd: RESET failed: {e:?}");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // Consume the reset reply and anything queued before it.
+    for _ in 0..8 {
+        if !matches!(read_input(&dw, &desc), Ok(Some(_))) {
+            break;
+        }
+    }
+
+    let mut hid = match hidinput::HidInput::new(&report_desc) {
+        Ok(h) => h,
+        Err(e) => {
+            log::error!("i2chidd: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut display = match inputd::ProducerHandle::new() {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!("i2chidd: cannot open inputd: {e}");
+            std::process::exit(1);
+        }
+    };
+    log::info!("i2chidd: touch screen ready (polling)");
+
+    // TODO: wait on the touch interrupt (GSI 34, level, active low)
+    // instead of polling.
+    let mut errors = 0u32;
+    loop {
+        match read_input(&dw, &desc) {
+            Ok(Some(report)) => {
+                errors = 0;
+                hid.handle_report(&report, &mut display, &mut |_| {});
+                continue; // more may be queued
+            }
+            Ok(None) => {}
+            Err(e) => {
+                errors += 1;
+                if errors <= 5 {
+                    log::warn!("i2chidd: input read failed: {e:?}");
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
     }
 }
