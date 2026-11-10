@@ -20,6 +20,38 @@ fn parse_hex(s: &str) -> Option<u64> {
 
 fn main() {
     let mut args = std::env::args().skip(1);
+    let first = std::env::args().nth(1);
+    if first.as_deref() == Some("--phys") {
+        // pciprobe --phys ADDR LEN: hex dump of physical memory (read-only,
+        // write-back mapping; meant for firmware code/data in reserved RAM).
+        common::init();
+        let a: Vec<String> = std::env::args().skip(2).collect();
+        let (Some(base), Some(len)) = (
+            a.first().and_then(|v| parse_hex(v)),
+            a.get(1).and_then(|v| parse_hex(v)),
+        ) else {
+            eprintln!("usage: pciprobe --phys ADDR LEN (hex)");
+            std::process::exit(2);
+        };
+        let page = base & !0xfff;
+        let span = ((base + len + 0xfff) & !0xfff) - page;
+        let ptr = unsafe {
+            common::physmap(
+                page as usize,
+                span as usize,
+                common::Prot { read: true, write: false },
+                MemoryType::Writeback,
+            )
+        }
+        .expect("physmap failed") as *const u8;
+        let off = (base - page) as usize;
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.add(off), len as usize) };
+        for (i, chunk) in bytes.chunks(16).enumerate() {
+            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            println!("{:016x}: {}", base + (i * 16) as u64, hex.join(" "));
+        }
+        return;
+    }
     let Some(addr) = args.next() else {
         eprintln!("usage: pciprobe <addr e.g. 0000--01--00.0> [--mem] [BAR:OFFSET ...]");
         std::process::exit(1);
