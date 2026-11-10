@@ -196,6 +196,15 @@ extern "C" {
     fn redox_mlan_poll();
     fn redox_mlan_state() -> c_int;
     fn redox_mlan_info(fw_release: *mut u32, mac: *mut u8);
+    fn redox_mlan_scan() -> c_int;
+}
+
+/// Active scan of all channels; results are logged. Returns the BSS count.
+pub fn scan() -> Result<usize, String> {
+    match unsafe { redox_mlan_scan() } {
+        n if n >= 0 => Ok(n as usize),
+        _ => Err("scan failed".into()),
+    }
 }
 
 /// Register with MLAN and run firmware init (GET_HW_SPEC and the rest of

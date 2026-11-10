@@ -442,9 +442,14 @@ static mlan_status moal_recv_event(t_void *pmoal, pmlan_event pmevent)
 	return MLAN_STATUS_SUCCESS;
 }
 
+static volatile int g_ioctl_done;
+static volatile mlan_status g_ioctl_status;
+
 static mlan_status moal_ioctl_complete(t_void *pmoal, pmlan_ioctl_req req,
 				       mlan_status status)
 {
+	g_ioctl_status = status;
+	g_ioctl_done = 1;
 	return MLAN_STATUS_SUCCESS;
 }
 
@@ -597,6 +602,79 @@ void redox_mlan_poll(void)
 	run_timers();
 	mlan_interrupt(0, g_adapter);
 	mlan_main_process(g_adapter);
+}
+
+/* Issue an ioctl and poll until it completes. `req` must stay valid. */
+static mlan_status do_ioctl(pmlan_ioctl_req req, t_u32 timeout_ms)
+{
+	g_ioctl_done = 0;
+	mlan_status st = mlan_ioctl(g_adapter, req);
+	if (st != MLAN_STATUS_PENDING)
+		return st;
+	t_u64 until = now_ms() + timeout_ms;
+	while (!g_ioctl_done) {
+		redox_mlan_poll();
+		if (now_ms() > until) {
+			logf_("ioctl 0x%x timed out", req->req_id);
+			return MLAN_STATUS_FAILURE;
+		}
+		sched_yield();
+	}
+	return g_ioctl_status;
+}
+
+/* Full active scan, then log the scan table. Returns the number of BSSs
+ * found, or -1. */
+int redox_mlan_scan(void)
+{
+	static mlan_ds_scan scan;
+	static mlan_ioctl_req req;
+
+	memset(&scan, 0, sizeof(scan));
+	memset(&req, 0, sizeof(req));
+	scan.sub_command = MLAN_OID_SCAN_NORMAL;
+	scan.param.scan_req.scan_mode = MLAN_SCAN_MODE_ANY;
+	scan.param.scan_req.scan_type = MLAN_SCAN_TYPE_ACTIVE;
+	req.req_id = MLAN_IOCTL_SCAN;
+	req.action = MLAN_ACT_SET;
+	req.bss_index = 0;
+	req.pbuf = (t_u8 *)&scan;
+	req.buf_len = sizeof(scan);
+	mlan_status st = do_ioctl(&req, 20000);
+	if (st != MLAN_STATUS_SUCCESS) {
+		logf_("scan failed: %d", (int)st);
+		return -1;
+	}
+
+	memset(&scan, 0, sizeof(scan));
+	memset(&req, 0, sizeof(req));
+	scan.sub_command = MLAN_OID_SCAN_NORMAL;
+	req.req_id = MLAN_IOCTL_SCAN;
+	req.action = MLAN_ACT_GET;
+	req.pbuf = (t_u8 *)&scan;
+	req.buf_len = sizeof(scan);
+	st = do_ioctl(&req, 5000);
+	if (st != MLAN_STATUS_SUCCESS) {
+		logf_("reading scan table failed: %d", (int)st);
+		return -1;
+	}
+	BSSDescriptor_t *t = (BSSDescriptor_t *)scan.param.scan_resp.pscan_table;
+	t_u32 n = scan.param.scan_resp.num_in_scan_table;
+	for (t_u32 i = 0; i < n; i++) {
+		char ssid[33];
+		t_u32 len = t[i].ssid.ssid_len > 32 ? 32 : t[i].ssid.ssid_len;
+		memcpy(ssid, t[i].ssid.ssid, len);
+		ssid[len] = 0;
+		for (t_u32 j = 0; j < len; j++)
+			if (ssid[j] < 0x20 || ssid[j] > 0x7e)
+				ssid[j] = '?';
+		t_u8 *m = t[i].mac_address;
+		logf_("BSS %02x:%02x:%02x:%02x:%02x:%02x ch %3u rssi -%d %s%s \"%s\"",
+		      m[0], m[1], m[2], m[3], m[4], m[5], t[i].channel,
+		      (int)t[i].rssi, t[i].prsn_ie ? "RSN " : "",
+		      t[i].pwpa_ie ? "WPA " : "", ssid);
+	}
+	return (int)n;
 }
 
 int redox_mlan_state(void)

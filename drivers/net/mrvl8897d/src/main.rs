@@ -43,6 +43,7 @@ fn main() {
     let mut fw_path = String::from("/usr/lib/firmware/mrvl/pcie8897_uapsta.bin");
     let mut status_only = false;
     let mut run_mlan = false;
+    let mut run_scan = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -50,6 +51,10 @@ fn main() {
             "--fw" => fw_path = args.next().expect("--fw needs a value"),
             "--status" => status_only = true,
             "--mlan" => run_mlan = true,
+            "--scan" => {
+                run_mlan = true;
+                run_scan = true;
+            }
             other => {
                 eprintln!("mrvl8897d: unknown argument {other}");
                 std::process::exit(2);
@@ -148,6 +153,15 @@ fn main() {
         Err(err) => {
             eprintln!("mrvl8897d: {err}");
             std::process::exit(1);
+        }
+    }
+    if run_scan {
+        match mlan::scan() {
+            Ok(n) => println!("mrvl8897d: scan found {n} networks"),
+            Err(err) => {
+                eprintln!("mrvl8897d: {err}");
+                std::process::exit(1);
+            }
         }
     }
 }
