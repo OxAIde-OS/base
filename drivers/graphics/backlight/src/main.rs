@@ -63,7 +63,12 @@ fn main() {
         BLC_PWM_CPU_CTL
     };
     let arg = args.first().cloned();
-    let lid_mode = arg.as_deref() == Some("--lid");
+    if arg.as_deref() == Some("--lid") {
+        // Opens the GPU only when the lid changes: pcid gives a device's
+        // channel to one client at a time, and a permanent holder would
+        // make every `backlight N` fail with ENOLCK.
+        watch_lid(reg);
+    }
 
     let mut handle = match PciFunctionHandle::connect_by_path(&Path::new("/scheme/pci").join(GPU)) {
         Ok(h) => h,
@@ -91,10 +96,6 @@ fn main() {
     let ctl2 = regs.read(reg);
     let period = ctl2 >> 16;
     let current = percent(ctl2);
-
-    if lid_mode {
-        watch_lid(&regs, reg);
-    }
 
     let target = match arg.as_deref() {
         None => {
@@ -167,23 +168,49 @@ fn lid_open() -> Option<bool> {
     Some(digits.parse::<u64>().ok()? != 0)
 }
 
-fn watch_lid(regs: &Regs, reg: usize) -> ! {
+/// Open the GPU's register BAR, run `f`, and release the GPU again.
+fn with_regs<T>(f: impl FnOnce(&Regs) -> T) -> Result<T, String> {
+    let mut handle = PciFunctionHandle::connect_by_path(&Path::new("/scheme/pci").join(GPU))
+        .map_err(|e| format!("cannot open the GPU ({GPU}): {e}"))?;
+    let func = handle.config().func;
+    if func.full_device_id.vendor_id != 0x8086
+        || matches!(func.bars[0], PciBar::None | PciBar::Port(_))
+    {
+        return Err(format!("{GPU} is not Intel graphics with a memory BAR0"));
+    }
+    let bar = unsafe { handle.map_bar(0, MemoryType::Uncacheable) };
+    let regs = Regs {
+        ptr: bar.ptr.as_ptr(),
+        len: bar.bar_size,
+    };
+    Ok(f(&regs))
+}
+
+fn watch_lid(reg: usize) -> ! {
     let mut saved: Option<u32> = None;
     let mut last: Option<bool> = None;
     loop {
         if let Some(open) = lid_open() {
-            if last != Some(open) {
-                let cur = regs.read(reg);
-                if !open {
-                    saved = Some(cur);
-                    regs.write(reg, cur & 0xffff_0000); // duty 0: backlight off
-                    println!("backlight: lid closed, backlight off");
-                } else if let Some(v) = saved.take() {
-                    regs.write(reg, v);
-                    println!("backlight: lid open, backlight restored to {}%", percent(v));
+            if last.is_some() && last != Some(open) {
+                let r = with_regs(|regs| {
+                    let cur = regs.read(reg);
+                    if !open {
+                        saved = Some(cur);
+                        regs.write(reg, cur & 0xffff_0000); // duty 0: backlight off
+                        "lid closed, backlight off".to_string()
+                    } else if let Some(v) = saved.take() {
+                        regs.write(reg, v);
+                        format!("lid open, backlight restored to {}%", percent(v))
+                    } else {
+                        "lid open".to_string()
+                    }
+                });
+                match r {
+                    Ok(msg) => println!("backlight: {msg}"),
+                    Err(err) => eprintln!("backlight: {err}"),
                 }
-                last = Some(open);
             }
+            last = Some(open);
         } else if last.is_none() {
             eprintln!("backlight: cannot read the lid state from acpid");
             last = Some(true);
