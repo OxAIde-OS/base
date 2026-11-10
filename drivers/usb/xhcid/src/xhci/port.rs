@@ -65,6 +65,23 @@ impl Port {
             .write((self.flags_preserved() | PortFlags::CSC).bits());
     }
 
+    /// Clear every change bit. Linux does this for each status change: the
+    /// xHC may not post another Port Status Change Event while any change
+    /// bit is still set, so a stale PEC/PLC hid later (re)connects.
+    pub fn clear_changes(&mut self) {
+        let all = PortFlags::CSC
+            | PortFlags::PEC
+            | PortFlags::WRC
+            | PortFlags::OCC
+            | PortFlags::PRC
+            | PortFlags::PLC
+            | PortFlags::CEC;
+        let pending = self.flags() & all;
+        if !pending.is_empty() {
+            self.portsc.write((self.flags_preserved() | pending).bits());
+        }
+    }
+
     pub fn clear_prc(&mut self) {
         self.portsc
             .write((self.flags_preserved() | PortFlags::PRC).bits());

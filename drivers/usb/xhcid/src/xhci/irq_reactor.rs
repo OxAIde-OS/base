@@ -374,7 +374,7 @@ impl<const N: usize> IrqReactor<N> {
                 }
 
                 let port = &mut ports[root_port_index];
-                port.clear_csc();
+                port.clear_changes();
             }
         } else {
             warn!(

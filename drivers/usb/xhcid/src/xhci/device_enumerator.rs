@@ -53,6 +53,40 @@ impl<const N: usize> DeviceEnumerator<N> {
         }
     }
 
+    /// After a device vanished during a port reset, poll its connection for
+    /// 20 s and requeue the port if it comes back. On the SP3 the Type
+    /// Cover drops off when reset and no status change event was seen for
+    /// its return.
+    fn watch_for_reconnect(&self, port_id: PortId, index: usize) {
+        static WATCHING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let bit = 1u64 << index.min(63);
+        if WATCHING.fetch_or(bit, std::sync::atomic::Ordering::SeqCst) & bit != 0 {
+            return;
+        }
+        let hci = Arc::clone(&self.hci);
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                crate::executor::delay(Duration::from_millis(50));
+                let flags = hci.ports.lock().unwrap()[index].flags();
+                if flags.contains(PortFlags::CCS) {
+                    info!(
+                        "Port {}: device back after {:?} ({:?}), requeueing",
+                        port_id,
+                        start.elapsed(),
+                        flags
+                    );
+                    let _ = hci
+                        .device_enumerator_sender
+                        .send(DeviceEnumerationRequest { port_id });
+                    notify_enumerator();
+                    break;
+                }
+            }
+            WATCHING.fetch_and(!bit, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
     /// USB 2.0 7.1.7.3 / Linux hub_port_debounce: poll every 25 ms until the
     /// connection has been stable (connected, no new connect change) for
     /// 100 ms, giving up after 2 s. Returns the settled port flags.
@@ -218,8 +252,10 @@ impl<const N: usize> DeviceEnumerator<N> {
                         // SP3 Type Cover). Its reconnect raises a new status
                         // change; attaching now only creates a phantom device.
                         info!("Port {}: device disconnected during reset", port_id);
+                        port.clear_changes();
                         // Release the ports lock: power_cycle_port takes it.
                         drop(ports);
+                        self.watch_for_reconnect(port_id, port_array_index);
                         // The SP3 Type Cover dropped off during the reset and
                         // never reconnected; power-cycling the port brings it
                         // back. Limit the attempts so this can't loop.
