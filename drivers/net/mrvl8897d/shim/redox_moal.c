@@ -41,6 +41,8 @@ extern int rs_dma_free(void *ctx, void *virt);
 /* Returns 1 and the bus address if `virt` lies in DMA memory, else 0. */
 extern int rs_dma_phys(void *ctx, const void *virt, t_u64 *phys);
 extern void rs_log(const char *msg);
+/* Received Ethernet frame (copied by Rust before returning). */
+extern void rs_rx_frame(void *ctx, const t_u8 *data, t_u32 len);
 
 static void *g_ctx;
 static t_void *g_adapter;
@@ -441,9 +443,19 @@ static mlan_status moal_shutdown_fw_complete(t_void *pmoal, mlan_status status)
 	return MLAN_STATUS_SUCCESS;
 }
 
+static volatile t_u32 g_tx_inflight;
+int g_tx_doorbell = 1;
+
 static mlan_status moal_send_packet_complete(t_void *pmoal, pmlan_buffer pmbuf,
 					     mlan_status status)
 {
+	/* Our TX buffers (flag set in redox_mlan_tx) go back to the arena. */
+	logf_("tx complete: status %d", (int)status);
+	if (pmbuf && pmbuf->pdesc == (t_void *)&g_tx_inflight) {
+		rs_dma_free(g_ctx, pmbuf);
+		if (g_tx_inflight)
+			g_tx_inflight--;
+	}
 	return MLAN_STATUS_SUCCESS;
 }
 
@@ -455,8 +467,7 @@ static mlan_status moal_recv_complete(t_void *pmoal, pmlan_buffer pmbuf,
 
 static mlan_status moal_recv_packet(t_void *pmoal, pmlan_buffer pmbuf)
 {
-	logf_("rx packet, %u bytes (dropped: no network stack yet)",
-	      pmbuf->data_len);
+	rs_rx_frame(g_ctx, pmbuf->pbuf + pmbuf->data_offset, pmbuf->data_len);
 	return MLAN_STATUS_SUCCESS;
 }
 
@@ -464,9 +475,22 @@ static mlan_status moal_recv_packet(t_void *pmoal, pmlan_buffer pmbuf)
  * -1 = disconnected */
 static volatile int g_link_state;
 
+/* Deferred work requested by MLAN events, run from redox_mlan_poll()
+ * (never from inside the callback, to avoid re-entering MLAN). */
+static volatile int g_rx_work, g_main_again;
+
 static mlan_status moal_recv_event(t_void *pmoal, pmlan_event pmevent)
 {
 	switch (pmevent->event_id) {
+	case MLAN_EVENT_ID_DRV_DEFER_RX_WORK:
+	case MLAN_EVENT_ID_DRV_FLUSH_RX_WORK:
+		g_rx_work = 1;
+		return MLAN_STATUS_SUCCESS;
+	case MLAN_EVENT_ID_DRV_DEFER_HANDLING:
+		g_main_again = 1;
+		return MLAN_STATUS_SUCCESS;
+	case MLAN_EVENT_ID_DRV_SCAN_REPORT:
+		return MLAN_STATUS_SUCCESS;
 	case MLAN_EVENT_ID_DRV_CONNECTED:
 		logf_("event: associated");
 		g_link_state = 1;
@@ -580,7 +604,7 @@ int redox_mlan_start(void *ctx, const t_u8 *fw, t_u32 fw_len)
 	dev.auto_ds = MLAN_INIT_PARA_DISABLED;
 	dev.ps_mode = MLAN_INIT_PARA_DISABLED;
 #ifdef DEBUG_LEVEL1
-	dev.drvdbg = MMSG | MFATAL | MERROR | MCMND | MEVENT | MINFO;
+	dev.drvdbg = MMSG | MFATAL | MERROR | MCMND | MEVENT | MINFO | MDATA | MINTR;
 #endif
 
 	mlan_callbacks *cb = &dev.callbacks;
@@ -698,6 +722,16 @@ void redox_mlan_poll(void)
 	}
 	mlan_main_process(g_adapter);
 	check_adapter("after mlan_main_process");
+	for (int i = 0; i < 8 && (g_rx_work || g_main_again); i++) {
+		if (g_rx_work) {
+			g_rx_work = 0;
+			mlan_rx_process(g_adapter, MNULL);
+		}
+		if (g_main_again) {
+			g_main_again = 0;
+			mlan_main_process(g_adapter);
+		}
+	}
 }
 
 /* Issue an ioctl and poll until it completes. `req` must stay valid. */
@@ -904,20 +938,31 @@ int redox_mlan_connect(const t_u8 *ssid, t_u32 ssid_len, const t_u8 pmk[32])
 		}
 	}
 
-	memset(&bss, 0, sizeof(bss));
-	memset(&req, 0, sizeof(req));
-	bss.sub_command = MLAN_OID_BSS_START;
-	bss.param.ssid_bssid.ssid.ssid_len = ssid_len;
-	memcpy(bss.param.ssid_bssid.ssid.ssid, ssid, ssid_len);
-	req.req_id = MLAN_IOCTL_BSS;
-	req.action = MLAN_ACT_SET;
-	req.pbuf = (t_u8 *)&bss;
-	req.buf_len = sizeof(bss);
-	st = do_ioctl(&req, 20000);
-	if (st != MLAN_STATUS_SUCCESS) {
-		logf_("association failed: %d (status code 0x%x)", (int)st,
-		      req.status_code);
-		return -4;
+	/* Status 30 ("rejected temporarily"): the AP still holds a
+	 * protected association from an earlier run and runs SA Query
+	 * first; try again after a pause. */
+	for (int attempt = 1;; attempt++) {
+		memset(&bss, 0, sizeof(bss));
+		memset(&req, 0, sizeof(req));
+		bss.sub_command = MLAN_OID_BSS_START;
+		bss.param.ssid_bssid.ssid.ssid_len = ssid_len;
+		memcpy(bss.param.ssid_bssid.ssid.ssid, ssid, ssid_len);
+		req.req_id = MLAN_IOCTL_BSS;
+		req.action = MLAN_ACT_SET;
+		req.pbuf = (t_u8 *)&bss;
+		req.buf_len = sizeof(bss);
+		st = do_ioctl(&req, 20000);
+		if (st == MLAN_STATUS_SUCCESS)
+			break;
+		logf_("association attempt %d failed: %d (status code 0x%x)",
+		      attempt, (int)st, req.status_code);
+		if (attempt >= 4)
+			return -4;
+		t_u64 until = now_ms() + 3000;
+		while (now_ms() < until) {
+			redox_mlan_poll();
+			sched_yield();
+		}
 	}
 	logf_("association command complete");
 
@@ -927,4 +972,104 @@ int redox_mlan_connect(const t_u8 *ssid, t_u32 ssid_len, const t_u8 pmk[32])
 		sched_yield();
 	}
 	return g_link_state;
+}
+
+/* Queue one Ethernet frame for transmission. Returns 0 on success. */
+int redox_mlan_tx(const t_u8 *frame, t_u32 len)
+{
+	if (!g_adapter || len == 0 || len > 1514 + 4)
+		return -1;
+	if (g_tx_inflight > 64)
+		return -2; /* back-pressure */
+	t_u32 head = (sizeof(mlan_buffer) + DMA_ALIGNMENT - 1) &
+		     ~(DMA_ALIGNMENT - 1);
+	t_u64 pa;
+	t_u8 *mem = rs_dma_alloc(g_ctx, head + MLAN_MIN_DATA_HEADER_LEN + len,
+				 &pa);
+	if (!mem)
+		return -3;
+	mlan_buffer *b = (mlan_buffer *)mem;
+	memset(b, 0, sizeof(*b));
+	b->pbuf = mem + head;
+	b->data_offset = MLAN_MIN_DATA_HEADER_LEN;
+	b->data_len = len;
+	b->buf_type = MLAN_BUF_TYPE_DATA;
+	b->bss_index = 0;
+	b->pdesc = (t_void *)&g_tx_inflight; /* marks our buffers */
+	memcpy(b->pbuf + b->data_offset, frame, len);
+	g_tx_inflight++;
+	mlan_status st = mlan_send_packet(g_adapter, b);
+	/* Push it to the card now, then (experiment) ring the data doorbell:
+	 * firmware 15.68 did not consume TX descriptors on the write pointer
+	 * update alone. */
+	mlan_main_process(g_adapter);
+	if (g_tx_doorbell)
+		rs_reg_write(g_ctx, PCIE_CPU_INT_EVENT, CPU_INTR_DNLD_RDY);
+	if (st == MLAN_STATUS_PENDING)
+		return 0;
+	/* Completed (or failed) synchronously: no completion callback. */
+	rs_dma_free(g_ctx, b);
+	g_tx_inflight--;
+	return st == MLAN_STATUS_SUCCESS ? 0 : -4;
+}
+
+/* Leave the BSS (deauthenticate), so the AP does not keep a stale
+ * protected association around. */
+void redox_mlan_disconnect(void)
+{
+	static mlan_ds_bss bss;
+	static mlan_ioctl_req req;
+	if (!g_adapter)
+		return;
+	memset(&bss, 0, sizeof(bss));
+	memset(&req, 0, sizeof(req));
+	bss.sub_command = MLAN_OID_BSS_STOP;
+	req.req_id = MLAN_IOCTL_BSS;
+	req.action = MLAN_ACT_SET;
+	req.pbuf = (t_u8 *)&bss;
+	req.buf_len = sizeof(bss);
+	mlan_status st = do_ioctl(&req, 5000);
+	logf_("disconnect: %d", (int)st);
+}
+
+/* Debug: why queued TX frames do not go out. */
+void redox_mlan_txdiag(void)
+{
+	mlan_adapter *a = (mlan_adapter *)g_adapter;
+	if (!a)
+		return;
+	mlan_private *p = a->priv[0];
+	{
+		const mlan_pcie_card_reg *r = a->pcard_pcie->reg;
+		logf_("txdiag: hw TXBD rdptr 0x%x wrptr 0x%x, sw rdptr 0x%x wrptr 0x%x pending %u",
+		      rs_reg_read(g_ctx, r->reg_txbd_rdptr),
+		      rs_reg_read(g_ctx, r->reg_txbd_wrptr),
+		      a->pcard_pcie->txbd_rdptr, a->pcard_pcie->txbd_wrptr,
+		      (unsigned)a->pcard_pcie->txbd_pending);
+	}
+	{
+		mlan_pcie_data_buf *d =
+			(mlan_pcie_data_buf *)a->pcard_pcie->txbd_ring[0];
+		pmlan_buffer mb = a->pcard_pcie->tx_buf_list[0];
+		if (d)
+			logf_("txdiag: bd0 flags 0x%x offset %u frag_len %u len %u paddr 0x%llx",
+			      d->flags, d->offset, d->frag_len, d->len,
+			      (unsigned long long)d->paddr);
+		if (mb) {
+			t_u8 *p0 = mb->pbuf + mb->data_offset;
+			t_u64 pa = 0;
+			rs_dma_phys(g_ctx, p0, &pa);
+			char hex[200];
+			int n = 0;
+			for (int i = 0; i < 40 && n < 190; i++)
+				n += snprintf(hex + n, sizeof(hex) - n, "%02x", p0[i]);
+			logf_("txdiag: buf0 pa 0x%llx data_len %u: %s",
+			      (unsigned long long)pa, mb->data_len, hex);
+		}
+	}
+	logf_("txdiag: data_sent=%d ps_state=%d tx_lock=%d bypass_empty=%d wmm_empty=%d media_connected=%d port_open=%d queued=%d inflight=%u",
+	      (int)a->data_sent, (int)a->ps_state, (int)a->tx_lock_flag,
+	      (int)wlan_bypass_tx_list_empty(a), (int)wlan_wmm_lists_empty(a),
+	      p ? (int)p->media_connected : -1, p ? (int)p->port_open : -1,
+	      p ? (int)p->wmm.tx_pkts_queued.value : -1, g_tx_inflight);
 }

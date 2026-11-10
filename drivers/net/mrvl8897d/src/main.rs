@@ -8,6 +8,7 @@
 //! transport here is our own. No GPL sources are used (see
 //! docs/SP3-WIFI-GPU.md in the redox fork).
 
+mod dhcptest;
 mod fw;
 mod mlan;
 mod regs;
@@ -45,6 +46,7 @@ fn main() {
     let mut run_mlan = false;
     let mut run_scan = false;
     let mut connect_files: Option<(String, String)> = None;
+    let mut dhcp_test = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -60,6 +62,7 @@ fn main() {
                 run_mlan = true;
                 run_scan = true;
             }
+            "--dhcp-test" => dhcp_test = true,
             "--scan" => {
                 run_mlan = true;
                 run_scan = true;
@@ -152,12 +155,17 @@ fn main() {
     let ctx: &'static mlan::Ctx = Box::leak(Box::new(mlan::Ctx {
         bar,
         arena: std::sync::Mutex::new(arena),
+        rx: std::sync::Mutex::new(std::collections::VecDeque::new()),
     }));
+    let mut our_mac = [0u8; 6];
     match mlan::init(ctx, &image, std::time::Duration::from_secs(20)) {
         Ok((rel, mac)) => println!(
             "mrvl8897d: MLAN up: firmware release {:#010x}, MAC {}",
             rel,
-            mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+            {
+                our_mac = mac;
+                mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+            }
         ),
         Err(err) => {
             eprintln!("mrvl8897d: {err}");
@@ -192,7 +200,22 @@ fn main() {
         let r = mlan::connect(&ssid, &pmk);
         pmk.fill(0);
         match r {
-            Ok(2) => println!("mrvl8897d: connected, WPA2 keys installed"),
+            Ok(2) => {
+                println!("mrvl8897d: connected, WPA2 keys installed");
+                if dhcp_test {
+                    let r = dhcptest::run(ctx, our_mac);
+                    mlan::disconnect();
+                    match r {
+                        Ok(msg) => println!("mrvl8897d: {msg}"),
+                        Err(msg) => {
+                            eprintln!("mrvl8897d: data path test failed: {msg}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    mlan::disconnect();
+                }
+            }
             Ok(n) => println!("mrvl8897d: associated but keys not confirmed (state {n})"),
             Err(err) => {
                 eprintln!("mrvl8897d: {err}");
