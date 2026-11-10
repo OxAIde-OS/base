@@ -197,6 +197,18 @@ extern "C" {
     fn redox_mlan_state() -> c_int;
     fn redox_mlan_info(fw_release: *mut u32, mac: *mut u8);
     fn redox_mlan_scan() -> c_int;
+    fn redox_mlan_connect(ssid: *const u8, ssid_len: u32, pmk: *const u8) -> c_int;
+}
+
+/// Connect with the firmware supplicant (WPA2-PSK, precomputed PMK).
+/// Returns 2 when keys are installed, 1 if only associated.
+pub fn connect(ssid: &[u8], pmk: &[u8; 32]) -> Result<i32, String> {
+    let r = unsafe { redox_mlan_connect(ssid.as_ptr(), ssid.len() as u32, pmk.as_ptr()) };
+    if r > 0 {
+        Ok(r)
+    } else {
+        Err(format!("connect failed ({r})"))
+    }
 }
 
 /// Active scan of all channels; results are logged. Returns the BSS count.
