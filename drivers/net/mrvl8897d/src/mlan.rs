@@ -212,6 +212,12 @@ extern "C" {
     fn redox_mlan_tx(frame: *const u8, len: u32) -> c_int;
     fn redox_mlan_disconnect();
     fn redox_mlan_txdiag();
+    fn redox_mlan_shutdown();
+}
+
+/// Stop the firmware so the next start downloads it again.
+pub fn shutdown() {
+    unsafe { redox_mlan_shutdown() }
 }
 
 pub fn txdiag() {

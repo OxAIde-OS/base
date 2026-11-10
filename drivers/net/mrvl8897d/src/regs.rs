@@ -13,6 +13,7 @@ pub const CPU_INT_EVENT: usize = 0x0c18;
 /// taken the block.
 pub const CPU_INT_STATUS: usize = 0x0c1c;
 pub const CPU_INT_DOORBELL: u32 = 1 << 1;
+/// CPU_INTR_RESET (bit 3) exists but did not restart firmware 15.68.
 /// Host interrupt mask / status-mask registers.
 pub const HOST_INT_MASK: usize = 0x0c34;
 pub const HOST_INT_STATUS_MASK: usize = 0x0c3c;
