@@ -63,6 +63,11 @@ fn main() {
                 // --connect SSID_FILE PMK_FILE (PMK: 64 hex digits)
                 let ssid = args.next().expect("--connect SSID_FILE PMK_FILE");
                 let pmk = args.next().expect("--connect SSID_FILE PMK_FILE");
+                if !Path::new(&ssid).exists() || !Path::new(&pmk).exists() {
+                    // Started at boot without a configured network.
+                    println!("mrvl8897d: no Wi-Fi network configured ({ssid}, {pmk}); exiting");
+                    return;
+                }
                 connect_files = Some((ssid, pmk));
                 run_mlan = true;
                 run_scan = true;
