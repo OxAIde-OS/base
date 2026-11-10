@@ -60,6 +60,7 @@ pub struct Dw {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)] // fields are for Debug output
 pub enum Error {
     NotDesignWare(u32),
     OldCore(u32),

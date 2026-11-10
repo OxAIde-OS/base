@@ -49,6 +49,7 @@ members = [
     "drivers/graphics/virtio-gpud",
 
     "drivers/input/ps2d",
+    "drivers/input/hidinput",
     "drivers/input/usbhidd",
 
     "drivers/net/driver-network",

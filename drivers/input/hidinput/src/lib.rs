@@ -1,0 +1,592 @@
+//! HID input report handling shared by usbhidd (USB) and i2chidd (HID over
+//! I2C): turns parsed reports into Orbital key, mouse, button, scroll and
+//! controller events for inputd. Moved out of usbhidd unchanged apart from
+//! the keyboard LED output report, which the transport now supplies.
+
+use std::collections::HashMap;
+
+use inputd::ProducerHandle;
+use orbclient::KeyEvent as OrbKeyEvent;
+use rehid::hidreport::{Collection, Report};
+use rehid::report_handler::{ReportEvent, ReportHandler};
+use rehid::usage_tables::{GenericDesktopUsage, UsagePage};
+
+pub mod digitizer;
+
+fn send_key_event(display: &mut ProducerHandle, usage_page: u16, usage: u16, pressed: bool) {
+    let scancode = match usage_page {
+        0x07 => match usage {
+            0x04 => orbclient::K_A,
+            0x05 => orbclient::K_B,
+            0x06 => orbclient::K_C,
+            0x07 => orbclient::K_D,
+            0x08 => orbclient::K_E,
+            0x09 => orbclient::K_F,
+            0x0A => orbclient::K_G,
+            0x0B => orbclient::K_H,
+            0x0C => orbclient::K_I,
+            0x0D => orbclient::K_J,
+            0x0E => orbclient::K_K,
+            0x0F => orbclient::K_L,
+            0x10 => orbclient::K_M,
+            0x11 => orbclient::K_N,
+            0x12 => orbclient::K_O,
+            0x13 => orbclient::K_P,
+            0x14 => orbclient::K_Q,
+            0x15 => orbclient::K_R,
+            0x16 => orbclient::K_S,
+            0x17 => orbclient::K_T,
+            0x18 => orbclient::K_U,
+            0x19 => orbclient::K_V,
+            0x1A => orbclient::K_W,
+            0x1B => orbclient::K_X,
+            0x1C => orbclient::K_Y,
+            0x1D => orbclient::K_Z,
+            0x1E => orbclient::K_1,
+            0x1F => orbclient::K_2,
+            0x20 => orbclient::K_3,
+            0x21 => orbclient::K_4,
+            0x22 => orbclient::K_5,
+            0x23 => orbclient::K_6,
+            0x24 => orbclient::K_7,
+            0x25 => orbclient::K_8,
+            0x26 => orbclient::K_9,
+            0x27 => orbclient::K_0,
+            0x28 => orbclient::K_ENTER,
+            0x29 => orbclient::K_ESC,
+            0x2A => orbclient::K_BKSP,
+            0x2B => orbclient::K_TAB,
+            0x2C => orbclient::K_SPACE,
+            0x2D => orbclient::K_MINUS,
+            0x2E => orbclient::K_EQUALS,
+            0x2F => orbclient::K_BRACE_OPEN,
+            0x30 => orbclient::K_BRACE_CLOSE,
+            0x31 => orbclient::K_BACKSLASH,
+            // 0x32 non-us # and ~
+            0x32 => 0x56,
+            0x33 => orbclient::K_SEMICOLON,
+            0x34 => orbclient::K_QUOTE,
+            0x35 => orbclient::K_TICK,
+            0x36 => orbclient::K_COMMA,
+            0x37 => orbclient::K_PERIOD,
+            0x38 => orbclient::K_SLASH,
+            0x39 => orbclient::K_CAPS,
+            0x3A => orbclient::K_F1,
+            0x3B => orbclient::K_F2,
+            0x3C => orbclient::K_F3,
+            0x3D => orbclient::K_F4,
+            0x3E => orbclient::K_F5,
+            0x3F => orbclient::K_F6,
+            0x40 => orbclient::K_F7,
+            0x41 => orbclient::K_F8,
+            0x42 => orbclient::K_F9,
+            0x43 => orbclient::K_F10,
+            0x44 => orbclient::K_F11,
+            0x45 => orbclient::K_F12,
+            0x46 => orbclient::K_PRTSC,
+            0x47 => orbclient::K_SCROLL,
+            // 0x48 pause
+            0x49 => orbclient::K_INS,
+            0x4A => orbclient::K_HOME,
+            0x4B => orbclient::K_PGUP,
+            0x4C => orbclient::K_DEL,
+            0x4D => orbclient::K_END,
+            0x4E => orbclient::K_PGDN,
+            0x4F => orbclient::K_RIGHT,
+            0x50 => orbclient::K_LEFT,
+            0x51 => orbclient::K_DOWN,
+            0x52 => orbclient::K_UP,
+            0x53 => orbclient::K_NUM,
+            0x54 => orbclient::K_NUM_SLASH,
+            0x55 => orbclient::K_NUM_ASTERISK,
+            0x56 => orbclient::K_NUM_MINUS,
+            0x57 => orbclient::K_NUM_PLUS,
+            // Keypad Enter acts as Enter (consoles key on K_ENTER).
+            0x58 => orbclient::K_ENTER,
+            0x59 => orbclient::K_NUM_1,
+            0x5A => orbclient::K_NUM_2,
+            0x5B => orbclient::K_NUM_3,
+            0x5C => orbclient::K_NUM_4,
+            0x5D => orbclient::K_NUM_5,
+            0x5E => orbclient::K_NUM_6,
+            0x5F => orbclient::K_NUM_7,
+            0x60 => orbclient::K_NUM_8,
+            0x61 => orbclient::K_NUM_9,
+            0x62 => orbclient::K_NUM_0,
+            // 0x62 num .
+            // 0x64 non-us \ and |
+            0x64 => orbclient::K_APP,
+            0x66 => orbclient::K_POWER,
+            // 0x67 num =
+            // unmapped values
+            0xE0 => orbclient::K_LEFT_CTRL,
+            0xE1 => orbclient::K_LEFT_SHIFT,
+            0xE2 => orbclient::K_ALT,
+            0xE3 => orbclient::K_LEFT_SUPER,
+            0xE4 => orbclient::K_RIGHT_CTRL,
+            0xE5 => orbclient::K_RIGHT_SHIFT,
+            0xE6 => orbclient::K_ALT_GR,
+            0xE7 => orbclient::K_RIGHT_SUPER,
+            // reserved values
+            _ => {
+                log::warn!("unknown usage_page {:#x} usage {:#x}", usage_page, usage);
+                return;
+            }
+        },
+        _ => {
+            log::warn!("unknown usage_page {:#x}", usage_page);
+            return;
+        }
+    };
+
+    let key_event = OrbKeyEvent {
+        character: '\0',
+        scancode,
+        pressed,
+    };
+
+    match display.write_event(key_event.to_event()) {
+        Ok(_) => (),
+        Err(err) => {
+            log::warn!("failed to send key event to orbital: {}", err);
+        }
+    }
+}
+
+fn send_gamepad_axis(display: &mut ProducerHandle, axis: u16, value: i64) {
+    let event = orbclient::ControllerAxisEvent {
+        // Filled in by inputd
+        id: 0,
+        axis,
+        value: value as i32,
+    };
+
+    match display.write_event(event.to_event()) {
+        Ok(_) => (),
+        Err(err) => {
+            log::warn!("failed to send axis event to orbital: {}", err);
+        }
+    }
+}
+
+fn send_gamepad_button(display: &mut ProducerHandle, button: u16, pressed: bool) {
+    let event = orbclient::ControllerButtonEvent {
+        // Filled in by inputd
+        id: 0,
+        button,
+        pressed,
+    };
+
+    match display.write_event(event.to_event()) {
+        Ok(_) => (),
+        Err(err) => {
+            log::warn!("failed to send button event to orbital: {}", err);
+        }
+    }
+}
+
+
+/// Parsed report descriptor plus the state carried between reports.
+pub struct HidInput {
+    pub handler: ReportHandler,
+    report_collections: HashMap<(Option<u8>, u32), Vec<Collection>>,
+    pub digitizer_map: digitizer::DigitizerMap,
+    left_shift: bool,
+    right_shift: bool,
+    last_mouse_pos: (i32, i32),
+    last_buttons: [bool; 3],
+    gamepad_state: HashMap<(u16, u16), (i64, i64)>,
+    /// Keyboard LED state (bit 0 Num, 1 Caps, 2 Scroll Lock).
+    pub leds: u8,
+    // Diagnostics: log the first reports that change.
+    reports_seen: u32,
+    last_report: Vec<u8>,
+}
+
+impl HidInput {
+    pub fn new(report_desc: &[u8]) -> Result<Self, String> {
+        let handler = ReportHandler::new(report_desc)
+            .map_err(|e| format!("failed to parse report descriptor: {e:?}"))?;
+        let mut report_collections = HashMap::new();
+        for report in handler.descriptor.input_reports() {
+            for field in report.fields() {
+                let key = (report.report_id().map(u8::from), u32::from(field.id()));
+                if let Some(old) = report_collections.get(&key) {
+                    log::warn!(
+                        "key {:?} has old collections {:?} and new collections {:?}",
+                        key,
+                        old,
+                        field.collections()
+                    );
+                    continue;
+                }
+                report_collections.insert(key, field.collections().to_vec());
+            }
+        }
+        let digitizer_map = digitizer::DigitizerMap::new(&handler.descriptor);
+        Ok(HidInput {
+            handler,
+            report_collections,
+            digitizer_map,
+            left_shift: false,
+            right_shift: false,
+            last_mouse_pos: (0, 0),
+            last_buttons: [false; 3],
+            gamepad_state: HashMap::new(),
+            leds: 0,
+            reports_seen: 0,
+            last_report: Vec::new(),
+        })
+    }
+
+    /// Handle one input report (starting with the report ID if the device
+    /// uses them). `set_leds` is called with the new keyboard LED state when
+    /// a lock key is pressed.
+    pub fn handle_report(
+        &mut self,
+        report_buffer: &[u8],
+        display: &mut ProducerHandle,
+        set_leds: &mut dyn FnMut(u8),
+    ) {
+        let handler = &mut self.handler;
+        let report_collections = &self.report_collections;
+        let digitizer_map = &self.digitizer_map;
+        let gamepad_state = &mut self.gamepad_state;
+        let last_report = &mut self.last_report;
+        let mut left_shift = self.left_shift;
+        let mut right_shift = self.right_shift;
+        let mut last_mouse_pos = self.last_mouse_pos;
+        let mut last_buttons = self.last_buttons;
+        let mut leds = self.leds;
+        let mut reports_seen = self.reports_seen;
+
+        let mut mouse_pos = last_mouse_pos;
+        let mut mouse_dx = 0i32;
+        let mut mouse_dy = 0i32;
+        let mut scroll_y = 0i32;
+        let mut buttons = last_buttons;
+        let events: Vec<_> = match handler.handle(report_buffer) {
+            Ok(events) => events.collect(),
+            Err(err) => {
+                log::warn!("failed to parse report {:02X?}: {:?}", &report_buffer[..report_buffer.len().min(16)], err);
+                return;
+            }
+        };
+        if reports_seen < 32 && report_buffer != &last_report[..] {
+            reports_seen += 1;
+            *last_report = report_buffer.to_vec();
+            log::info!(
+                "changed report #{}: {:02X?} -> {} events",
+                reports_seen,
+                &report_buffer[..report_buffer.len().min(20)],
+                events.len()
+            );
+        }
+        for event in events {
+            let field_key = (event.report_id, event.field_id);
+            if digitizer_map.is_secondary(&field_key) {
+                // Orbital has no multitouch; follow the first finger only.
+                continue;
+            }
+            let mut gamepad = false;
+            if let Some(collections) = report_collections.get(&(event.report_id, event.field_id)) {
+                for collection in collections {
+                    for usage in collection.usages() {
+                        match UsagePage::from_repr(usage.usage_page.into()) {
+                            Some(UsagePage::GenericDesktop) => {
+                                match GenericDesktopUsage::from_repr(usage.usage_id.into()) {
+                                    Some(GenericDesktopUsage::GamePad) => {
+                                        gamepad = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else {
+                log::warn!(
+                    "collections missing for report {:?} field {}",
+                    event.report_id,
+                    event.field_id
+                );
+            }
+
+            // Special handling for gamepad
+            //TODO: make this more generic
+            if gamepad {
+                let ReportEvent {
+                    usage_page,
+                    usage,
+                    value,
+                    ..
+                } = event;
+                let last = gamepad_state
+                    .get(&(usage_page, usage))
+                    .map_or(0, |x: &(i64, i64)| x.0);
+                gamepad_state.insert((usage_page, usage), (value, last));
+                if value == last {
+                    continue;
+                }
+                match UsagePage::from_repr(usage_page) {
+                    Some(UsagePage::GenericDesktop) => {
+                        match GenericDesktopUsage::from_repr(usage) {
+                            Some(GenericDesktopUsage::X) => {
+                                send_gamepad_axis(
+                                    display,
+                                    orbclient::CONTROLLER_AXIS_X,
+                                    value,
+                                );
+                            }
+                            Some(GenericDesktopUsage::Y) => {
+                                send_gamepad_axis(
+                                    display,
+                                    orbclient::CONTROLLER_AXIS_Y,
+                                    value,
+                                );
+                            }
+                            Some(GenericDesktopUsage::Z) => {
+                                send_gamepad_axis(
+                                    display,
+                                    orbclient::CONTROLLER_AXIS_Z,
+                                    value,
+                                );
+                            }
+                            Some(GenericDesktopUsage::Rx) => {
+                                send_gamepad_axis(
+                                    display,
+                                    orbclient::CONTROLLER_AXIS_RX,
+                                    value,
+                                );
+                            }
+                            Some(GenericDesktopUsage::Ry) => {
+                                send_gamepad_axis(
+                                    display,
+                                    orbclient::CONTROLLER_AXIS_RY,
+                                    value,
+                                );
+                            }
+                            Some(GenericDesktopUsage::Rz) => {
+                                send_gamepad_axis(
+                                    display,
+                                    orbclient::CONTROLLER_AXIS_RZ,
+                                    value,
+                                );
+                            }
+                            Some(GenericDesktopUsage::DpadLeft) => {
+                                send_gamepad_button(
+                                    display,
+                                    orbclient::CONTROLLER_DPAD_LEFT,
+                                    value != 0,
+                                );
+                            }
+                            Some(GenericDesktopUsage::DpadRight) => {
+                                send_gamepad_button(
+                                    display,
+                                    orbclient::CONTROLLER_DPAD_RIGHT,
+                                    value != 0,
+                                );
+                            }
+                            Some(GenericDesktopUsage::DpadUp) => {
+                                send_gamepad_button(
+                                    display,
+                                    orbclient::CONTROLLER_DPAD_UP,
+                                    value != 0,
+                                );
+                            }
+                            Some(GenericDesktopUsage::DpadDown) => {
+                                send_gamepad_button(
+                                    display,
+                                    orbclient::CONTROLLER_DPAD_DOWN,
+                                    value != 0,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(UsagePage::Button) => {
+                        send_gamepad_button(display, usage, value != 0);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            match UsagePage::from_repr(event.usage_page) {
+                Some(UsagePage::GenericDesktop) => {
+                    match GenericDesktopUsage::from_repr(event.usage) {
+                        Some(GenericDesktopUsage::X) => {
+                            if event.relative {
+                                mouse_dx += event.value as i32;
+                            } else {
+                                mouse_pos.0 = digitizer_map.scale_abs(&field_key, event.value);
+                            }
+                        }
+                        Some(GenericDesktopUsage::Y) => {
+                            if event.relative {
+                                mouse_dy += event.value as i32;
+                            } else {
+                                mouse_pos.1 = digitizer_map.scale_abs(&field_key, event.value);
+                            }
+                        }
+                        Some(GenericDesktopUsage::Wheel) => {
+                            //TODO: what is X scroll?
+                            if event.relative {
+                                scroll_y += event.value as i32;
+                            } else {
+                                log::warn!("absolute mouse wheel not supported");
+                            }
+                        }
+                        unsupported => {
+                            log::info!(
+                                "unsupported generic desktop usage 0x{:X}:0x{:X} ({:?}) value {}",
+                                event.usage_page,
+                                event.usage,
+                                unsupported,
+                                event.value
+                            );
+                        }
+                    }
+                }
+                Some(UsagePage::KeyboardOrKeypad) => {
+                    let (pressed, _shift_opt) = if event.value != 0 {
+                        (true, Some(left_shift | right_shift))
+                    } else {
+                        (false, None)
+                    };
+                    if event.usage == 0xE1 {
+                        left_shift = pressed;
+                    } else if event.usage == 0xE5 {
+                        right_shift = pressed;
+                    }
+                    // Lock keys: the host owns Num/Caps/Scroll Lock and tells the
+                    // keyboard via its LED output report. Compact keyboards also
+                    // switch their embedded number pad on the Num Lock LED.
+                    let lock_bit = match event.usage {
+                        0x53 => 0x01, // Num Lock
+                        0x39 => 0x02, // Caps Lock
+                        0x47 => 0x04, // Scroll Lock
+                        _ => 0,
+                    };
+                    if pressed && lock_bit != 0 {
+                        leds ^= lock_bit;
+                        set_leds(leds);
+                    }
+                    send_key_event(display, event.usage_page, event.usage, pressed);
+                }
+                Some(UsagePage::Button) => {
+                    if event.usage > 0 && event.usage as usize <= buttons.len() {
+                        buttons[event.usage as usize - 1] = event.value != 0;
+                    } else {
+                        log::info!(
+                            "unsupported buttons usage 0x{:X}:0x{:X} value {}",
+                            event.usage_page,
+                            event.usage,
+                            event.value
+                        );
+                    }
+                }
+                Some(UsagePage::Digitizer) if event.usage == digitizer::DIG_TIP_SWITCH => {
+                    // Touch screen / pen contact acts as a left click; a
+                    // touchpad's resting finger does not (see DigitizerMap).
+                    if digitizer_map.tip_click.contains(&field_key) {
+                        buttons[0] = event.value != 0;
+                    }
+                }
+                Some(UsagePage::Digitizer) => {
+                    // In Range, Contact ID, Contact Count, Confidence, Width, ...
+                    log::trace!("digitizer usage 0x{:X} value {}", event.usage, event.value);
+                }
+                _ => {
+                    if event.usage_page >= 0xFF00 {
+                        // Ignore vendor defined event
+                    } else {
+                        log::info!(
+                            "unsupported usage 0x{:X}:0x{:X} value {}",
+                            event.usage_page,
+                            event.usage,
+                            event.value
+                        );
+                    }
+                }
+            }
+        }
+
+        if mouse_pos != last_mouse_pos {
+            last_mouse_pos = mouse_pos;
+
+            // Absolute coordinates are already scaled to 0..=65535 (what
+            // orbital and ps2d use) from each field's logical range.
+            let mouse_event = orbclient::event::MouseEvent {
+                x: mouse_pos.0,
+                y: mouse_pos.1,
+            };
+
+            match display.write_event(mouse_event.to_event()) {
+                Ok(_) => (),
+                Err(err) => {
+                    log::warn!("failed to send mouse event to orbital: {}", err);
+                }
+            }
+        }
+
+        if mouse_dx != 0 || mouse_dy != 0 {
+            // TODO: This is a filter to prevent random mouse jumps
+            if mouse_dx > -127 && mouse_dx < 127 {
+                let mouse_event = orbclient::event::MouseRelativeEvent {
+                    dx: mouse_dx,
+                    dy: mouse_dy,
+                };
+
+                match display.write_event(mouse_event.to_event()) {
+                    Ok(_) => (),
+                    Err(err) => {
+                        log::warn!("failed to send mouse event to orbital: {}", err);
+                    }
+                }
+            }
+        }
+
+        if scroll_y != 0 {
+            let scroll_event = orbclient::event::ScrollEvent { x: 0, y: scroll_y };
+
+            match display.write_event(scroll_event.to_event()) {
+                Ok(_) => (),
+                Err(err) => {
+                    log::warn!("failed to send scroll event to orbital: {}", err);
+                }
+            }
+        }
+
+        if buttons != last_buttons {
+            // Diagnostics for lost clicks on the SP3: which device sent what.
+            log::info!(
+                "button event l={} r={} m={} (was {:?})",
+                buttons[0], buttons[1], buttons[2], last_buttons
+            );
+            last_buttons = buttons;
+
+            let button_event = orbclient::event::ButtonEvent {
+                left: buttons[0],
+                right: buttons[1],
+                middle: buttons[2],
+            };
+
+            match display.write_event(button_event.to_event()) {
+                Ok(_) => (),
+                Err(err) => {
+                    log::warn!("failed to send button event to orbital: {}", err);
+                }
+            }
+        }
+
+
+        self.left_shift = left_shift;
+        self.right_shift = right_shift;
+        self.last_mouse_pos = last_mouse_pos;
+        self.last_buttons = last_buttons;
+        self.leds = leds;
+        self.reports_seen = reports_seen;
+    }
+}
