@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/mman.h>
 
 #include "mlan.h"
 #include "mlan_join.h"
@@ -190,6 +191,29 @@ static mlan_status moal_spin_unlock(t_void *pmoal, t_void *plock)
 
 /* ---- memory ---- */
 
+/* MLAN's own (non-DMA) memory comes from mmap, far from address 0. The
+ * relibc heap starts a few KB above 0, so a write through a NULL struct
+ * pointer silently corrupted MLAN's adapter instead of faulting. */
+#define MLAN_HDR 64
+static void *mlan_alloc(t_u32 size)
+{
+	size_t len = size + MLAN_HDR;
+	void *p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED)
+		return NULL;
+	*(size_t *)p = len;
+	return (char *)p + MLAN_HDR;
+}
+
+static void mlan_free(void *ptr)
+{
+	if (!ptr)
+		return;
+	char *base = (char *)ptr - MLAN_HDR;
+	munmap(base, *(size_t *)base);
+}
+
 static mlan_status moal_malloc(t_void *pmoal, t_u32 size, t_u32 flag,
 			       t_u8 **ppbuf)
 {
@@ -197,7 +221,7 @@ static mlan_status moal_malloc(t_void *pmoal, t_u32 size, t_u32 flag,
 		t_u64 pa;
 		*ppbuf = rs_dma_alloc(g_ctx, size, &pa);
 	} else {
-		*ppbuf = calloc(1, size);
+		*ppbuf = mlan_alloc(size);
 	}
 	return *ppbuf ? MLAN_STATUS_SUCCESS : MLAN_STATUS_RESOURCE;
 }
@@ -205,19 +229,19 @@ static mlan_status moal_malloc(t_void *pmoal, t_u32 size, t_u32 flag,
 static mlan_status moal_mfree(t_void *pmoal, t_u8 *pbuf)
 {
 	if (pbuf && !rs_dma_free(g_ctx, pbuf))
-		free(pbuf);
+		mlan_free(pbuf);
 	return MLAN_STATUS_SUCCESS;
 }
 
 static mlan_status moal_vmalloc(t_void *pmoal, t_u32 size, t_u8 **ppbuf)
 {
-	*ppbuf = calloc(1, size);
+	*ppbuf = mlan_alloc(size);
 	return *ppbuf ? MLAN_STATUS_SUCCESS : MLAN_STATUS_RESOURCE;
 }
 
 static mlan_status moal_vfree(t_void *pmoal, t_u8 *pbuf)
 {
-	free(pbuf);
+	mlan_free(pbuf);
 	return MLAN_STATUS_SUCCESS;
 }
 
@@ -436,9 +460,29 @@ static mlan_status moal_recv_packet(t_void *pmoal, pmlan_buffer pmbuf)
 	return MLAN_STATUS_SUCCESS;
 }
 
+/* 1 = associated (DRV_CONNECTED), 2 = keys done (FW_PORT_RELEASE),
+ * -1 = disconnected */
+static volatile int g_link_state;
+
 static mlan_status moal_recv_event(t_void *pmoal, pmlan_event pmevent)
 {
-	logf_("event 0x%x on bss %u", pmevent->event_id, pmevent->bss_index);
+	switch (pmevent->event_id) {
+	case MLAN_EVENT_ID_DRV_CONNECTED:
+		logf_("event: associated");
+		g_link_state = 1;
+		break;
+	case MLAN_EVENT_ID_FW_PORT_RELEASE:
+		logf_("event: port released (WPA keys installed)");
+		g_link_state = 2;
+		break;
+	case MLAN_EVENT_ID_FW_DISCONNECTED:
+		logf_("event: disconnected");
+		g_link_state = -1;
+		break;
+	default:
+		logf_("event 0x%x on bss %u", pmevent->event_id,
+		      pmevent->bss_index);
+	}
 	return MLAN_STATUS_SUCCESS;
 }
 
@@ -485,6 +529,22 @@ static t_void moal_updata_peer_signal(t_void *pmoal, t_u32 bss_index,
 {
 }
 
+/* Throughput accounting hooks: MLAN calls these unconditionally on the
+ * data path (a NULL here crashed the driver at association). */
+static void moal_tp_accounting(t_void *pmoal, t_void *buf, t_u32 drop_point)
+{
+}
+
+static void moal_tp_accounting_rx_param(t_void *pmoal, unsigned int type,
+					unsigned int rsvd1)
+{
+}
+
+static void moal_amsdu_tp_accounting(t_void *pmoal, t_s32 delay,
+				     t_s32 copy_delay)
+{
+}
+
 /* ---- API for Rust ---- */
 
 /* Register with MLAN, download the firmware (MLAN skips it if the
@@ -511,12 +571,16 @@ int redox_mlan_start(void *ctx, const t_u8 *fw, t_u32 fw_len)
 	/* The 8897 is 2x2; with STREAM_2X2 clear MLAN sends 1x1 antenna
 	 * commands and the firmware rejects them. NXP's default sets all. */
 	dev.feature_control = FEATURE_CTRL_DEFAULT;
+	/* MLAN ANDs the firmware capabilities with this mask. Left at 0 it
+	 * hid everything: no firmware supplicant (PMK silently ignored ->
+	 * 4-way handshake timeout), 2.4 GHz only, no 11n/11ac. */
+	dev.dev_cap_mask = 0xffffffff;
 	/* Polled driver, and the Surface needs auto deep sleep off (per the
 	 * samjay22/MarvellW8897 Surface notes): keep the card awake. */
 	dev.auto_ds = MLAN_INIT_PARA_DISABLED;
 	dev.ps_mode = MLAN_INIT_PARA_DISABLED;
 #ifdef DEBUG_LEVEL1
-	dev.drvdbg = MMSG | MFATAL | MERROR | MCMND | MEVENT;
+	dev.drvdbg = MMSG | MFATAL | MERROR | MCMND | MEVENT | MINFO;
 #endif
 
 	mlan_callbacks *cb = &dev.callbacks;
@@ -567,11 +631,20 @@ int redox_mlan_start(void *ctx, const t_u8 *fw, t_u32 fw_len)
 	cb->moal_hist_data_add = moal_hist_data_add;
 	cb->moal_updata_peer_signal = moal_updata_peer_signal;
 	cb->moal_do_div = moal_do_div;
+	cb->moal_tp_accounting = moal_tp_accounting;
+	cb->moal_tp_accounting_rx_param = moal_tp_accounting_rx_param;
+	cb->moal_amsdu_tp_accounting = moal_amsdu_tp_accounting;
 
 	st = mlan_register(&dev, &g_adapter);
 	if (st != MLAN_STATUS_SUCCESS) {
 		logf_("mlan_register failed: %d", (int)st);
 		return (int)st;
+	}
+	{
+		t_u64 pa = 0;
+		logf_("adapter at %p (%u bytes), in DMA arena: %d", g_adapter,
+		      (unsigned)sizeof(mlan_adapter),
+		      rs_dma_phys(ctx, g_adapter, &pa));
 	}
 	mlan_set_int_mode(g_adapter, PCIE_INT_MODE_LEGACY, 0);
 
@@ -595,13 +668,36 @@ int redox_mlan_start(void *ctx, const t_u8 *fw, t_u32 fw_len)
 	return (int)st;
 }
 
+/* Debug: catch corruption of the adapter (seen during association). */
+static void check_adapter(const char *where)
+{
+	mlan_adapter *a = (mlan_adapter *)g_adapter;
+	static int reported;
+	if (a && (!a->ops.process_int_status || a->hs_activated) && !reported) {
+		reported = 1;
+		t_u64 pa = 0;
+		logf_("ADAPTER CORRUPT at %s: process_int_status=%p hs_activated=%d adapter=%p in_dma=%d size=%u",
+		      where, (void *)a->ops.process_int_status,
+		      (int)a->hs_activated, (void *)a,
+		      rs_dma_phys(g_ctx, a, &pa), (unsigned)sizeof(*a));
+	}
+}
+
 void redox_mlan_poll(void)
 {
 	if (!g_adapter)
 		return;
+	check_adapter("poll start");
 	run_timers();
+	check_adapter("after timers");
 	mlan_interrupt(0, g_adapter);
+	check_adapter("after mlan_interrupt");
+	if (((mlan_adapter *)g_adapter)->ops.process_int_status == MNULL) {
+		logf_("refusing mlan_main_process on a corrupt adapter");
+		return;
+	}
 	mlan_main_process(g_adapter);
+	check_adapter("after mlan_main_process");
 }
 
 /* Issue an ioctl and poll until it completes. `req` must stay valid. */
@@ -691,4 +787,144 @@ void redox_mlan_info(t_u32 *fw_release, t_u8 mac[6])
 		memcpy(mac, a->permanent_addr, 6);
 	else
 		memset(mac, 0, 6);
+}
+
+/* Keep only AKM 00-0f-ac:2 (PSK) in an RSN element, in place. MLAN picks
+ * PSK-SHA256 whenever the AP offers it, which the 8897's firmware
+ * supplicant (2016) cannot complete: WPA2/WPA3 transition APs then
+ * deauthenticate with reason 15 (4-way handshake timeout). Returns 1 if
+ * the element now offers plain PSK. */
+static int rsn_force_psk(t_u8 *ie)
+{
+	t_u32 len = ie[1];
+	t_u8 *d = ie + 2;
+	if (len < 2 + 4 + 2)
+		return 0;
+	t_u32 off = 2 + 4; /* version, group cipher */
+	t_u16 npair = d[off] | (d[off + 1] << 8);
+	off += 2 + 4 * npair;
+	if (off + 2 > len)
+		return 0;
+	t_u16 nakm = d[off] | (d[off + 1] << 8);
+	t_u32 akm_off = off + 2;
+	if (akm_off + 4 * nakm > len)
+		return 0;
+	int has_psk = 0;
+	for (t_u16 i = 0; i < nakm; i++) {
+		t_u8 *a = d + akm_off + 4 * i;
+		if (a[0] == 0x00 && a[1] == 0x0f && a[2] == 0xac && a[3] == 2)
+			has_psk = 1;
+	}
+	if (!has_psk)
+		return 0;
+	if (nakm == 1)
+		return 1;
+	t_u32 tail = akm_off + 4 * nakm;
+	d[off] = 1;
+	d[off + 1] = 0;
+	d[akm_off + 0] = 0x00;
+	d[akm_off + 1] = 0x0f;
+	d[akm_off + 2] = 0xac;
+	d[akm_off + 3] = 0x02;
+	memmove(d + akm_off + 4, d + tail, len - tail);
+	ie[1] = len - 4 * (nakm - 1);
+	return 1;
+}
+
+/* Connect to a WPA2-PSK network with the firmware supplicant, using a
+ * precomputed PMK (PBKDF2 of passphrase and SSID). Needs a scan first.
+ * Returns 2 when the port is released, 1 if only associated, <= 0 on
+ * failure. The SSID and PMK are never logged here. */
+int redox_mlan_connect(const t_u8 *ssid, t_u32 ssid_len, const t_u8 pmk[32])
+{
+	static mlan_ds_sec_cfg sec;
+	static mlan_ds_bss bss;
+	static mlan_ioctl_req req;
+	mlan_status st;
+
+	if (ssid_len == 0 || ssid_len > MLAN_MAX_SSID_LENGTH)
+		return -1;
+	g_link_state = 0;
+
+	memset(&sec, 0, sizeof(sec));
+	memset(&req, 0, sizeof(req));
+	sec.sub_command = MLAN_OID_SEC_CFG_EWPA_ENABLED;
+	sec.param.ewpa_enabled = MTRUE;
+	req.req_id = MLAN_IOCTL_SEC_CFG;
+	req.action = MLAN_ACT_SET;
+	req.pbuf = (t_u8 *)&sec;
+	req.buf_len = sizeof(sec);
+	st = do_ioctl(&req, 5000);
+	if (st != MLAN_STATUS_SUCCESS) {
+		logf_("enabling embedded WPA failed: %d", (int)st);
+		return -2;
+	}
+
+	memset(&sec, 0, sizeof(sec));
+	memset(&req, 0, sizeof(req));
+	sec.sub_command = MLAN_OID_SEC_CFG_PASSPHRASE;
+	sec.param.passphrase.ssid.ssid_len = ssid_len;
+	memcpy(sec.param.passphrase.ssid.ssid, ssid, ssid_len);
+	sec.param.passphrase.psk_type = MLAN_PSK_PMK;
+	memcpy(sec.param.passphrase.psk.pmk.pmk, pmk, 32);
+	req.req_id = MLAN_IOCTL_SEC_CFG;
+	req.action = MLAN_ACT_SET;
+	req.pbuf = (t_u8 *)&sec;
+	req.buf_len = sizeof(sec);
+	st = do_ioctl(&req, 5000);
+	memset(&sec, 0, sizeof(sec)); /* drop the PMK copy */
+	if (st != MLAN_STATUS_SUCCESS) {
+		logf_("setting PMK failed: %d", (int)st);
+		return -3;
+	}
+	logf_("PMK handed to firmware supplicant");
+
+	/* Diagnostics: RSN AKM and cipher suites of the target BSSs. */
+	{
+		mlan_adapter *a = (mlan_adapter *)g_adapter;
+		for (t_u32 i = 0; i < a->num_in_scan_table; i++) {
+			BSSDescriptor_t *b = &a->pscan_table[i];
+			if (b->ssid.ssid_len != ssid_len ||
+			    memcmp(b->ssid.ssid, ssid, ssid_len))
+				continue;
+			if (!b->prsn_ie) {
+				logf_("target BSS ch %u: no RSN IE", b->channel);
+				continue;
+			}
+			t_u8 *ie = (t_u8 *)b->prsn_ie;
+			if (!rsn_force_psk(ie))
+				logf_("target BSS ch %u: no plain PSK AKM", b->channel);
+			t_u32 len = ie[1];
+			char hex[300];
+			t_u32 n = 0;
+			for (t_u32 j = 0; j < len + 2 && n + 3 < sizeof(hex); j++)
+				n += snprintf(hex + n, sizeof(hex) - n, "%02x", ie[j]);
+			logf_("target BSS ch %u rssi -%d RSN IE %s", b->channel,
+			      (int)b->rssi, hex);
+		}
+	}
+
+	memset(&bss, 0, sizeof(bss));
+	memset(&req, 0, sizeof(req));
+	bss.sub_command = MLAN_OID_BSS_START;
+	bss.param.ssid_bssid.ssid.ssid_len = ssid_len;
+	memcpy(bss.param.ssid_bssid.ssid.ssid, ssid, ssid_len);
+	req.req_id = MLAN_IOCTL_BSS;
+	req.action = MLAN_ACT_SET;
+	req.pbuf = (t_u8 *)&bss;
+	req.buf_len = sizeof(bss);
+	st = do_ioctl(&req, 20000);
+	if (st != MLAN_STATUS_SUCCESS) {
+		logf_("association failed: %d (status code 0x%x)", (int)st,
+		      req.status_code);
+		return -4;
+	}
+	logf_("association command complete");
+
+	t_u64 until = now_ms() + 20000;
+	while (g_link_state != 2 && g_link_state != -1 && now_ms() < until) {
+		redox_mlan_poll();
+		sched_yield();
+	}
+	return g_link_state;
 }

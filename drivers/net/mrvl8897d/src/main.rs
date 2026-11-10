@@ -44,6 +44,7 @@ fn main() {
     let mut status_only = false;
     let mut run_mlan = false;
     let mut run_scan = false;
+    let mut connect_files: Option<(String, String)> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -51,6 +52,14 @@ fn main() {
             "--fw" => fw_path = args.next().expect("--fw needs a value"),
             "--status" => status_only = true,
             "--mlan" => run_mlan = true,
+            "--connect" => {
+                // --connect SSID_FILE PMK_FILE (PMK: 64 hex digits)
+                let ssid = args.next().expect("--connect SSID_FILE PMK_FILE");
+                let pmk = args.next().expect("--connect SSID_FILE PMK_FILE");
+                connect_files = Some((ssid, pmk));
+                run_mlan = true;
+                run_scan = true;
+            }
             "--scan" => {
                 run_mlan = true;
                 run_scan = true;
@@ -158,6 +167,33 @@ fn main() {
     if run_scan {
         match mlan::scan() {
             Ok(n) => println!("mrvl8897d: scan found {n} networks"),
+            Err(err) => {
+                eprintln!("mrvl8897d: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some((ssid_file, pmk_file)) = connect_files {
+        let ssid = std::fs::read(&ssid_file).expect("cannot read SSID file");
+        let ssid: Vec<u8> = ssid.strip_suffix(b"\n").unwrap_or(&ssid).to_vec();
+        let hex = std::fs::read_to_string(&pmk_file).expect("cannot read PMK file");
+        let hex = hex.trim();
+        let mut pmk = [0u8; 32];
+        if hex.len() != 64
+            || (0..32).any(|i| {
+                u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+                    .map(|b| pmk[i] = b)
+                    .is_err()
+            })
+        {
+            eprintln!("mrvl8897d: PMK file must hold 64 hex digits");
+            std::process::exit(1);
+        }
+        let r = mlan::connect(&ssid, &pmk);
+        pmk.fill(0);
+        match r {
+            Ok(2) => println!("mrvl8897d: connected, WPA2 keys installed"),
+            Ok(n) => println!("mrvl8897d: associated but keys not confirmed (state {n})"),
             Err(err) => {
                 eprintln!("mrvl8897d: {err}");
                 std::process::exit(1);
