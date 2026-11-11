@@ -14,6 +14,9 @@ use common::{MemoryType, Prot};
 
 /// I2C1 (ACPI INT33C3) MMIO window from its _CRS on the SP3.
 const I2C1_BASE: usize = 0xFE10_5000;
+/// I2C1's PCI config space in ACPI mode (SIRC.CNTR(3)); PMCSR at +0x84.
+const I2C1_CFG: usize = 0xFE10_6000;
+const PMCSR: usize = 0x84;
 /// N-trig touch controller (TCH1): I2C address and HID descriptor
 /// register (from its _DSM, function 1).
 const TOUCH_ADDR: u16 = 0x60;
@@ -62,6 +65,27 @@ fn command(dw: &dw::Dw, desc: &HidDesc, opcode: u8, arg: u8) -> Result<(), dw::E
 fn bring_up() -> dw::Dw {
     if let Err(e) = acpi::eval("_SB.PCI0.I2C1._PS0") {
         log::warn!("i2chidd: {e}");
+    }
+    // _PS0 only clears the PMCSR power-state bits (D3 -> D0); do it
+    // directly in case acpid could not evaluate it.
+    match unsafe {
+        common::physmap(I2C1_CFG, 4096, Prot { read: true, write: true }, MemoryType::Uncacheable)
+    } {
+        Ok(p) => {
+            let reg = unsafe { (p as *mut u8).add(PMCSR) as *mut u32 };
+            let v = unsafe { core::ptr::read_volatile(reg) };
+            if v & 3 != 0 {
+                unsafe { core::ptr::write_volatile(reg, v & !3) };
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                log::info!(
+                    "i2chidd: I2C1 power D{} -> D{} (PMCSR {:#x})",
+                    v & 3,
+                    unsafe { core::ptr::read_volatile(reg) } & 3,
+                    v
+                );
+            }
+        }
+        Err(e) => log::warn!("i2chidd: cannot map I2C1 config space: {e}"),
     }
     match acpi::eval("_SB.PCI0.I2C1.TPWR._STA") {
         Ok(r) if r.contains('1') => {}

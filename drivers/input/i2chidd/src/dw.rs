@@ -3,7 +3,8 @@
 //!
 //! Register map and the Haswell bring-up steps (enable the functional
 //! clock, pulse the LPSS reset, software mode) follow FreeBSD's ig4(4)
-//! driver (BSD-2-Clause, sys/dev/ichiic).
+//! driver (BSD-2-Clause, sys/dev/ichiic), except the reset polarity,
+//! which on the SP3's Lynx Point-LP is 0 = reset, 3 = running.
 
 use std::time::{Duration, Instant};
 
@@ -110,9 +111,19 @@ impl Dw {
         if clk & 1 == 0 {
             self.write(CLK_PARMS, clk | 1); // functional clock on
         }
-        self.write(RESETS_HSW, 3); // assert
-        self.write(RESETS_HSW, 0); // deassert
-        let ty = self.read(COMP_TYPE);
+        // LPSS private reset register: 0 holds the core in reset, 3 runs it
+        // (measured on the SP3: it reads 3 while the core answers).
+        self.write(RESETS_HSW, 0);
+        delay(Duration::from_micros(10));
+        self.write(RESETS_HSW, 3);
+        let mut ty = self.read(COMP_TYPE);
+        for _ in 0..100 {
+            if ty == COMP_TYPE_DW {
+                break;
+            }
+            delay(Duration::from_micros(10));
+            ty = self.read(COMP_TYPE);
+        }
         if ty != COMP_TYPE_DW {
             return Err(Error::NotDesignWare(ty));
         }
