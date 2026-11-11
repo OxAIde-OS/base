@@ -21,6 +21,26 @@ fn parse_hex(s: &str) -> Option<u64> {
 fn main() {
     let mut args = std::env::args().skip(1);
     let first = std::env::args().nth(1);
+    if first.as_deref() == Some("--inw") || first.as_deref() == Some("--outb") {
+        // pciprobe --inw PORT          read a 16-bit I/O port
+        // pciprobe --outb PORT VALUE   write an 8-bit I/O port
+        use common::io::{Io, Pio};
+        common::init();
+        common::acquire_port_io_rights().expect("pciprobe: no I/O port rights");
+        let a: Vec<u64> = std::env::args().skip(2).filter_map(|v| parse_hex(&v)).collect();
+        match (first.as_deref(), a.as_slice()) {
+            (Some("--inw"), [port]) => println!("{:#06x}: {:#06x}", port, Pio::<u16>::new(*port as u16).read()),
+            (Some("--outb"), [port, val]) => {
+                Pio::<u8>::new(*port as u16).write(*val as u8);
+                println!("wrote {:#04x} to port {:#06x}", val, port);
+            }
+            _ => {
+                eprintln!("usage: pciprobe --inw PORT | --outb PORT VALUE (hex)");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if first.as_deref() == Some("--phys") {
         // pciprobe --phys ADDR LEN: hex dump of physical memory (read-only,
         // write-back mapping; meant for firmware code/data in reserved RAM).
