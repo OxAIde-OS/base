@@ -28,7 +28,7 @@ sf_buf_free(struct sf_buf *sf)
 	(void)sf;
 }
 
-static inline vm_offset_t
+static inline void *
 sf_buf_kva(struct sf_buf *sf)
 {
 	return (PHYS_TO_DMAP(VM_PAGE_TO_PHYS((struct vm_page *)sf)));

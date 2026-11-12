@@ -106,9 +106,9 @@ vm_paddr_t vtophys(const volatile void *va);
 #define pmap_kextract(va) vtophys((const void *)(uintptr_t)(va))
 #define PMAP_HAS_DMAP 1
 void *lkpi_phys_to_dmap(vm_paddr_t pa);
-#define PHYS_TO_DMAP(pa) ((vm_offset_t)lkpi_phys_to_dmap(pa))
+#define PHYS_TO_DMAP(pa) lkpi_phys_to_dmap(pa)	/* void *, as in FreeBSD 15 */
 vm_paddr_t lkpi_dmap_to_phys(vm_offset_t va);
-#define DMAP_TO_PHYS(va) lkpi_dmap_to_phys(va)
+#define DMAP_TO_PHYS(va) lkpi_dmap_to_phys((vm_offset_t)(va))
 
 vm_page_t vm_page_alloc_noobj(int req);
 vm_page_t vm_page_alloc_noobj_contig(int req, u_long npages, vm_paddr_t low, vm_paddr_t high,
@@ -134,16 +134,17 @@ void vm_page_updatefake(vm_page_t m, vm_paddr_t paddr, vm_memattr_t memattr);
 #define PQ_ACTIVE 1
 #define PQ_INACTIVE 0
 
-void pmap_qenter(vm_offset_t va, vm_page_t *m, int count);
-void pmap_qremove(vm_offset_t va, int count);
-vm_offset_t kva_alloc(vm_size_t size);
-void kva_free(vm_offset_t addr, vm_size_t size);
+void pmap_qenter(void *va, vm_page_t *m, int count);
+void pmap_qremove(void *va, int count);
+void *kva_alloc(vm_size_t size);
+void kva_free(void *addr, vm_size_t size);
 void *pmap_mapdev(vm_paddr_t pa, vm_size_t size);
 void *pmap_mapdev_attr(vm_paddr_t pa, vm_size_t size, vm_memattr_t mode);
 void pmap_unmapdev(void *va, vm_size_t size);
-int pmap_change_attr(vm_offset_t va, vm_size_t size, int mode);
+int pmap_change_attr(void *va, vm_size_t size, int mode);
 void pmap_page_set_memattr(vm_page_t m, vm_memattr_t ma);
 void pmap_copy_page(vm_page_t src, vm_page_t dst);
+void pmap_zero_page(vm_page_t m);
 void pmap_invalidate_cache(void);
 void pmap_invalidate_cache_range(vm_offset_t sva, vm_offset_t eva);
 void pmap_force_invalidate_cache_range(vm_offset_t sva, vm_offset_t eva);
@@ -235,5 +236,46 @@ vm_page_t pmap_extract_and_hold(pmap_t pmap, vm_offset_t va, vm_prot_t prot);
 #define vm_cnt_dummy 0
 #define vm_free_count() (1024 * 1024UL)
 #define vm_wait(obj) pause("vmwait", 1)
+
+/* ---- page index and DMAP helpers ---- */
+#define IDX_TO_OFF(idx) (((vm_ooffset_t)(idx)) << PAGE_SHIFT)
+#define OFF_TO_IDX(off) ((vm_pindex_t)(((vm_ooffset_t)(off)) >> PAGE_SHIFT))
+bool lkpi_phys_in_dmap(vm_paddr_t pa);
+#define PHYS_IN_DMAP(pa) lkpi_phys_in_dmap(pa)
+#define DMAP_TO_VM_PAGE(va) PHYS_TO_VM_PAGE(DMAP_TO_PHYS(va))
+struct uma_slab;
+struct uma_slab *vtoslab(vm_offset_t va);
+bool pmap_page_is_mapped(vm_page_t m);
+void vm_pager_page_unswapped(vm_page_t m);
+int vm_fault_disable_pagefaults(void);
+void vm_fault_enable_pagefaults(int save);
+
+/* Iterating an object's pages. */
+void vm_page_iter_init(struct pctrie_iter *pages, vm_object_t object);
+int vm_page_iter_insert(vm_page_t m, vm_object_t object, vm_pindex_t pindex,
+    struct pctrie_iter *pages);
+vm_page_t vm_page_grab_iter(vm_object_t object, vm_pindex_t pindex, int allocflags,
+    struct pctrie_iter *pages);
+void pctrie_iter_reset(struct pctrie_iter *it);
+
+/* Physically contiguous kernel memory. */
+struct domainset;
+struct domainset *lkpi_domainset_rr(void);
+struct domainset *lkpi_domainset_pref(int domain);
+#define DOMAINSET_RR() lkpi_domainset_rr()
+#define DOMAINSET_PREF(domain) lkpi_domainset_pref(domain)
+struct malloc_type;
+void *kmem_alloc_contig(vm_size_t size, int flags, vm_paddr_t low, vm_paddr_t high,
+    u_long alignment, vm_paddr_t boundary, vm_memattr_t memattr);
+void *contigmalloc_domainset(unsigned long size, struct malloc_type *type, struct domainset *ds,
+    int flags, vm_paddr_t low, vm_paddr_t high, unsigned long alignment, vm_paddr_t boundary);
+uma_zone_t uma_zcache_create(const char *name, int size, uma_ctor ctor, uma_dtor dtor,
+    uma_init zinit, uma_fini zfini, int (*zimport)(void *, void **, int, int, int),
+    void (*zrelease)(void *, void **, int), void *arg, int flags);
+
+/* Device pager objects (cdev mmap); linux_compat.c is replaced on Redox. */
+struct cdev_pager_ops;
+vm_object_t cdev_pager_lookup(void *handle);
+void cdev_mgtdev_pager_free_pages(vm_object_t object);
 
 #endif
