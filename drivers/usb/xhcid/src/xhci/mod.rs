@@ -1402,6 +1402,9 @@ impl<const N: usize> Xhci<N> {
         Ok(ring)
     }
 
+    pub fn uses_msi(&self) -> bool {
+        self.uses_msi_interrupts()
+    }
     fn uses_msi_interrupts(&self) -> bool {
         matches!(self.interrupt_method, InterruptMethod::Msi)
     }
