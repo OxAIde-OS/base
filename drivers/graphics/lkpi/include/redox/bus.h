@@ -259,6 +259,9 @@ int bus_teardown_intr(device_t dev, struct resource *r, void *cookie);
 int bus_bind_intr(device_t dev, struct resource *r, int cpu);
 int bus_describe_intr(device_t dev, struct resource *irq, void *cookie, const char *fmt, ...);
 
+/* Root of the backend device tree (pcid functions hang off a pci bus under it). */
+extern device_t root_bus;
+
 /* ---- bus methods called on a parent (dispatched by the backend) ---- */
 struct resource *lkpi_bus_alloc_resource(device_t bus, device_t child, int type, int rid,
     rman_res_t start, rman_res_t end, rman_res_t count, u_int flags);

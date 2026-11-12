@@ -26,9 +26,9 @@ static inline int atomic_fcmpset##SUF##_##NAME(volatile TYPE *p, TYPE *e, TYPE n
 _RLK_ATOMIC_ORDERED(NAME, TYPE, , __ATOMIC_SEQ_CST)                                     \
 _RLK_ATOMIC_ORDERED(NAME, TYPE, _acq, __ATOMIC_ACQUIRE)                                 \
 _RLK_ATOMIC_ORDERED(NAME, TYPE, _rel, __ATOMIC_RELEASE)                                 \
-static inline TYPE atomic_load_##NAME(volatile TYPE *p)                                 \
+static inline TYPE atomic_load_##NAME(const volatile TYPE *p)                                 \
 { return __atomic_load_n(p, __ATOMIC_RELAXED); }                                        \
-static inline TYPE atomic_load_acq_##NAME(volatile TYPE *p)                             \
+static inline TYPE atomic_load_acq_##NAME(const volatile TYPE *p)                             \
 { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }                                        \
 static inline void atomic_store_##NAME(volatile TYPE *p, TYPE v)                        \
 { __atomic_store_n(p, v, __ATOMIC_RELAXED); }                                           \

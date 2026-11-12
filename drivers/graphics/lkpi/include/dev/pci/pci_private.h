@@ -58,6 +58,7 @@ struct pci_devinfo {
 	STAILQ_ENTRY(pci_devinfo) pci_links;
 	struct resource_list resources;
 	pcicfgregs cfg;
+	void *lkpi_host;	/* Redox backend: host handle for config space and BARs */
 };
 
 struct pci_map *pci_find_bar(device_t dev, int reg);
