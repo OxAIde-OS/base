@@ -537,6 +537,12 @@ impl AcpiContext {
         }
     }
 
+    /// The AML namespace has been loaded through a request that carried PCI
+    /// access (the symbol cache is built then).
+    pub fn aml_ready(&self) -> bool {
+        !self.aml_symbols.read().symbols_cache().is_empty()
+    }
+
     pub fn aml_symbols(
         &self,
         pci_fd: Option<&libredox::Fd>,
