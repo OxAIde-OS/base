@@ -27,6 +27,7 @@ CFLAGS=(
     -I "$L/common/include"
     -I "$L/dummy/include"
     -idirafter vendor/freebsd/sys
+    -idirafter vendor/freebsd/sys/contrib/ck/include
     -I "$K/include" -I "$K/include/drm" -I "$K/include/uapi"
     -I "$K/drivers/gpu" -I "$I915" -I "$I915/display"
     '-DKBUILD_MODNAME="i915kms"' -DLINUXKPI_PARAM_PREFIX=i915_ -DI915

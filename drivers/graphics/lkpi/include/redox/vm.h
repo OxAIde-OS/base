@@ -158,7 +158,9 @@ extern u_long vm_cnt_v_free_count_dummy;
  * driver can't map into its client, so the backend's vm_map_find fails and
  * clients use the fmap-based MMAP_OFFSET path instead.
  */
-struct vm_map { vm_size_t size; };
+struct pmap;
+typedef struct pmap *pmap_t;
+struct vm_map { vm_size_t size; pmap_t pmap; };
 struct vmspace { struct vm_map vm_map; };
 #define KERN_SUCCESS 0
 #define KERN_INVALID_ADDRESS 1
@@ -177,6 +179,59 @@ int vm_mmap_to_errno(int rv);
 int vm_object_set_memattr(vm_object_t object, vm_memattr_t memattr);
 vm_page_t vm_page_find_least(vm_object_t object, vm_pindex_t pindex);
 vm_page_t vm_page_next(vm_page_t m);
+/*
+ * vm_object: a GEM shmem object's pages. The backend owns the page array
+ * and lock (lkpi_priv); LinuxKPI reads only these counters.
+ */
+enum obj_type { OBJT_DEFAULT, OBJT_SWAP, OBJT_DEFAULT_PLACEHOLDER, OBJT_VNODE, OBJT_DEVICE,
+    OBJT_PHYS, OBJT_DEAD, OBJT_SG, OBJT_MGTDEVICE };
+typedef u_char objtype_t;
+struct vm_object {
+	int ref_count;
+	int flags;
+	objtype_t type;
+	vm_pindex_t size;		/* in pages */
+	int resident_page_count;
+	vm_memattr_t memattr;
+	void *handle;
+	void *lkpi_priv;		/* backend: pages + lock */
+};
+#define OBJ_UNMANAGED 0x0002
+#define OBJ_FICTITIOUS 0x0001
+#define OBJ_DEAD 0x0008
+#define OBJPR_CLEANONLY 0x1
+#define OBJPR_NOTMAPPED 0x2
+#define OBJPR_VALIDONLY 0x4
+#define VM_PAGER_OK 0
+#define VM_PAGER_BAD 1
+#define VM_PAGER_FAIL 2
+#define VM_PAGER_PEND 3
+#define VM_PAGER_ERROR 4
+#define VM_PAGER_AGAIN 5
+#define VM_ALLOC_NORECLAIM 0x0080
+struct ucred;
+vm_object_t vm_pager_allocate(objtype_t type, void *handle, vm_ooffset_t size, vm_prot_t prot,
+    vm_ooffset_t off, struct ucred *cred);
+int vm_page_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int allocflags);
+void vm_object_page_remove(vm_object_t object, vm_pindex_t start, vm_pindex_t end, int options);
+void vm_object_reference(vm_object_t object);
+void vm_object_deallocate(vm_object_t object);
+
+/*
+ * The "kernel" here is the driver process: kmem pages are DMAP pages, so the
+ * kernel_object range is empty and page addresses always come from the DMAP.
+ */
+extern vm_object_t kernel_object;
+extern vm_offset_t lkpi_kva_min, lkpi_kva_max;
+#define VM_MIN_KERNEL_ADDRESS lkpi_kva_min
+#define VM_MAX_KERNEL_ADDRESS lkpi_kva_max
+#define VM_MAXUSER_ADDRESS ((vm_offset_t)0x00007fffffffffffULL)
+#define UMA_SLAB_MASK (PAGE_SIZE - 1)
+/* Client (userptr) pages: not reachable from a Redox driver; these fail. */
+int vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot_t prot,
+    vm_page_t *ma, int max_count);
+bool vm_map_range_valid(vm_map_t map, vm_offset_t start, vm_offset_t end);
+vm_page_t pmap_extract_and_hold(pmap_t pmap, vm_offset_t va, vm_prot_t prot);
 #define vm_cnt_dummy 0
 #define vm_free_count() (1024 * 1024UL)
 #define vm_wait(obj) pause("vmwait", 1)

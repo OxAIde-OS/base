@@ -403,7 +403,29 @@ int sema_value(struct sema *sema);
 
 /* ---- threads, scheduling ---- */
 struct thread_lkpi_fields;
+struct thread;
+/* signal(3) sets, FreeBSD layout (signals 1..128). */
+typedef struct { uint32_t __bits[4]; } sigset_t;
+#define _SIG_IDX(sig) ((sig) - 1)
+#define _SIG_WORD(sig) (_SIG_IDX(sig) >> 5)
+#define _SIG_BIT(sig) (1U << (_SIG_IDX(sig) & 31))
+#define SIGISMEMBER(set, sig) (((set).__bits[_SIG_WORD(sig)] & _SIG_BIT(sig)) != 0)
+#define SIGADDSET(set, sig) ((set).__bits[_SIG_WORD(sig)] |= _SIG_BIT(sig))
+#define SIGDELSET(set, sig) ((set).__bits[_SIG_WORD(sig)] &= ~_SIG_BIT(sig))
+#define SIGEMPTYSET(set) do { int __i; for (__i = 0; __i < 4; __i++) (set).__bits[__i] = 0; } while (0)
+#define SIGISEMPTY(set) (((set).__bits[0] | (set).__bits[1] | (set).__bits[2] | (set).__bits[3]) == 0)
+#define SIGSETOR(set1, set2) do { int __i; for (__i = 0; __i < 4; __i++) (set1).__bits[__i] |= (set2).__bits[__i]; } while (0)
+#define SIGSETNAND(set1, set2) do { int __i; for (__i = 0; __i < 4; __i++) (set1).__bits[__i] &= ~(set2).__bits[__i]; } while (0)
+#ifndef SIGKILL
+#define SIGINT 2
+#define SIGKILL 9
+#define SIGTERM 15
+#define SIGSTOP 17
+#endif
 struct proc {
+    LIST_ENTRY(proc) p_list;            /* allproc */
+    TAILQ_HEAD(, thread) p_threads;
+    sigset_t p_siglist;
     pid_t p_pid;
     char p_comm[MAXCOMLEN + 1];
     struct vmspace *p_vmspace;
@@ -413,6 +435,7 @@ struct proc {
 };
 struct thread {
     struct proc *td_proc;
+    TAILQ_ENTRY(thread) td_plist;
     lwpid_t td_tid;
     void *td_lkpi_task;     /* LinuxKPI's struct task_struct */
     int td_pinned;
@@ -426,8 +449,8 @@ struct thread {
     int td_inhibitors;
     void *td_fpop;
     struct { uint64_t sa_dummy; } td_sa;
-    uint64_t td_siglist;
-    uint64_t td_sigmask;
+    sigset_t td_siglist;
+    sigset_t td_sigmask;
     char td_name[MAXCOMLEN + 1];
     struct ucred *td_ucred;
     void *td_retval[2];
@@ -441,6 +464,21 @@ extern struct thread thread0;
 #define TDA_AST 2
 #define TDP_NOFAULTING 0x0100
 #define TDP_NOSLEEPING 0x0200
+#define TDP_ITHREAD 0x00400000
+#define PID_MAX 99999
+LIST_HEAD(proclist, proc);
+extern struct proclist allproc;
+#define FOREACH_PROC_IN_SYSTEM(p) LIST_FOREACH((p), &allproc, p_list)
+#define FOREACH_THREAD_IN_PROC(p, td) TAILQ_FOREACH((td), &(p)->p_threads, td_plist)
+/* Both return with the process locked (PROC_UNLOCK it), or NULL. */
+struct proc *pfind(pid_t pid);
+struct thread *tdfind(lwpid_t tid, pid_t pid);
+struct sx;
+extern struct sx allproc_lock;
+void thread_reap_barrier(void);
+/* Set by linux_current.c at SYSINIT: allocates a thread's task_struct. */
+extern int (*lkpi_alloc_current)(struct thread *, int);
+int linux_alloc_current_noop(struct thread *, int);
 #define TDF_ASTPENDING 0x0800
 #define PRI_MAX_KERN 80
 #define PI_SWI(x) PRI_MIN_KERN
@@ -464,6 +502,11 @@ extern struct thread thread0;
 static inline void sched_pin(void) {}
 static inline void sched_unpin(void) {}
 void sched_relinquish(struct thread *td);
+/* mi_switch(9): yield the CPU (a thread yield on Redox). */
+#define SW_VOL 0x0100
+#define SW_INVOL 0x0200
+#define SWT_RELINQUISH 3
+#define mi_switch(flags) sched_relinquish(curthread)
 #define kern_yield(prio) sched_relinquish(curthread)
 #define maybe_yield() sched_relinquish(curthread)
 #define should_yield() 0
@@ -474,8 +517,10 @@ void sched_relinquish(struct thread *td);
 #define thread_lock(td) ((void)0)
 #define thread_unlock(td) ((void)0)
 #define SRQ_BORING 0
-#define PROC_LOCK(p) ((void)0)
-#define PROC_UNLOCK(p) ((void)0)
+void lkpi_proc_lock(struct proc *p);
+void lkpi_proc_unlock(struct proc *p);
+#define PROC_LOCK(p) lkpi_proc_lock(p)
+#define PROC_UNLOCK(p) lkpi_proc_unlock(p)
 #define PROC_LOCK_ASSERT(p, w) ((void)0)
 #define PHOLD(p) ((void)0)
 #define PRELE(p) ((void)0)
@@ -545,6 +590,8 @@ typedef void (*taskqueue_enqueue_fn)(void *context);
 #define TASK_INIT_FLAGS(task, prio, func, ctx, flags) do { (task)->ta_pending = 0; (task)->ta_priority = (prio); \
     (task)->ta_flags = (flags); (task)->ta_func = (func); (task)->ta_context = (ctx); } while (0)
 #define TASK_INIT(task, prio, func, ctx) TASK_INIT_FLAGS(task, prio, func, ctx, 0)
+#define TASK_INITIALIZER(prio, func, ctx) \
+    { .ta_pending = 0, .ta_priority = (prio), .ta_func = (func), .ta_context = (ctx) }
 #define TASK_NETWORK 0x1
 #define TASKQUEUE_FAST_ENQUEUE 0
 #define TIMEOUT_TASK_INIT(q, tt, prio, func, ctx) lkpi_timeout_task_init((q), (tt), (prio), (func), (ctx))
@@ -583,10 +630,11 @@ enum sysinit_sub_id { SI_SUB_DUMMY = 0, SI_SUB_LOCK = 0x1B00000, SI_SUB_KLD = 0x
     SI_SUB_DRIVERS = 0x3100000, SI_SUB_CONFIGURE = 0x3800000, SI_SUB_VFS = 0x4000000, SI_SUB_PROTO_BEGIN = 0x8000000,
     SI_SUB_INIT_IF = 0x3000000, SI_SUB_KICK_SCHEDULER = 0xa000000, SI_SUB_TASKQ = 0x5200000, SI_SUB_SMP = 0xf000000,
     SI_SUB_LAST = 0xfffffff, SI_SUB_TUNABLES = 0x0700000, SI_SUB_INTRINSIC = 0x0800000, SI_SUB_VM = 0x1000000,
-    SI_SUB_EXEC = 0x2900000, SI_SUB_SYSCALLS = 0x3000000, SI_SUB_CREATE_INIT = 0x3c00000, SI_SUB_PSEUDO = 0x7000000, SI_SUB_ROOT_CONF = 0xb000000 };
+    SI_SUB_EXEC = 0x2900000, SI_SUB_SYSCALLS = 0x3000000, SI_SUB_CREATE_INIT = 0x3c00000, SI_SUB_PSEUDO = 0x7000000, SI_SUB_ROOT_CONF = 0xb000000,
+    SI_SUB_EVENTHANDLER = 0x1C00000 };
 enum sysinit_elem_order { SI_ORDER_FIRST = 0x0000000, SI_ORDER_SECOND = 0x0000001, SI_ORDER_THIRD = 0x0000002,
     SI_ORDER_FOURTH = 0x0000003, SI_ORDER_FIFTH = 0x0000004, SI_ORDER_SIXTH = 0x0000005, SI_ORDER_SEVENTH = 0x0000006,
-    SI_ORDER_EIGHTH = 0x0000007, SI_ORDER_MIDDLE = 0x1000000, SI_ORDER_ANY = 0xfffffff };
+    SI_ORDER_EIGHTH = 0x0000007, SI_ORDER_MIDDLE = 0x1000000, SI_ORDER_ANY = 0xfffffff, SI_ORDER_LAST = 0xfffffff };
 typedef void (*sysinit_cfunc_t)(const void *);
 typedef void (*sysinit_nfunc_t)(void *);
 struct sysinit { enum sysinit_sub_id subsystem; enum sysinit_elem_order order; sysinit_cfunc_t func; const void *udata; };
@@ -614,5 +662,66 @@ int getenv_int(const char *name, int *data);
 int getenv_uint(const char *name, unsigned int *data);
 int getenv_quad(const char *name, int64_t *data);
 int testenv(const char *name);
+
+/* ---- sleepqueue(9): wait channels keyed by address ---- */
+#define SLEEPQ_TYPE 0x0ff
+#define SLEEPQ_SLEEP 0x00
+#define SLEEPQ_CONDVAR 0x01
+#define SLEEPQ_PAUSE 0x02
+#define SLEEPQ_SX 0x03
+#define SLEEPQ_LK 0x04
+#define SLEEPQ_INTERRUPTIBLE 0x100
+#define SLEEPQ_UNFAIR 0x200
+#define SLEEPQ_DROP 0x400
+struct lock_object;
+void sleepq_lock(const void *wchan);
+void sleepq_release(const void *wchan);
+void sleepq_add(const void *wchan, struct lock_object *lock, const char *wmesg, int flags, int queue);
+void sleepq_set_timeout(const void *wchan, int timo);
+void sleepq_wait(const void *wchan, int pri);
+int sleepq_wait_sig(const void *wchan, int pri);
+int sleepq_timedwait(const void *wchan, int pri);
+int sleepq_timedwait_sig(const void *wchan, int pri);
+int sleepq_signal(const void *wchan, int flags, int pri, int queue);
+int sleepq_broadcast(const void *wchan, int flags, int pri, int queue);
+u_int sleepq_sleepcnt(const void *wchan, int queue);
+
+/* ---- DPCPU: per-CPU variables, one slot per CPU ---- */
+#define DPCPU_DEFINE(t, n) t lkpi_dpcpu_##n[MAXCPU]
+#define DPCPU_DEFINE_STATIC(t, n) static t lkpi_dpcpu_##n[MAXCPU]
+#define DPCPU_DECLARE(t, n) extern t lkpi_dpcpu_##n[MAXCPU]
+#define DPCPU_ID_PTR(id, n) (&lkpi_dpcpu_##n[(id)])
+#define DPCPU_PTR(n) DPCPU_ID_PTR(curcpu, n)
+#define DPCPU_GET(n) (*DPCPU_PTR(n))
+#define DPCPU_SET(n, v) (*DPCPU_PTR(n) = (v))
+#define DPCPU_ID_GET(id, n) (*DPCPU_ID_PTR(id, n))
+
+/* ---- uma(9): fixed-size object zones ---- */
+struct uma_zone;
+typedef struct uma_zone *uma_zone_t;
+typedef int (*uma_ctor)(void *mem, int size, void *arg, int flags);
+typedef void (*uma_dtor)(void *mem, int size, void *arg);
+typedef int (*uma_init)(void *mem, int size, int flags);
+typedef void (*uma_fini)(void *mem, int size);
+#define UMA_ALIGN_PTR (sizeof(void *) - 1)
+#define UMA_ALIGN_LONG (sizeof(long) - 1)
+#define UMA_ALIGN_INT (sizeof(int) - 1)
+#define UMA_ALIGN_CHAR (sizeof(char) - 1)
+#define UMA_ALIGN_CACHE (64 - 1)
+#define UMA_ALIGNOF(type) (_Alignof(type) - 1)
+#define UMA_ZONE_ZINIT 0x0002
+#define UMA_ZONE_NOFREE 0x0020
+#define UMA_ZONE_NODUMP 0x0040
+#define UMA_ZONE_PCPU 0x8000
+uma_zone_t uma_zcreate(const char *name, size_t size, uma_ctor ctor, uma_dtor dtor,
+    uma_init uminit, uma_fini fini, int align, uint32_t flags);
+void uma_zdestroy(uma_zone_t zone);
+void *uma_zalloc_arg(uma_zone_t zone, void *arg, int flags);
+void uma_zfree_arg(uma_zone_t zone, void *item, void *arg);
+#define uma_zalloc(zone, flags) uma_zalloc_arg((zone), NULL, (flags))
+#define uma_zfree(zone, item) uma_zfree_arg((zone), (item), NULL)
+int uma_zone_reserve(uma_zone_t zone, int nitems);
+void uma_prealloc(uma_zone_t zone, int itemcnt);
+int uma_zone_set_max(uma_zone_t zone, int nitems);
 
 #endif
