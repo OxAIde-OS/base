@@ -52,8 +52,10 @@ mod xhci;
 fn get_int_method(
     pcid_handle: &mut PciFunctionHandle,
 ) -> (Option<InterruptVector>, InterruptMethod) {
-    if true {
-        //TODO: Fix interrupts.
+    // Interrupt-driven by default (A3 in the SP3 roadmap). `/etc/xhcid-polling`
+    // forces the old polling reactor, which keeps a core busy.
+    if std::path::Path::new("/etc/xhcid-polling").exists() {
+        log::info!("xhcid: /etc/xhcid-polling present, polling");
         return (None, InterruptMethod::Polling);
     }
 
@@ -81,6 +83,10 @@ fn daemon_with_context_size<const N: usize>(
 
     let mut name = pci_config.func.name();
     name.push_str("_xhci");
+    // Set by `--pci`: the scheme of a stopped xhcid can linger in the namespace.
+    if let Ok(suffix) = std::env::var("XHCID_SCHEME_SUFFIX") {
+        name.push_str(&suffix);
+    }
 
     common::setup_logging(
         "usb",
@@ -165,6 +171,21 @@ fn serve_requests<const N: usize>(socket: Arc<Socket>, hci: &Xhci<N>) -> ! {
 const SCHEME_WORKERS: usize = 32;
 
 fn main() {
+    // `xhcid --pci 0000--00--14.0`: start by hand (not from pcid-spawner), for
+    // testing a new build on a running system after stopping the old xhcid.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--pci") {
+        let path = std::path::Path::new("/scheme/pci").join(args.next().expect("--pci needs an address"));
+        if std::env::var_os("XHCID_SCHEME_SUFFIX").is_none() {
+            unsafe { std::env::set_var("XHCID_SCHEME_SUFFIX", "_test") };
+        }
+        daemon::Daemon::new_unsupervised(move |d| {
+            common::init();
+            let handle = PciFunctionHandle::connect_by_path(&path)
+                .unwrap_or_else(|e| panic!("xhcid: cannot open {}: {e}", path.display()));
+            daemon(d, handle)
+        });
+    }
     pcid_interface::pci_daemon(daemon);
 }
 

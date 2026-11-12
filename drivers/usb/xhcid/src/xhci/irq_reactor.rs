@@ -195,7 +195,7 @@ impl<const N: usize> IrqReactor<N> {
     }
 
     fn run_with_irq_file(mut self) -> ! {
-        debug!("Running IRQ reactor with IRQ file and event queue");
+        info!("IRQ reactor: interrupt driven ({})", if self.hci.uses_msi() { "MSI" } else { "INTx" });
 
         let hci_clone = Arc::clone(&self.hci);
         let event_queue =
@@ -204,8 +204,21 @@ impl<const N: usize> IrqReactor<N> {
         event_queue
             .subscribe(irq_fd as usize, 0, event::EventFlags::READ)
             .unwrap();
+        // Waiters register through a channel, not an fd. One whose completion
+        // event was already consumed (kept in `early_events`) would otherwise
+        // wait for the next unrelated interrupt; a short timer picks it up.
+        // It also covers a lost interrupt.
+        let mut timer = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
+            .expect("xhcid irq_reactor: cannot open timer");
+        let timer_fd = timer.as_raw_fd() as usize;
+        event_queue
+            .subscribe(timer_fd, 1, event::EventFlags::READ)
+            .unwrap();
+        arm_timer(&mut timer, 5);
 
-        trace!("IRQ Reactor has created its event queue.");
         let mut event_trb_index = {
             hci_clone
                 .primary_event_ring
@@ -215,73 +228,81 @@ impl<const N: usize> IrqReactor<N> {
                 .next_index()
         };
 
-        trace!("IRQ reactor has grabbed the next index in the event ring.");
-        'trb_loop: loop {
-            let _event = event_queue.next_event().unwrap();
-            trace!("IRQ event queue notified");
-            let mut buffer = [0u8; 8];
-
-            let _ = self
-                .irq_file
-                .as_mut()
-                .unwrap()
-                .irq_handle()
-                .read(&mut buffer)
-                .expect("Failed to read from irq scheme");
-
-            if !self.hci.received_irq() {
-                // continue only when an IRQ to this device was received
-                trace!("no interrupt pending");
-                continue 'trb_loop;
+        let (mut wakeups, mut irqs, mut last_report) = (0u64, 0u64, std::time::Instant::now());
+        loop {
+            let event = event_queue.next_event().unwrap();
+            if event.fd == timer_fd {
+                let mut buf = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
+                let _ = timer.read(&mut buf);
+                let busy = !self.states.is_empty() || !self.early_events.is_empty();
+                arm_timer(&mut timer, if busy { 5 } else { 100 });
             }
 
-            self.mask_interrupts();
+            // Non-blocking: 8 bytes when an interrupt is pending, else 0.
+            let mut count = [0u8; 8];
+            let pending = matches!(
+                self.irq_file.as_mut().unwrap().irq_handle().read(&mut count),
+                Ok(8)
+            );
 
-            trace!("IRQ reactor received an IRQ");
-
-            let _ = self.irq_file.as_mut().unwrap().irq_handle().write(&buffer);
-
-            // TODO: More event rings, probably even with different IRQs.
-
-            let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
-
-            let mut count = 0;
-
-            loop {
-                trace!("count: {}", count);
-
-                match self.process_one_event(&mut event_ring, &mut event_trb_index) {
-                    EventProcessResult::NoEvent => {
-                        if count == 0 {
-                            warn!("xhci: Received interrupt, but no event was found in the event ring. Ignoring interrupt.")
-                        }
-                        self.unmask_interrupts();
-
-                        // Process any events received between the NoEvent and unmasking interrupts
-                        loop {
-                            match self.process_one_event(&mut event_ring, &mut event_trb_index) {
-                                EventProcessResult::NoEvent => break,
-                                EventProcessResult::EventRingFull
-                                | EventProcessResult::RegularEvent => {}
-                            }
-                        }
-
-                        continue 'trb_loop;
-                    }
-                    EventProcessResult::EventRingFull => {
-                        // FIXME can this use the RegularEvent path?
-                        if self.hci.interrupt_is_pending(0) {
-                            warn!("After incrementing the dequeue pointer, the interrupt bit is still pending.")
-                        } else {
-                            debug!("The interrupt bit is no longer pending.");
-                        }
-                        self.unmask_interrupts();
-                        continue 'trb_loop;
-                    }
-                    EventProcessResult::RegularEvent => {
-                        count += 1;
+            self.handle_requests();
+            {
+                let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
+                loop {
+                    match self.process_one_event(&mut event_ring, &mut event_trb_index) {
+                        EventProcessResult::NoEvent => break,
+                        EventProcessResult::EventRingFull => break,
+                        EventProcessResult::RegularEvent => {}
                     }
                 }
+            }
+
+            // EHB is set when the controller raises an interrupt and blocks
+            // further ones until software clears it (RW1C, ERDP bit 3). Write
+            // the whole 64-bit ERDP, low then high, with EHB set: like Linux.
+            // `event_handler_finished` writes only the low dword, which the
+            // SP3's Lynx Point xHCI ignores (64-bit registers latch on the
+            // high write), so EHB stayed set and only one MSI ever came.
+            {
+                // The next unprocessed TRB. `EventRing::erdp()` is the ring's
+                // cursor, one ahead of it once `next_index` has run; writing
+                // that made dequeue = enqueue + 1, which the controller reads
+                // as a full ring (EventRingFull on every interrupt).
+                let event_ring = hci_clone.primary_event_ring.lock().unwrap();
+                let ptr = event_ring.ring.trbs.physical() as u64
+                    + (event_trb_index * core::mem::size_of::<Trb>()) as u64;
+                let mut run = self.hci.run.lock().unwrap();
+                run.ints[0].erdp_low.write(ptr as u32 | (1 << 3));
+                run.ints[0].erdp_high.write((ptr >> 32) as u32);
+            }
+
+            // USBSTS.EINT (bit 3, RW1C) is set with every interrupt; Linux
+            // clears it before IP on each one. Plain write: a read-modify-write
+            // would also clear the other RW1C status bits.
+            self.hci.op.lock().unwrap().usb_sts.write(1 << 3);
+            // IP is RW1C. The spec says MSI clears it by itself, but on the
+            // SP3's Lynx Point xHCI it stayed set after the first MSI and no
+            // further interrupt came. Clearing it is harmless either way.
+            {
+                let mut run = self.hci.run.lock().unwrap();
+                if run.ints[0].iman.readf(1) {
+                    run.ints[0].iman.writef(1, true);
+                }
+            }
+
+            wakeups += 1;
+            if pending {
+                irqs += 1;
+            }
+            if last_report.elapsed() >= std::time::Duration::from_secs(30) {
+                info!("IRQ reactor: {wakeups} wakeups, {irqs} interrupts in 30 s");
+                wakeups = 0;
+                irqs = 0;
+                last_report = std::time::Instant::now();
+            }
+
+            if pending {
+                let _ = self.irq_file.as_mut().unwrap().irq_handle().write(&count);
             }
         }
     }
@@ -675,6 +696,21 @@ impl<const N: usize> IrqReactor<N> {
         } else {
             self.run_polling();
         }
+    }
+}
+
+fn arm_timer(t: &mut std::fs::File, ms: i64) {
+    let mut now = syscall::TimeSpec::default();
+    let size = core::mem::size_of::<syscall::TimeSpec>();
+    let buf = unsafe { core::slice::from_raw_parts_mut(&mut now as *mut _ as *mut u8, size) };
+    if t.read(buf).is_ok() {
+        now.tv_nsec += (ms * 1_000_000) as i32;
+        while now.tv_nsec >= 1_000_000_000 {
+            now.tv_nsec -= 1_000_000_000;
+            now.tv_sec += 1;
+        }
+        let out = unsafe { core::slice::from_raw_parts(&now as *const _ as *const u8, size) };
+        let _ = t.write(out);
     }
 }
 
