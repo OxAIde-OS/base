@@ -13,7 +13,8 @@
 #define PCI_POWERSTATE_D0      0
 #define PCI_POWERSTATE_D1      1
 #define PCI_POWERSTATE_D2      2
-#define PCI_POWERSTATE_D3      3
+#define PCI_POWERSTATE_D3_HOT  3
+#define PCI_POWERSTATE_D3      PCI_POWERSTATE_D3_HOT
 #define PCI_POWERSTATE_D3_COLD 4
 #define PCI_POWERSTATE_UNKNOWN (-1)
 
@@ -93,5 +94,9 @@ int pci_get_id(device_t dev, int type, uintptr_t *id);
 int pci_release_resource(device_t dev, device_t child, struct resource *r);
 
 extern devclass_t pci_devclass;
+
+/* Intel graphics stolen memory (BDSM), set by the Redox backend before i915_init. */
+extern vm_paddr_t intel_graphics_stolen_base;
+extern vm_paddr_t intel_graphics_stolen_size;
 
 #endif

@@ -48,7 +48,7 @@ drm-kmod/drivers/gpu/drm/drm_gpuvm.c
 drm-kmod/drivers/gpu/drm/display/drm_hdmi_audio_helper.c
 drm-kmod/drivers/gpu/drm/display/drm_hdmi_helper.c
 drm-kmod/drivers/gpu/drm/display/drm_hdmi_state_helper.c
-drm-kmod/drivers/gpu/drm/drm_ioc32.c
+# drm-kmod/drivers/gpu/drm/drm_ioc32.c  (CONFIG_COMPAT: 32-bit userspace only)
 drm-kmod/drivers/gpu/drm/drm_ioctl.c
 drm-kmod/drivers/gpu/drm/drm_lease.c
 drm-kmod/drivers/gpu/drm/drm_managed.c
