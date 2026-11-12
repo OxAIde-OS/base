@@ -243,15 +243,15 @@ drm-kmod/drivers/gpu/drm/i915/display/intel_pmdemand.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_ppgtt.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_pps.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_psr.c
-drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp.c
-drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_cmd.c
-drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_debugfs.c
-drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_gsccs.c
-drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_huc.c
-drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_irq.c
-drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_pm.c
-drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_session.c
-drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_tee.c
+#drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp.c  (CONFIG_DRM_I915_PXP off)
+#drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_cmd.c  (CONFIG_DRM_I915_PXP off)
+#drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_debugfs.c  (CONFIG_DRM_I915_PXP off)
+#drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_gsccs.c  (CONFIG_DRM_I915_PXP off)
+#drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_huc.c  (CONFIG_DRM_I915_PXP off)
+#drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_irq.c  (CONFIG_DRM_I915_PXP off)
+#drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_pm.c  (CONFIG_DRM_I915_PXP off)
+#drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_session.c  (CONFIG_DRM_I915_PXP off)
+#drm-kmod/drivers/gpu/drm/i915/pxp/intel_pxp_tee.c  (CONFIG_DRM_I915_PXP off)
 drm-kmod/drivers/gpu/drm/i915/display/intel_qp_tables.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_quirks.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_rc6.c

@@ -14,6 +14,7 @@ DRMKMOD_COMMIT=bfc8005133730e46713eb3bccaf044a9127dc131   # 2026-11-08
 fetch() { # dir url commit paths...
     local dir=$1 url=$2 commit=$3; shift 3
     if [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null)" = "$commit" ]; then
+        git -C "$dir" sparse-checkout set --no-cone "$@"
         return
     fi
     rm -rf "$dir"
@@ -28,7 +29,8 @@ mkdir -p vendor
 fetch vendor/freebsd https://github.com/freebsd/freebsd-src.git "$FREEBSD_COMMIT" \
     /sys/compat/linuxkpi/common/ /sys/compat/linuxkpi/dummy/ /sys/sys/queue.h /sys/sys/tree.h \
     /sys/dev/pci/pcireg.h /sys/sys/ioccom.h /sys/sys/sbuf.h /sys/sys/fbio.h /sys/sys/pciio.h \
-    /sys/sys/_bitset.h /sys/sys/bitset.h /sys/sys/_cpuset.h /sys/sys/_task.h
+    /sys/sys/_bitset.h /sys/sys/bitset.h /sys/sys/_cpuset.h /sys/sys/_task.h \
+    /sys/sys/hash.h /sys/sys/poll.h
 fetch vendor/drm-kmod https://github.com/freebsd/drm-kmod.git "$DRMKMOD_COMMIT" \
     /drivers/gpu/drm/ /include/ /dmabuf/ /linuxkpi/bsd/ /i915/Makefile /drm/Makefile /kconfig.mk \
     '!/drivers/gpu/drm/amd/' '!/drivers/gpu/drm/radeon/'

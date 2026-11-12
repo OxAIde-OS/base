@@ -119,6 +119,8 @@ typedef intptr_t __intptr_t;
 typedef uintptr_t __uintptr_t;
 typedef intmax_t __intmax_t;
 typedef uintmax_t __uintmax_t;
+/* GCC's stddef.h defines __size_t as an empty guard macro. */
+#undef __size_t
 typedef size_t __size_t;
 typedef long __ssize_t;
 typedef long __off_t;
@@ -246,6 +248,8 @@ struct lock_object { const char *lo_name; unsigned lo_flags; unsigned lo_data; v
 #define QUAD_MAX LLONG_MAX
 #define UQUAD_MAX ULLONG_MAX
 #define howmany(x, y) (((x) + ((y) - 1)) / (y))
+#define __howmany(x, y) howmany(x, y)
+#define __constexpr_cond(e) (__builtin_constant_p((e)) && (e))
 #define nitems(x) __nitems(x)
 #define rounddown(x, y) (((x) / (y)) * (y))
 #define rounddown2(x, y) ((x) & ~((y) - 1))

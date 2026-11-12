@@ -285,6 +285,9 @@ void vput(struct vnode *vp);
 int vget(struct vnode *vp, int flags);
 void selwakeup(struct selinfo *sip);
 void selrecord(struct thread *td, struct selinfo *sip);
+int falloc(struct thread *td, struct file **resultfp, int *resultfd, int flags);
+int falloc_noinstall(struct thread *td, struct file **resultfp);
+int finstall(struct thread *td, struct file *fp, int *fd, int flags, void *fcaps);
 void seldrain(struct selinfo *sip);
 void knote(struct knlist *list, long hint, int lockflags);
 #define KNOTE_LOCKED(list, hint) knote(list, hint, 1)

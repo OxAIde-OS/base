@@ -540,6 +540,8 @@ int taskqueue_start_threads(struct taskqueue **tqp, int count, int pri, const ch
 void taskqueue_free(struct taskqueue *q);
 int taskqueue_enqueue(struct taskqueue *q, struct task *t);
 int taskqueue_enqueue_flags(struct taskqueue *q, struct task *t, int flags);
+#define TASKQUEUE_FAIL_IF_PENDING (1 << 0)
+#define TASKQUEUE_FAIL_IF_CANCELING (1 << 1)
 int taskqueue_enqueue_timeout(struct taskqueue *q, struct timeout_task *t, int ticks_);
 int taskqueue_enqueue_timeout_sbt(struct taskqueue *q, struct timeout_task *t, sbintime_t sbt, sbintime_t pr, int flags);
 int taskqueue_cancel(struct taskqueue *q, struct task *t, u_int *pendp);
