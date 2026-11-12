@@ -5,3 +5,6 @@ Vendored from https://gitlab.redox-os.org/redox-os/acpi.git branch redox-6.x com
   1-bit GPIO field, read as a buffer, with `One`), and buffers longer than
   4 bytes no longer overflow the copy. Buffers convert to an integer from up
   to 8 little-endian bytes.
+- `aml/mod.rs` `initialize_namespace`: runs `_REG(space, 1)` on every device
+  for SystemMemory/SystemIO/PciConfig and each installed handler (upstream
+  TODO), and no longer panics on a non-integer `_STA`.

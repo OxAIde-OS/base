@@ -243,6 +243,9 @@ pub struct AmlSymbols {
     page_cache: Arc<Mutex<AmlPageCache>>,
     /// Read once by [`AmlSymbols::aml_context`] during initialization.
     aml_region_handlers: RefCell<Vec<(RegionSpace, Box<dyn RegionHandler>)>>,
+    /// Run `_STA`/`_INI`/`_REG` once the interpreter exists. Checked at
+    /// construction (before the null namespace); `/etc/acpid-no-init` turns it off.
+    init_namespace: bool,
 }
 
 impl AmlSymbols {
@@ -252,6 +255,7 @@ impl AmlSymbols {
             symbol_cache: FxHashMap::default(),
             page_cache: Arc::new(Mutex::new(AmlPageCache::default())),
             aml_region_handlers: RefCell::new(aml_region_handlers),
+            init_namespace: !std::path::Path::new("/etc/acpid-no-init").exists(),
         }
     }
 
@@ -281,6 +285,13 @@ impl AmlSymbols {
             let interpreter = Interpreter::new_from_platform(&platform).map_err(format_err)?;
             for (region, handler) in self.aml_region_handlers.borrow_mut().drain(..) {
                 interpreter.install_region_handler(region, handler);
+            }
+            if self.init_namespace {
+                log::info!("running _STA/_INI/_REG");
+                interpreter.initialize_namespace();
+                log::info!("namespace initialized");
+            } else {
+                log::info!("/etc/acpid-no-init: skipping _INI/_REG");
             }
             Ok(interpreter)
         })

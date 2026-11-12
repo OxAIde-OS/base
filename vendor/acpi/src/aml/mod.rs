@@ -255,7 +255,53 @@ where
             warn!("Invoking \\_SB._INI failed: {:?}", err);
         }
 
-        // TODO: run all _REGs for globally-installed handlers (this might need more bookkeeping)
+        /*
+         * Run `_REG(space, 1)` on every device for the spaces the OS handles: the
+         * built-in SystemMemory / SystemIO / PciConfig plus each installed handler.
+         * Firmware uses this to learn the EC is usable (e.g. `ECFL` on the
+         * Surface Pro 3). Redox local change, see VENDORED.md.
+         */
+        {
+            let mut spaces: Vec<u64> = vec![0, 1, 2];
+            for space in self.region_handlers.lock().keys() {
+                let id: u64 = match *space {
+                    RegionSpace::SystemMemory => 0,
+                    RegionSpace::SystemIO => 1,
+                    RegionSpace::PciConfig => 2,
+                    RegionSpace::EmbeddedControl => 3,
+                    RegionSpace::SmBus => 4,
+                    RegionSpace::SystemCmos => 5,
+                    RegionSpace::PciBarTarget => 6,
+                    RegionSpace::Ipmi => 7,
+                    RegionSpace::GeneralPurposeIo => 8,
+                    RegionSpace::GenericSerialBus => 9,
+                    RegionSpace::Pcc => 10,
+                    RegionSpace::Oem(n) => n as u64,
+                };
+                if !spaces.contains(&id) {
+                    spaces.push(id);
+                }
+            }
+            let mut devices = Vec::new();
+            let mut namespace = self.namespace.lock().clone();
+            let _ = namespace.traverse(|path, level| {
+                if let NamespaceLevelKind::Device = level.kind {
+                    devices.push(path.clone());
+                }
+                Ok(true)
+            });
+            for path in devices {
+                let Ok(reg) = AmlName::from_str("_REG").unwrap().resolve(&path) else { continue };
+                for &space in &spaces {
+                    let args = vec![Object::Integer(space).wrap(), Object::Integer(1).wrap()];
+                    match self.evaluate_if_present(reg.clone(), args) {
+                        Ok(None) => break,
+                        Ok(Some(_)) => info!("Ran {}({}, 1)", reg, space),
+                        Err(err) => warn!("{}({}, 1) failed: {:?}", reg, space, err),
+                    }
+                }
+            }
+        }
 
         /*
          * We can now initialize each device in the namespace. For each device, we evaluate `_STA`,
@@ -284,9 +330,17 @@ where
                         .evaluate_if_present(AmlName::from_str("_STA").unwrap().resolve(path)?, vec![])
                     {
                         Ok(Some(result)) => {
-                            let Object::Integer(result) = *result else { panic!() };
-                            let status = DeviceStatus(result);
-                            status.present() && status.functioning()
+                            // Redox: no panic on a non-integer _STA (acpid must not die).
+                            match *result {
+                                Object::Integer(result) => {
+                                    let status = DeviceStatus(result);
+                                    status.present() && status.functioning()
+                                }
+                                _ => {
+                                    warn!("_STA for {} is not an integer", path);
+                                    true
+                                }
+                            }
                         }
                         Ok(None) => true,
                         Err(err) => {
