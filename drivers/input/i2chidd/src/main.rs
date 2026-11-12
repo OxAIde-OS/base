@@ -131,16 +131,37 @@ fn bring_up() -> dw::Dw {
 }
 
 fn read_descriptors(dw: &dw::Dw) -> (HidDesc, Vec<u8>) {
-    let raw = match dw.xfer(TOUCH_ADDR, &TOUCH_HID_DESC_REG.to_le_bytes(), 30) {
-        Ok(d) => d,
-        Err(e) => {
-            log::error!("i2chidd: reading the HID descriptor failed: {e:?}");
+    // A driver that was killed can leave input reports queued; the device then
+    // answers the descriptor read with one of those. Drain plain reads and retry.
+    let mut attempt = 0;
+    let desc = loop {
+        attempt += 1;
+        let raw = match dw.xfer(TOUCH_ADDR, &TOUCH_HID_DESC_REG.to_le_bytes(), 30) {
+            Ok(d) => d,
+            Err(e) if attempt < 5 => {
+                log::warn!("i2chidd: reading the HID descriptor failed: {e:?}; retrying");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            Err(e) => {
+                log::error!("i2chidd: reading the HID descriptor failed: {e:?}");
+                std::process::exit(1);
+            }
+        };
+        if let Some(desc) = HidDesc::parse(&raw) {
+            break desc;
+        }
+        if attempt >= 5 {
+            log::error!("i2chidd: not a HID-over-I2C descriptor: {raw:02x?}");
             std::process::exit(1);
         }
-    };
-    let Some(desc) = HidDesc::parse(&raw) else {
-        log::error!("i2chidd: not a HID-over-I2C descriptor: {raw:02x?}");
-        std::process::exit(1);
+        log::warn!("i2chidd: descriptor read returned {:02x?}; draining queued input", &raw[..4]);
+        for _ in 0..32 {
+            match dw.xfer(TOUCH_ADDR, &[], 64) {
+                Ok(b) if le16(&b, 0) > 2 => continue,
+                _ => break,
+            }
+        }
     };
     log::info!(
         "i2chidd: HID {:04x}:{:04x}, report descriptor {} bytes, max input {} bytes",
@@ -316,37 +337,59 @@ fn interrupt_loop(
             .expect("i2chidd: cannot watch timer");
         arm_timer(t, 1);
     }
-    // A report may already be waiting with the line asserted.
+    // GSI 34 may already have fired between opening it and subscribing (the
+    // device has a report queued after reset): its event is lost, so service
+    // the line once by hand. Every wakeup below acknowledges whatever count is
+    // pending, so a missed event costs at most one timer period.
     drain(dw, desc, hid, display);
+    let mut irqs = ack_pending(&mut irq);
 
-    let (mut irqs, mut timer_hits) = (0u64, 0u64);
+    let mut timer_hits = 0u64;
+    let stats = std::env::var_os("I2CHIDD_STATS").is_some();
+    let (mut evs, mut busy, mut last) = (0u64, std::time::Duration::ZERO, std::time::Instant::now());
     for ev in queue {
+        evs += 1;
+        let t0 = std::time::Instant::now();
+        if stats && last.elapsed().as_secs() >= 5 {
+            log::info!("i2chidd stats: {evs} events, {irqs} irqs, {timer_hits} timer, {} ms in handlers", busy.as_millis());
+            last = std::time::Instant::now();
+        }
         match ev.expect("i2chidd: event queue failed").user_data {
-            Source::Irq => {
-                let mut count = [0u8; 8];
-                let pending = matches!(irq.read(&mut count), Ok(8));
-                drain(dw, desc, hid, display);
-                if pending {
-                    irqs += 1;
-                    // Unmasks the (level-triggered) line.
-                    let _ = irq.write(&count);
-                }
-            }
+            Source::Irq => {}
             Source::Timer => {
                 if let Some(t) = timer.as_mut() {
                     let mut buf = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
                     let _ = t.read(&mut buf);
                     arm_timer(t, 1);
                 }
-                drain(dw, desc, hid, display);
                 timer_hits += 1;
-                if timer_hits % 600 == 0 {
-                    log::info!("i2chidd: {irqs} interrupts so far");
-                }
             }
         }
+        // Drain first (the device releases the line once its queue is empty),
+        // then acknowledge, which unmasks the level-triggered line.
+        drain(dw, desc, hid, display);
+        irqs += ack_pending(&mut irq);
+        busy += t0.elapsed();
     }
     unreachable!("i2chidd: event queue ended");
+}
+
+/// Acknowledge the interrupt count if one is pending; returns how many
+/// interrupts that covered (0 if none). Retries if another arrived meanwhile.
+fn ack_pending(irq: &mut std::fs::File) -> u64 {
+    use std::io::{Read, Write};
+    let mut acked = 0;
+    for _ in 0..4 {
+        let mut count = [0u8; 8];
+        if !matches!(irq.read(&mut count), Ok(8)) {
+            break;
+        }
+        acked = 1;
+        if matches!(irq.write(&count), Ok(8)) {
+            break;
+        }
+    }
+    acked
 }
 
 fn arm_timer(t: &mut std::fs::File, secs: i64) {

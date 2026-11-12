@@ -58,6 +58,10 @@ pub struct Timing {
 
 pub struct Dw {
     base: *mut u8,
+    /// Target address the enabled controller is set up for. TAR can only be
+    /// written while disabled, and toggling enable costs milliseconds, so it
+    /// is done only when the address changes.
+    tar: core::cell::Cell<Option<u16>>,
 }
 
 #[derive(Debug)]
@@ -81,7 +85,7 @@ impl Dw {
     /// # Safety
     /// `base` must map the controller's 4 KiB MMIO window (uncached).
     pub unsafe fn new(base: *mut u8) -> Self {
-        Dw { base }
+        Dw { base, tar: core::cell::Cell::new(None) }
     }
     pub fn read(&self, off: usize) -> u32 {
         unsafe { core::ptr::read_volatile(self.base.add(off) as *const u32) }
@@ -91,6 +95,9 @@ impl Dw {
     }
 
     fn set_enable(&self, on: bool) -> Result<(), Error> {
+        if !on {
+            self.tar.set(None);
+        }
         self.write(INTR_MASK, 0);
         if on {
             self.read(CLR_INTR);
@@ -160,9 +167,13 @@ impl Dw {
 
     /// Write `w`, then (repeated start) read `rlen` bytes from 7-bit `addr`.
     pub fn xfer(&self, addr: u16, w: &[u8], rlen: usize) -> Result<Vec<u8>, Error> {
-        self.set_enable(false)?;
-        self.write(TAR, u32::from(addr));
-        self.set_enable(true)?;
+        if self.tar.get() != Some(addr) || self.read(ENABLE_STATUS) & 1 == 0 {
+            self.tar.set(None);
+            self.set_enable(false)?;
+            self.write(TAR, u32::from(addr));
+            self.set_enable(true)?;
+            self.tar.set(Some(addr));
+        }
         self.read(CLR_INTR);
 
         let deadline = Instant::now() + Duration::from_millis(200);
@@ -174,7 +185,7 @@ impl Dw {
                 if Instant::now() > deadline {
                     return Err(Error::Timeout("tx fifo"));
                 }
-                std::thread::yield_now();
+                core::hint::spin_loop(); // a byte takes ~25 us at 400 kHz; yielding costs far more
             }
             Ok(())
         };
@@ -211,7 +222,7 @@ impl Dw {
             if Instant::now() > deadline {
                 return Err(Error::Timeout("rx"));
             }
-            std::thread::yield_now();
+            core::hint::spin_loop(); // a byte takes ~25 us at 400 kHz; yielding costs far more
         }
         // Wait for the STOP condition.
         while self.read(RAW_INTR_STAT) & INTR_STOP_DET == 0 {
@@ -221,7 +232,7 @@ impl Dw {
             if Instant::now() > deadline {
                 return Err(Error::Timeout("stop"));
             }
-            std::thread::yield_now();
+            core::hint::spin_loop(); // a byte takes ~25 us at 400 kHz; yielding costs far more
         }
         self.read(CLR_INTR);
         Ok(out)
