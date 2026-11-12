@@ -63,6 +63,12 @@ fn command(dw: &dw::Dw, desc: &HidDesc, opcode: u8, arg: u8) -> Result<(), dw::E
 /// Power on through ACPI (I2C1 D0, touch power resource) and set up the
 /// controller.
 fn bring_up() -> dw::Dw {
+    // Only on a machine whose firmware describes this touch controller:
+    // everything below pokes fixed physical addresses.
+    if acpi::eval("_SB.PCI0.I2C1.TPWR._STA").is_err() {
+        log::info!("i2chidd: no \\_SB.PCI0.I2C1 touch controller in ACPI, exiting");
+        std::process::exit(0);
+    }
     if let Err(e) = acpi::eval("_SB.PCI0.I2C1._PS0") {
         log::warn!("i2chidd: {e}");
     }
