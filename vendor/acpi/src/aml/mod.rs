@@ -1630,7 +1630,9 @@ where
                                 Ok((_resolved_name, object)) => {
                                     context.last_op()?.arguments.push(Argument::Object(object));
                                 }
-                                Err(AmlError::ObjectDoesNotExist(_)) => {
+                                // Redox: a missing parent scope (CondRefOf(\_SB.PCCD.PENB)
+                                // without PCCD) also means "does not exist".
+                                Err(AmlError::ObjectDoesNotExist(_)) | Err(AmlError::LevelDoesNotExist(_)) => {
                                     let reference = Object::Reference {
                                         kind: ReferenceKind::Unresolved,
                                         inner: Object::String(name.to_string()).wrap(),

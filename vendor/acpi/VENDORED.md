@@ -8,3 +8,6 @@ Vendored from https://gitlab.redox-os.org/redox-os/acpi.git branch redox-6.x com
 - `aml/mod.rs` `initialize_namespace`: runs `_REG(space, 1)` on every device
   for SystemMemory/SystemIO/PciConfig and each installed handler (upstream
   TODO), and no longer panics on a non-integer `_STA`.
+- `aml/mod.rs` `SuperNameIfExists`: `LevelDoesNotExist` resolves to an
+  unresolved reference, so `CondRefOf` of a path under a missing scope is
+  false instead of an error (EC `_REG` → `PNOT` on the Surface Pro 3).
