@@ -82,8 +82,8 @@ drm-kmod/drivers/gpu/drm/drm_sysfs.c
 drm-kmod/drivers/gpu/drm/drm_vblank.c
 drm-kmod/drivers/gpu/drm/drm_vblank_work.c
 drm-kmod/drivers/gpu/drm/drm_vma_manager.c
-drm-kmod/drivers/gpu/drm/linux_fb.c
+#drm-kmod/drivers/gpu/drm/linux_fb.c  (FreeBSD vt(4) console; Redox uses fbcond)
 drm-kmod/drivers/gpu/drm/scheduler/sched_entity.c
 drm-kmod/drivers/gpu/drm/scheduler/sched_fence.c
 drm-kmod/drivers/gpu/drm/scheduler/sched_main.c
-drm-kmod/drivers/gpu/drm/vt_drmfb.c
+#drm-kmod/drivers/gpu/drm/vt_drmfb.c  (FreeBSD vt(4) console; Redox uses fbcond)

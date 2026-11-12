@@ -65,6 +65,7 @@ struct vm_page {
     TAILQ_ENTRY(vm_page) listq;
     union { TAILQ_ENTRY(vm_page) q; struct { void *pv, *nx; } s; } plinks;
 };
+TAILQ_HEAD(pglist, vm_page);
 #define VPO_UNMANAGED 0x04
 #define PG_FICTITIOUS 0x01
 #define PG_ZERO 0x04
