@@ -1,0 +1,426 @@
+//! driver-graphics adapter over the driver's own DRM device: Redox's display
+//! scheme, VT switching and inputd stay as they are; modesetting and
+//! buffers go through DRM ioctls on one master file.
+//!
+//! - CRTCs and connectors mirror DRM's (GETRESOURCES, GETCONNECTOR).
+//! - Dumb buffers are DRM dumb buffers, mapped with lkpi_dev_mmap.
+//! - set_crtc records the mode; set_plane programs the CRTC with SETCRTC
+//!   when its fb, mode or connectors change, and otherwise reports damage
+//!   with DIRTYFB (which is how i915 learns to flush CPU writes for
+//!   scanout).
+
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::Arc;
+
+use driver_graphics::kms::connector::{KmsConnectorDriver, KmsConnectorStatus};
+use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcDriver, KmsCrtcState};
+use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
+use driver_graphics::kms::plane::{KmsPlane, KmsPlaneDriver, KmsPlaneState};
+use driver_graphics::{Buffer, Damage, DumbBufferConfig, Framebuffer, GraphicsAdapter};
+use drm_sys::{
+    drm_clip_rect, drm_mode_card_res, drm_mode_create_dumb, drm_mode_crtc, drm_mode_destroy_dumb,
+    drm_mode_fb_cmd, drm_mode_fb_dirty_cmd, drm_mode_get_connector, drm_mode_get_encoder,
+    drm_mode_map_dumb, drm_mode_modeinfo,
+};
+use syscall::{Error, EIO};
+
+use crate::drm::{nr, DrmFile, Errno};
+
+fn err(e: Errno) -> Error {
+    Error::new(if e < 0 { -e } else { EIO })
+}
+
+#[derive(Debug)]
+pub struct Connector {
+    drm_id: u32,
+}
+
+impl KmsConnectorDriver for Connector {
+    type State = ();
+}
+
+#[derive(Debug)]
+pub struct Crtc {
+    drm_id: u32,
+}
+
+impl KmsCrtcDriver for Crtc {
+    type State = ();
+}
+
+/// The primary plane of the CRTC with this DRM id.
+#[derive(Debug)]
+pub struct Plane {
+    crtc_drm_id: u32,
+}
+
+impl KmsPlaneDriver for Plane {
+    type State = ();
+}
+
+#[derive(Debug)]
+pub struct DumbBuffer {
+    drm: Arc<DrmFile>,
+    handle: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    size: usize,
+    map: *mut u8,
+}
+
+unsafe impl Send for DumbBuffer {}
+unsafe impl Sync for DumbBuffer {}
+
+impl Buffer for DumbBuffer {
+    fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for DumbBuffer {
+    fn drop(&mut self) {
+        self.drm.munmap(self.map);
+        let mut dd = drm_mode_destroy_dumb { handle: self.handle };
+        if let Err(e) = self.drm.ioctl(nr::MODE_DESTROY_DUMB, &mut dd) {
+            log::warn!("i915d: DESTROY_DUMB {}: {e}", self.handle);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DrmFb {
+    drm: Arc<DrmFile>,
+    fb_id: u32,
+}
+
+impl Framebuffer for DrmFb {}
+
+impl Drop for DrmFb {
+    fn drop(&mut self) {
+        let mut id = self.fb_id;
+        if let Err(e) = self.drm.ioctl(nr::MODE_RMFB, &mut id) {
+            log::warn!("i915d: RMFB {}: {e}", self.fb_id);
+        }
+    }
+}
+
+/// What a CRTC was last programmed with.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct CrtcHw {
+    fb_id: u32,
+    mode: Option<[u8; size_of::<drm_mode_modeinfo>()]>,
+    connectors: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct CrtcWant {
+    mode: Option<drm_mode_modeinfo>,
+    connectors: Vec<u32>,
+}
+
+#[derive(Debug)]
+pub struct DrmAdapter {
+    drm: Arc<DrmFile>,
+    name: &'static [u8],
+    desc: &'static [u8],
+    unique: String,
+    min_max: (u32, u32, u32, u32),
+    want: HashMap<u32, CrtcWant>,
+    hw: HashMap<u32, CrtcHw>,
+}
+
+fn mode_bytes(m: &drm_mode_modeinfo) -> [u8; size_of::<drm_mode_modeinfo>()] {
+    unsafe { std::mem::transmute_copy(m) }
+}
+
+impl DrmAdapter {
+    /// Open the device node as the display's master.
+    pub fn new(node: &str, name: &'static [u8], desc: &'static [u8], unique: String) -> Result<Self, Errno> {
+        let drm = Arc::new(DrmFile::open(node)?);
+        // The first opener is master already; be explicit.
+        let _ = drm.ioctl_none(nr::SET_MASTER);
+        Ok(DrmAdapter {
+            drm,
+            name,
+            desc,
+            unique,
+            min_max: (0, 8192, 0, 8192),
+            want: HashMap::new(),
+            hw: HashMap::new(),
+        })
+    }
+
+    fn resources(&mut self) -> Result<(Vec<u32>, Vec<u32>), Errno> {
+        let mut res: drm_mode_card_res = unsafe { std::mem::zeroed() };
+        self.drm.ioctl(nr::MODE_GETRESOURCES, &mut res)?;
+        let mut crtcs = vec![0u32; res.count_crtcs as usize];
+        let mut conns = vec![0u32; res.count_connectors as usize];
+        let mut encs = vec![0u32; res.count_encoders as usize];
+        let mut fbs = vec![0u32; res.count_fbs as usize];
+        res.crtc_id_ptr = crtcs.as_mut_ptr() as u64;
+        res.connector_id_ptr = conns.as_mut_ptr() as u64;
+        res.encoder_id_ptr = encs.as_mut_ptr() as u64;
+        res.fb_id_ptr = fbs.as_mut_ptr() as u64;
+        self.drm.ioctl(nr::MODE_GETRESOURCES, &mut res)?;
+        crtcs.truncate(res.count_crtcs as usize);
+        conns.truncate(res.count_connectors as usize);
+        self.min_max = (res.min_width, res.max_width, res.min_height, res.max_height);
+        Ok((crtcs, conns))
+    }
+
+    /// GETCONNECTOR, the libdrm way: count (which makes the driver probe), then fetch.
+    fn connector(&self, id: u32) -> Result<(drm_mode_get_connector, Vec<drm_mode_modeinfo>, Vec<u32>), Errno> {
+        loop {
+            let mut gc: drm_mode_get_connector = unsafe { std::mem::zeroed() };
+            gc.connector_id = id;
+            self.drm.ioctl(nr::MODE_GETCONNECTOR, &mut gc)?;
+            let mut modes = vec![unsafe { std::mem::zeroed::<drm_mode_modeinfo>() }; gc.count_modes as usize];
+            let mut encs = vec![0u32; gc.count_encoders as usize];
+            let (nmodes, nencs) = (gc.count_modes, gc.count_encoders);
+            gc.modes_ptr = modes.as_mut_ptr() as u64;
+            gc.encoders_ptr = encs.as_mut_ptr() as u64;
+            gc.count_props = 0;
+            self.drm.ioctl(nr::MODE_GETCONNECTOR, &mut gc)?;
+            if gc.count_modes > nmodes || gc.count_encoders > nencs {
+                continue; // changed in between: again
+            }
+            modes.truncate(gc.count_modes as usize);
+            encs.truncate(gc.count_encoders as usize);
+            return Ok((gc, modes, encs));
+        }
+    }
+
+    fn encoder_crtcs(&self, enc: u32) -> u32 {
+        let mut ge: drm_mode_get_encoder = unsafe { std::mem::zeroed() };
+        ge.encoder_id = enc;
+        self.drm.ioctl(nr::MODE_GETENCODER, &mut ge).map_or(0, |()| ge.possible_crtcs)
+    }
+
+    fn program(&mut self, crtc: u32, fb_id: u32, want_mode: Option<drm_mode_modeinfo>, connectors: Vec<u32>) -> syscall::Result<()> {
+        let mode = if fb_id == 0 { None } else { want_mode };
+        let next = CrtcHw {
+            fb_id: if mode.is_some() { fb_id } else { 0 },
+            mode: mode.as_ref().map(mode_bytes),
+            connectors: if mode.is_some() { connectors } else { Vec::new() },
+        };
+        if self.hw.get(&crtc) == Some(&next) {
+            return Ok(());
+        }
+        let mut sc: drm_mode_crtc = unsafe { std::mem::zeroed() };
+        sc.crtc_id = crtc;
+        if let Some(m) = mode {
+            sc.fb_id = next.fb_id;
+            sc.set_connectors_ptr = next.connectors.as_ptr() as u64;
+            sc.count_connectors = next.connectors.len() as u32;
+            sc.mode = m;
+            sc.mode_valid = 1;
+        }
+        self.drm.ioctl(nr::MODE_SETCRTC, &mut sc).map_err(err)?;
+        match mode {
+            Some(m) => log::info!(
+                "i915d: CRTC {crtc}: fb {} on {:?}, {}x{}@{}",
+                next.fb_id,
+                next.connectors,
+                m.hdisplay,
+                m.vdisplay,
+                m.vrefresh
+            ),
+            None => log::info!("i915d: CRTC {crtc} off"),
+        }
+        self.hw.insert(crtc, next);
+        Ok(())
+    }
+}
+
+impl GraphicsAdapter for DrmAdapter {
+    type Connector = Connector;
+    type Crtc = Crtc;
+    type Plane = Plane;
+
+    type Buffer = DumbBuffer;
+    type Framebuffer = DrmFb;
+
+    fn name(&self) -> &'static [u8] {
+        self.name
+    }
+
+    fn desc(&self) -> &'static [u8] {
+        self.desc
+    }
+
+    fn init(&mut self, objects: &mut KmsObjects<Self>) {
+        let (crtcs, conns) = match self.resources() {
+            Ok(r) => r,
+            Err(e) => {
+                log::error!("i915d: GETRESOURCES: {e}");
+                return;
+            }
+        };
+        let mut kms_crtcs = Vec::new();
+        for &c in &crtcs {
+            let (id, _primary) = objects.add_crtc(Crtc { drm_id: c }, (), Plane { crtc_drm_id: c }, (), None);
+            kms_crtcs.push(id);
+        }
+        for &c in &conns {
+            let possible = match self.connector(c) {
+                Ok((_, _, encs)) => encs.iter().fold(0, |m, &e| m | self.encoder_crtcs(e)),
+                Err(e) => {
+                    log::warn!("i915d: GETCONNECTOR {c}: {e}");
+                    0
+                }
+            };
+            let usable: Vec<KmsObjectId> = kms_crtcs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| possible & (1 << i) != 0)
+                .map(|(_, &id)| id)
+                .collect();
+            objects.add_connector(Connector { drm_id: c }, (), if usable.is_empty() { &kms_crtcs } else { &usable });
+        }
+        log::info!("i915d: {} CRTCs, {} connectors", crtcs.len(), conns.len());
+    }
+
+    fn get_unique(&self) -> String {
+        self.unique.clone()
+    }
+
+    fn min_max_fb_size(&self) -> (u32, u32, u32, u32) {
+        self.min_max
+    }
+
+    fn dumb_buffer_config(&self) -> Option<DumbBufferConfig> {
+        Some(DumbBufferConfig { preferred_depth: 24, prefer_shadow: false })
+    }
+
+    fn cursor_size(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    fn probe_connector(&mut self, objects: &mut KmsObjects<Self>, id: KmsObjectId) -> syscall::Result<()> {
+        let drm_id = objects.get_connector(id)?.lock().unwrap().driver_data.drm_id;
+        let (gc, modes, _) = self.connector(drm_id).map_err(err)?;
+        let mut c = objects.get_connector(id)?.lock().unwrap();
+        c.connection = match gc.connection {
+            1 => KmsConnectorStatus::Connected,
+            2 => KmsConnectorStatus::Disconnected,
+            _ => KmsConnectorStatus::Unknown,
+        };
+        c.connector_type = gc.connector_type;
+        c.mm_width = gc.mm_width;
+        c.mm_height = gc.mm_height;
+        c.modes = modes;
+        Ok(())
+    }
+
+    fn create_dumb_buffer(&mut self, width: u32, height: u32) -> (Self::Buffer, u32) {
+        let mut cd: drm_mode_create_dumb = unsafe { std::mem::zeroed() };
+        cd.width = width;
+        cd.height = height;
+        cd.bpp = 32;
+        self.drm.ioctl(nr::MODE_CREATE_DUMB, &mut cd).expect("i915d: CREATE_DUMB");
+        let mut md: drm_mode_map_dumb = unsafe { std::mem::zeroed() };
+        md.handle = cd.handle;
+        self.drm.ioctl(nr::MODE_MAP_DUMB, &mut md).expect("i915d: MAP_DUMB");
+        let map = self.drm.mmap(md.offset, cd.size as usize).expect("i915d: mapping a dumb buffer");
+        let pitch = cd.pitch;
+        log::debug!("i915d: dumb buffer {}: {width}x{height}, pitch {pitch}, {} bytes", cd.handle, cd.size);
+        (
+            DumbBuffer {
+                drm: self.drm.clone(),
+                handle: cd.handle,
+                width,
+                height,
+                pitch,
+                size: cd.size as usize,
+                map,
+            },
+            pitch,
+        )
+    }
+
+    fn map_dumb_buffer(&mut self, buffer: &Self::Buffer) -> *mut u8 {
+        buffer.map
+    }
+
+    fn create_framebuffer(&mut self, buffer: &Self::Buffer) -> Self::Framebuffer {
+        let mut fb = drm_mode_fb_cmd {
+            fb_id: 0,
+            width: buffer.width,
+            height: buffer.height,
+            pitch: buffer.pitch,
+            bpp: 32,
+            depth: 24,
+            handle: buffer.handle,
+        };
+        self.drm.ioctl(nr::MODE_ADDFB, &mut fb).expect("i915d: ADDFB");
+        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id }
+    }
+
+    fn set_crtc(
+        &mut self,
+        objects: &KmsObjects<Self>,
+        crtc: &KmsCrtc<Self>,
+        state: KmsCrtcState<Self>,
+        connector_ids: &[KmsObjectId],
+    ) -> syscall::Result<()> {
+        let connectors = connector_ids
+            .iter()
+            .filter_map(|&id| objects.get_connector(id).ok())
+            .map(|c| c.lock().unwrap().driver_data.drm_id)
+            .collect();
+        self.want.insert(crtc.driver_data.drm_id, CrtcWant { mode: state.mode, connectors });
+        let fb_id = self.hw.get(&crtc.driver_data.drm_id).map_or(0, |hw| hw.fb_id);
+        if state.mode.is_none() || fb_id != 0 {
+            let want = &self.want[&crtc.driver_data.drm_id];
+            let (mode, conns) = (want.mode, want.connectors.clone());
+            self.program(crtc.driver_data.drm_id, fb_id, mode, conns)?;
+        }
+        *crtc.state.lock().unwrap() = state;
+        Ok(())
+    }
+
+    fn set_plane(
+        &mut self,
+        _objects: &KmsObjects<Self>,
+        plane: &KmsPlane<Self>,
+        new_plane_state: KmsPlaneState<Self>,
+        damage: Option<Damage>,
+    ) -> syscall::Result<()> {
+        let crtc = plane.driver_data.crtc_drm_id;
+        let fb = new_plane_state.fb.as_ref().map(|fb| (fb.driver_data.fb_id, fb.width, fb.height));
+        let (mode, conns) = self.want.get(&crtc).map_or((None, Vec::new()), |w| (w.mode, w.connectors.clone()));
+        let before = self.hw.get(&crtc).cloned();
+        self.program(crtc, fb.map_or(0, |f| f.0), mode, conns)?;
+        // Same fb still on screen: tell the driver what changed.
+        if let (Some((fb_id, w, h)), Some(before)) = (fb, before) {
+            if before.fb_id == fb_id {
+                let d = damage.unwrap_or(Damage { x: 0, y: 0, width: w, height: h }).clip(w, h);
+                if d.width > 0 && d.height > 0 {
+                    let mut clip = drm_clip_rect {
+                        x1: d.x as u16,
+                        y1: d.y as u16,
+                        x2: (d.x + d.width) as u16,
+                        y2: (d.y + d.height) as u16,
+                    };
+                    let mut dirty = drm_mode_fb_dirty_cmd {
+                        fb_id,
+                        flags: 0,
+                        color: 0,
+                        num_clips: 1,
+                        clips_ptr: (&mut clip as *mut drm_clip_rect) as u64,
+                    };
+                    if let Err(e) = self.drm.ioctl(nr::MODE_DIRTYFB, &mut dirty) {
+                        // -ENOSYS: the driver has no dirty hook; nothing to do.
+                        if e != -38 {
+                            log::warn!("i915d: DIRTYFB: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        *plane.state.lock().unwrap() = new_plane_state;
+        Ok(())
+    }
+}

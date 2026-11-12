@@ -10,7 +10,11 @@ log.workspace = true
 libredox.workspace = true
 redox_syscall.workspace = true
 
+drm-sys.workspace = true
+redox_event.workspace = true
+
 common = { path = "../../common" }
+driver-graphics = { path = "../driver-graphics" }
 daemon = { path = "../../../daemon" }
 pcid = { path = "../../pcid" }
 

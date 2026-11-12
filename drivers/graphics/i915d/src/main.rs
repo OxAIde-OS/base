@@ -6,9 +6,11 @@
 //!                         /scheme/pci/0000--00--02.0) by hand
 //!   i915d --fake          no hardware: the backend's fake KMS GPU
 //!
-//! For now it brings the driver up and reports the DRM device nodes; the
-//! display scheme comes next.
+//! Once the driver has a DRM device, the daemon serves it as a Redox
+//! display scheme (display.i915.*) through driver-graphics (adapter.rs).
 
+mod adapter;
+mod drm;
 mod ffi;
 mod pci;
 
@@ -16,6 +18,8 @@ use std::ffi::c_char;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use driver_graphics::GraphicsScheme;
+use event::{user_data, EventQueue};
 use pcid_interface::PciFunctionHandle;
 
 fn device_nodes() -> Vec<String> {
@@ -54,20 +58,46 @@ fn run_pci(handle: PciFunctionHandle) -> ! {
         )
     };
     log::info!("i915d: attach took {:?}; device nodes: {:?}", t0.elapsed(), device_nodes());
-    park()
+    serve(&format!("display.i915.{}", func.name()), func.name())
 }
 
 fn run_fake() -> ! {
     init();
     let r = unsafe { ffi::lkpi_fake_gpu_attach() };
     log::info!("i915d: fake GPU attach: {r}; device nodes: {:?}", device_nodes());
-    park()
+    serve("display.i915.fake", "fake".to_string())
 }
 
-fn park() -> ! {
-    loop {
-        std::thread::sleep(Duration::from_secs(3600));
+/// The display scheme over dri/card0, until the process ends.
+fn serve(scheme_name: &str, unique: String) -> ! {
+    if !device_nodes().iter().any(|n| n == "dri/card0") {
+        log::error!("i915d: no DRM device (dri/card0); nothing to serve");
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
     }
+    let adapter = adapter::DrmAdapter::new("dri/card0", b"i915", b"Intel Graphics (i915 via LinuxKPI)", unique)
+        .unwrap_or_else(|e| panic!("i915d: opening dri/card0: {e}"));
+
+    user_data! {
+        enum Source {
+            Scheme,
+        }
+    }
+    // Before GraphicsScheme::new (see ihdgd: initnsmgr blocks on the new scheme).
+    let event_queue: EventQueue<Source> = EventQueue::new().expect("i915d: event queue");
+    let mut scheme = GraphicsScheme::new(adapter, scheme_name.to_string(), false);
+    event_queue
+        .subscribe(scheme.event_handle().raw(), Source::Scheme, event::EventFlags::READ)
+        .expect("i915d: subscribing to the scheme");
+    log::info!("i915d: serving {scheme_name}");
+    scheme.tick().expect("i915d: scheme");
+    for event in event_queue {
+        match event.expect("i915d: event queue").user_data {
+            Source::Scheme => scheme.tick().expect("i915d: scheme"),
+        }
+    }
+    std::process::exit(0);
 }
 
 fn main() {
