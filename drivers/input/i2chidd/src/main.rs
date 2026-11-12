@@ -234,26 +234,129 @@ fn main() {
             std::process::exit(1);
         }
     };
-    log::info!("i2chidd: touch screen ready (polling)");
-
-    // TODO: wait on the touch interrupt (GSI 34, level, active low)
-    // instead of polling.
-    let mut errors = 0u32;
-    loop {
-        match read_input(&dw, &desc) {
-            Ok(Some(report)) => {
-                errors = 0;
-                hid.handle_report(&report, &mut display, &mut |_| {});
-                continue; // more may be queued
+    // The touch controller's interrupt: \_SB.PCI0.I2C1.TCH1 _CRS, GSI 34,
+    // level, active low. Needs the kernel's /scheme/irq/gsi-N (A1); falls
+    // back to polling on an older kernel.
+    match std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/scheme/irq/gsi-34?level,low")
+    {
+        Ok(irq) => {
+            log::info!("i2chidd: touch screen ready (GSI 34 interrupt)");
+            interrupt_loop(&dw, &desc, &mut hid, &mut display, irq);
+        }
+        Err(e) => {
+            log::warn!("i2chidd: cannot open GSI 34 ({e}); polling");
+            log::info!("i2chidd: touch screen ready (polling)");
+            loop {
+                drain(&dw, &desc, &mut hid, &mut display);
+                std::thread::sleep(std::time::Duration::from_millis(8));
             }
-            Ok(None) => {}
+        }
+    }
+}
+
+/// Read and deliver every queued input report. Reading the last one makes
+/// the device release its interrupt line.
+fn drain(
+    dw: &dw::Dw,
+    desc: &HidDesc,
+    hid: &mut hidinput::HidInput,
+    display: &mut inputd::ProducerHandle,
+) {
+    static ERRORS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for _ in 0..64 {
+        match read_input(dw, desc) {
+            Ok(Some(report)) => {
+                ERRORS.store(0, std::sync::atomic::Ordering::Relaxed);
+                hid.handle_report(&report, display, &mut |_| {});
+            }
+            Ok(None) => return,
             Err(e) => {
-                errors += 1;
-                if errors <= 5 {
+                let n = ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 5 {
                     log::warn!("i2chidd: input read failed: {e:?}");
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn interrupt_loop(
+    dw: &dw::Dw,
+    desc: &HidDesc,
+    hid: &mut hidinput::HidInput,
+    display: &mut inputd::ProducerHandle,
+    mut irq: std::fs::File,
+) -> ! {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    event::user_data! {
+        enum Source {
+            Irq,
+            Timer,
+        }
+    }
+    let queue = event::EventQueue::<Source>::new().expect("i2chidd: cannot create event queue");
+    queue
+        .subscribe(irq.as_raw_fd() as usize, Source::Irq, event::EventFlags::READ)
+        .expect("i2chidd: cannot watch GSI 34");
+    // Safety net: drain once a second in case an interrupt is ever missed.
+    let mut timer = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
+        .ok();
+    if let Some(t) = timer.as_mut() {
+        queue
+            .subscribe(t.as_raw_fd() as usize, Source::Timer, event::EventFlags::READ)
+            .expect("i2chidd: cannot watch timer");
+        arm_timer(t, 1);
+    }
+    // A report may already be waiting with the line asserted.
+    drain(dw, desc, hid, display);
+
+    let (mut irqs, mut timer_hits) = (0u64, 0u64);
+    for ev in queue {
+        match ev.expect("i2chidd: event queue failed").user_data {
+            Source::Irq => {
+                let mut count = [0u8; 8];
+                let pending = matches!(irq.read(&mut count), Ok(8));
+                drain(dw, desc, hid, display);
+                if pending {
+                    irqs += 1;
+                    // Unmasks the (level-triggered) line.
+                    let _ = irq.write(&count);
+                }
+            }
+            Source::Timer => {
+                if let Some(t) = timer.as_mut() {
+                    let mut buf = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
+                    let _ = t.read(&mut buf);
+                    arm_timer(t, 1);
+                }
+                drain(dw, desc, hid, display);
+                timer_hits += 1;
+                if timer_hits % 600 == 0 {
+                    log::info!("i2chidd: {irqs} interrupts so far");
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    unreachable!("i2chidd: event queue ended");
+}
+
+fn arm_timer(t: &mut std::fs::File, secs: i64) {
+    use std::io::{Read, Write};
+    let mut now = syscall::TimeSpec::default();
+    let size = core::mem::size_of::<syscall::TimeSpec>();
+    let buf = unsafe { core::slice::from_raw_parts_mut(&mut now as *mut _ as *mut u8, size) };
+    if t.read(buf).is_ok() {
+        now.tv_sec += secs;
+        let out = unsafe { core::slice::from_raw_parts(&now as *const _ as *const u8, size) };
+        let _ = t.write(out);
     }
 }
