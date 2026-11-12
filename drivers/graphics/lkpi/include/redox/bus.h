@@ -259,4 +259,33 @@ int bus_teardown_intr(device_t dev, struct resource *r, void *cookie);
 int bus_bind_intr(device_t dev, struct resource *r, int cpu);
 int bus_describe_intr(device_t dev, struct resource *irq, void *cookie, const char *fmt, ...);
 
+/* ---- bus methods called on a parent (dispatched by the backend) ---- */
+struct resource *lkpi_bus_alloc_resource(device_t bus, device_t child, int type, int rid,
+    rman_res_t start, rman_res_t end, rman_res_t count, u_int flags);
+int lkpi_bus_release_resource(device_t bus, device_t child, struct resource *r);
+int lkpi_bus_deactivate_resource(device_t bus, device_t child, struct resource *r);
+#define BUS_ALLOC_RESOURCE(bus, child, type, rid, start, end, count, flags) \
+    lkpi_bus_alloc_resource((bus), (child), (type), (rid), (start), (end), (count), (flags))
+#define BUS_RELEASE_RESOURCE(bus, child, r) lkpi_bus_release_resource((bus), (child), (r))
+#define BUS_DEACTIVATE_RESOURCE(bus, child, r) lkpi_bus_deactivate_resource((bus), (child), (r))
+int device_print_prettyname(device_t dev);
+struct resource *pci_reserve_map(device_t dev, device_t child, int type, int rid,
+    rman_res_t start, rman_res_t end, rman_res_t count, u_int num, u_int flags);
+bool pci_has_pme(device_t dev, uint32_t state);
+bool is_pci_device(device_t dev);
+void *vga_pci_map_bios(device_t dev, size_t *size);
+void vga_pci_unmap_bios(device_t dev, void *bios);
+
+/* ---- x86 port I/O (VGA registers); needs iopl in the driver ---- */
+static inline uint8_t inb(u_int port)
+{
+	uint8_t v;
+	__asm__ volatile("inb %w1, %0" : "=a"(v) : "Nd"(port));
+	return v;
+}
+static inline void outb(u_int port, uint8_t v)
+{
+	__asm__ volatile("outb %0, %w1" : : "a"(v), "Nd"(port));
+}
+
 #endif

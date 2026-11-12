@@ -1,0 +1,13 @@
+# TTM memory manager (MIT; drm-kmod builds it as ttm.ko). i915 uses it for LMEM/stolen regions.
+# drm-kmod/drivers/gpu/drm/ttm/ttm_agp_backend.c  (AGP only)
+drm-kmod/drivers/gpu/drm/ttm/ttm_bo.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_bo_util.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_bo_vm.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_device.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_execbuf_util.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_module.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_pool.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_range_manager.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_resource.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_sys_manager.c
+drm-kmod/drivers/gpu/drm/ttm/ttm_tt.c

@@ -724,4 +724,66 @@ int uma_zone_reserve(uma_zone_t zone, int nitems);
 void uma_prealloc(uma_zone_t zone, int itemcnt);
 int uma_zone_set_max(uma_zone_t zone, int nitems);
 
+/* ---- libkern extras ---- */
+quad_t strtoq(const char *, char **, int);
+u_quad_t strtouq(const char *, char **, int);
+/*
+ * Declared with Linux's comparator type (const thunk): its only caller is
+ * LinuxKPI's sort_r(), which passes Linux cmp_r_func_t callbacks.
+ */
+void qsort_r(void *base, size_t nmemb, size_t size,
+    int (*compar)(const void *, const void *, const void *), const void *thunk);
+uint32_t arc4random_uniform(uint32_t upper_bound);
+#define bitcount16(x) ((uint32_t)__builtin_popcount((uint16_t)(x)))
+#define bitcount32(x) ((uint32_t)__builtin_popcount((uint32_t)(x)))
+#define bitcount64(x) ((uint64_t)__builtin_popcountll((uint64_t)(x)))
+#define bitcountl(x) ((u_long)__builtin_popcountl((u_long)(x)))
+#define bitcount(x) ((u_int)__builtin_popcount((u_int)(x)))
+#define WOULD_OVERFLOW(nmemb, size) \
+    ((size_t)(size) != 0 && (size_t)(nmemb) > SIZE_MAX / (size_t)(size))
+
+/* ---- time helpers ---- */
+struct timeval;
+int ppsratecheck(struct timeval *lasttime, int *curpps, int maxpps);
+void timevaladd(struct timeval *t1, const struct timeval *t2);
+void callout_schedule_sbt(struct callout *c, sbintime_t sbt, sbintime_t precision, int flags);
+
+/* ---- KTR tracing: compiled out ---- */
+#define KTR_DRM 0
+#define CTR0(m, f) ((void)0)
+#define CTR1(m, f, a) ((void)0)
+#define CTR2(m, f, a, b) ((void)0)
+#define CTR3(m, f, a, b, c) ((void)0)
+#define CTR4(m, f, a, b, c, d) ((void)0)
+#define CTR5(m, f, a, b, c, d, e) ((void)0)
+#define CTR6(m, f, a, b, c, d, e, g) ((void)0)
+#define CTR(...) ((void)0)
+
+/* ---- threads ---- */
+bool td_ast_pending(struct thread *td, int ast);
+void tdsignal(struct thread *td, int sig);
+bool sched_is_bound(struct thread *td);
+#define DROP_GIANT() do { } while (0)
+#define PICKUP_GIANT() do { } while (0)
+#define THREAD_NO_SLEEPING() (curthread->td_pflags |= TDP_NOSLEEPING)
+#define THREAD_SLEEPING_OK() (curthread->td_pflags &= ~TDP_NOSLEEPING)
+#define THREAD_CAN_SLEEP() ((curthread->td_pflags & TDP_NOSLEEPING) == 0)
+int lkpi_pcpu_cpuid(void);
+int lkpi_pcpu_domain(void);
+/* sx_lock word: owner thread pointer | flags; SX_LOCK_UNLOCKED when free. */
+#define SX_LOCK_SHARED 0x01
+#define SX_LOCK_SHARED_WAITERS 0x02
+#define SX_LOCK_EXCLUSIVE_WAITERS 0x04
+#define SX_LOCK_WRITE_SPINNER 0x08
+#define SX_LOCK_RECURSED 0x10
+#define SX_LOCK_FLAGMASK 0x1f
+#define SX_LOCK_UNLOCKED SX_LOCK_SHARED
+#define SX_OWNER(x) ((x) & ~(uintptr_t)SX_LOCK_FLAGMASK)
+/* Interrupt thread barrier (synchronize_irq). */
+void _intr_drain(int irq);
+
+/* ---- user memory: ioctl buffers come from the scheme request ---- */
+int copyin_nofault(const void *udaddr, void *kaddr, size_t len);
+int copyout_nofault(const void *kaddr, void *udaddr, size_t len);
+
 #endif

@@ -18,7 +18,7 @@ I915=$K/drivers/gpu/drm/i915
 CFLAGS=(
     -std=gnu11 -O2 -ffreestanding -fno-strict-aliasing -fno-common -fms-extensions
     -nostdinc -isystem "$($CC -print-file-name=include)"
-    -D_KERNEL -D__FreeBSD__=15 -D__FreeBSD_version=1500000 -DLINUXKPI_VERSION=61400
+    -D_KERNEL -D__FreeBSD__=16 -D__FreeBSD_version=1600031 -DLINUXKPI_VERSION=61400
     -D__redox_lkpi__
     -include "$L/common/include/linux/compiler_types.h"
     -include "$L/common/include/linux/kconfig.h"
@@ -32,6 +32,8 @@ CFLAGS=(
     -I "$K/drivers/gpu" -I "$I915" -I "$I915/display"
     '-DKBUILD_MODNAME="i915kms"' -DLINUXKPI_PARAM_PREFIX=i915_ -DI915
     -Wno-unused -Wno-address-of-packed-member
+    -Werror=implicit-function-declaration -Werror=implicit-int -Werror=int-conversion
+    -Werror=incompatible-pointer-types
 )
 for c in $(cat lists/kconfig.txt 2>/dev/null); do CFLAGS+=("-DCONFIG_$c"); done
 

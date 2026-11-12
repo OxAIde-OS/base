@@ -9,17 +9,17 @@
 #include <redox/base.h>
 
 #define _RLK_ATOMIC_ORDERED(NAME, TYPE, SUF, ORD)                                       \
-static inline void atomic_add_##NAME##SUF(volatile TYPE *p, TYPE v)                     \
+static inline void atomic_add##SUF##_##NAME(volatile TYPE *p, TYPE v)                     \
 { __atomic_fetch_add(p, v, ORD); }                                                      \
-static inline void atomic_subtract_##NAME##SUF(volatile TYPE *p, TYPE v)                \
+static inline void atomic_subtract##SUF##_##NAME(volatile TYPE *p, TYPE v)                \
 { __atomic_fetch_sub(p, v, ORD); }                                                      \
-static inline void atomic_set_##NAME##SUF(volatile TYPE *p, TYPE v)                     \
+static inline void atomic_set##SUF##_##NAME(volatile TYPE *p, TYPE v)                     \
 { __atomic_fetch_or(p, v, ORD); }                                                       \
-static inline void atomic_clear_##NAME##SUF(volatile TYPE *p, TYPE v)                   \
+static inline void atomic_clear##SUF##_##NAME(volatile TYPE *p, TYPE v)                   \
 { __atomic_fetch_and(p, ~v, ORD); }                                                     \
-static inline int atomic_cmpset_##NAME##SUF(volatile TYPE *p, TYPE e, TYPE n)           \
+static inline int atomic_cmpset##SUF##_##NAME(volatile TYPE *p, TYPE e, TYPE n)           \
 { return __atomic_compare_exchange_n(p, &e, n, 0, ORD, __ATOMIC_RELAXED); }             \
-static inline int atomic_fcmpset_##NAME##SUF(volatile TYPE *p, TYPE *e, TYPE n)         \
+static inline int atomic_fcmpset##SUF##_##NAME(volatile TYPE *p, TYPE *e, TYPE n)         \
 { return __atomic_compare_exchange_n(p, e, n, 0, ORD, __ATOMIC_RELAXED); }
 
 #define _RLK_ATOMIC(NAME, TYPE)                                                         \
