@@ -1,0 +1,8 @@
+# drm-kmod drivers/dma-buf: dma-fence, -array, -chain, dma-buf (BSD-2-Clause), dma-resv (MIT).
+# dma-fence-unwrap.c and sync_file.c are GPL-2.0-only and deleted by fetch-vendor.sh; own MIT versions still to write.
+drm-kmod/drivers/dma-buf/dma-fence.c
+drm-kmod/drivers/dma-buf/dma-fence-array.c
+drm-kmod/drivers/dma-buf/dma-fence-chain.c
+drm-kmod/drivers/dma-buf/dma-resv.c
+#drm-kmod/drivers/dma-buf/dma-buf.c  (built on FreeBSD struct fileops/stat/kinfo; Redox needs dma-bufs as linux_files: own code)
+drm-kmod/drivers/dma-buf/dma-buf-kmod.c

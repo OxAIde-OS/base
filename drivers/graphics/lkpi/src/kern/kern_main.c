@@ -22,6 +22,7 @@
 
 int hz = 1000;
 int cold = 1;
+struct sysctl_oid lkpi_sysctl_node;	/* every SYSCTL_ADD_* (redox/misc.h) */
 int bootverbose;
 int mp_ncpus = 1;
 int mp_maxid;

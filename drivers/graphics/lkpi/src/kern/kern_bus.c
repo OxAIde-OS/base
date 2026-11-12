@@ -724,9 +724,17 @@ static device_method_t vgapci_methods[] = {
 };
 static driver_t vgapci_driver = { "vgapci", vgapci_methods, 0 };
 
+/*
+ * The PCI function a device sits on. Children of the function (drmn under
+ * vgapci) read its ivars, as FreeBSD's vgapci forwards BUS_READ_IVAR.
+ */
 static struct pci_devinfo *
 dinfo_of(device_t dev)
 {
+	while (dev != NULL && device_get_parent(dev) != pci_bus)
+		dev = device_get_parent(dev);
+	if (dev == NULL)
+		panic("lkpi: PCI accessor on a device that is not under pci0");
 	return dev->ivars;
 }
 

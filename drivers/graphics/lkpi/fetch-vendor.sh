@@ -33,7 +33,7 @@ fetch vendor/freebsd https://github.com/freebsd/freebsd-src.git "$FREEBSD_COMMIT
     /sys/sys/hash.h /sys/sys/poll.h /sys/contrib/dev/acpica/include/ \
     /sys/contrib/ck/include/ /sys/contrib/ck/src/ck_epoch.c /sys/kern/subr_sbuf.c
 fetch vendor/drm-kmod https://github.com/freebsd/drm-kmod.git "$DRMKMOD_COMMIT" \
-    /drivers/gpu/drm/ /include/ /dmabuf/ /linuxkpi/bsd/ /i915/Makefile /drm/Makefile /kconfig.mk \
+    /drivers/gpu/drm/ /drivers/dma-buf/ /include/ /dmabuf/ /linuxkpi/bsd/ /i915/Makefile /drm/Makefile /kconfig.mk \
     '!/drivers/gpu/drm/amd/' '!/drivers/gpu/drm/radeon/'
 
 # Never use GPL-only code (it may only ever be a separately loaded unit).

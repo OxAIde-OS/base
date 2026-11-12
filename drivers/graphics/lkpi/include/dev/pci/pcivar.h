@@ -18,9 +18,11 @@
 #define PCI_POWERSTATE_D3_COLD 4
 #define PCI_POWERSTATE_UNKNOWN (-1)
 
+#ifndef PCI_RID2BUS	/* also in dev/pci/pcireg.h */
 #define PCI_RID2BUS(rid)  (((rid) >> 8) & 0xff)
 #define PCI_RID2SLOT(rid) (((rid) >> 3) & 0x1f)
 #define PCI_RID2FUNC(rid) ((rid) & 0x7)
+#endif
 
 /* Identity (FreeBSD reads these through bus ivars). */
 uint16_t pci_get_vendor(device_t dev);
