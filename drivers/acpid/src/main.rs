@@ -16,6 +16,8 @@ mod aml_physmem;
 mod ec;
 
 mod scheme;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sci;
 
 use libredox::Fd;
 use syscall::flag::{AcpiVerb, CallFlags};
@@ -129,6 +131,46 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         arm_ec_tick(t);
     }
 
+    // SCI (A4): power button and the EC GPE on the interrupt instead of
+    // only the poll. The 200 ms poll stays as a safety net.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let sci = {
+        use std::str::FromStr;
+        let ec_gpe = ::acpi::aml::namespace::AmlName::from_str("\\_SB.PCI0.SBRG.EC0._GPE")
+            .ok()
+            .and_then(|n| acpi_context.aml_eval(n, Vec::new()).ok())
+            .and_then(|v| match v {
+                amlserde::AmlSerdeValue::Integer(g) => u8::try_from(g).ok(),
+                _ => None,
+            });
+        match (
+            self::sci::Sci::new(&acpi_context, ec_gpe),
+            acpi_context.fadt().map(|f| f.sci_interrupt),
+        ) {
+            (Some(sci), Some(irq)) => match std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(format!("/scheme/irq/{irq}"))
+            {
+                Ok(file) => {
+                    use std::os::fd::AsRawFd;
+                    event_queue
+                        .subscribe(file.as_raw_fd() as usize, 3, EventFlags::READ)
+                        .expect("acpid: failed to register SCI");
+                    sci.enable();
+                    Some((sci, file))
+                }
+                Err(e) => {
+                    log::warn!("SCI: cannot open IRQ {irq}: {e}");
+                    None
+                }
+            },
+            _ => None,
+        }
+    };
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let mut sci = sci;
+
     libredox::call::setrens(0, 0).expect("acpid: failed to enter null namespace");
 
     daemon.ready();
@@ -168,6 +210,24 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             }
             log::info!("Received shutdown request from kernel.");
             mounted = false;
+        } else if sci_fd(&sci) == Some(event.fd) {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if let Some((sci, file)) = sci.as_mut() {
+                use std::io::{Read, Write};
+                let mut count = [0u8; 8];
+                let pending = matches!(file.read(&mut count), Ok(8));
+                let ev = sci.handle(&acpi_context);
+                if ev.power_button {
+                    log::info!("SCI: power button pressed");
+                }
+                if ev.ec {
+                    poll_ec_events(&acpi_context);
+                }
+                if pending {
+                    // Unmasks the level-triggered SCI.
+                    let _ = file.write(&count);
+                }
+            }
         } else if ec_tick_fd(&ec_tick) == Some(event.fd) {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             if let Some(t) = ec_tick.as_mut() {
@@ -189,6 +249,16 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     acpi_context.set_global_s_state(5);
 
     unreachable!("System should have shut down before this is entered");
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn sci_fd(s: &Option<(self::sci::Sci, std::fs::File)>) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    s.as_ref().map(|(_, f)| f.as_raw_fd() as usize)
+}
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn sci_fd(_s: &Option<()>) -> Option<usize> {
+    None
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
