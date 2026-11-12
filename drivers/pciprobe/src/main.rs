@@ -9,6 +9,8 @@
 //! * `--mem` sets the Memory Space Enable bit if firmware left it off (the
 //!   only write this tool can make; bus mastering is never enabled).
 
+mod edu;
+
 use std::path::Path;
 
 use common::MemoryType;
@@ -38,6 +40,16 @@ fn main() {
                 eprintln!("usage: pciprobe --inw PORT | --outb PORT VALUE (hex)");
                 std::process::exit(2);
             }
+        }
+        return;
+    }
+    if first.as_deref() == Some("--edu-irq") {
+        // pciprobe --edu-irq ADDR: kernel GSI routing test with QEMU's edu device.
+        common::init();
+        let addr = std::env::args().nth(2).unwrap_or_else(|| "0000--00--06.0".into());
+        if let Err(e) = edu::run(&addr) {
+            println!("EDU-IRQ FAIL: {e}");
+            std::process::exit(1);
         }
         return;
     }
