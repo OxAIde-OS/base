@@ -111,6 +111,8 @@ int lkpi_ticks(void);
 #define ticks (lkpi_ticks())
 
 void panic(const char *, ...) __dead2 __printflike(1, 2);
+/* FreeBSD's printf engine: emits each character through func. */
+int kvprintf(const char *fmt, void (*func)(int, void *), void *arg, int radix, __va_list ap);
 void vpanic(const char *, __va_list) __dead2 __printflike(1, 0);
 int uprintf(const char *, ...) __printflike(1, 2);
 void log(int, const char *, ...) __printflike(2, 3);
@@ -186,9 +188,16 @@ void getmicrouptime(struct timeval *);
 void binuptime(struct bintime *);
 extern volatile time_t time_second;
 extern volatile time_t time_uptime;
-static inline sbintime_t nstosbt(int64_t ns) { return (sbintime_t)((ns * (SBT_1S >> 2)) / 250000000); }
-static inline sbintime_t ustosbt(int64_t us) { return (sbintime_t)((us * (SBT_1S >> 2)) / 250000); }
-static inline sbintime_t mstosbt(int64_t ms) { return (sbintime_t)((ms * (SBT_1S >> 2)) / 250); }
+/*
+ * Whole seconds are converted separately: ns * 2^30 overflows int64 above
+ * ~8.6 s, which made every deadline after 8.6 s of uptime garbage.
+ */
+static inline sbintime_t nstosbt(int64_t ns)
+{ return (sbintime_t)(ns / 1000000000) * SBT_1S + (sbintime_t)(((ns % 1000000000) * (SBT_1S >> 2)) / 250000000); }
+static inline sbintime_t ustosbt(int64_t us)
+{ return (sbintime_t)(us / 1000000) * SBT_1S + (sbintime_t)(((us % 1000000) * (SBT_1S >> 2)) / 250000); }
+static inline sbintime_t mstosbt(int64_t ms)
+{ return (sbintime_t)(ms / 1000) * SBT_1S + (sbintime_t)(((ms % 1000) * (SBT_1S >> 2)) / 250); }
 static inline int64_t sbttons(sbintime_t s) { return (s >> 32) * 1000000000 + (((s & 0xffffffff) * 1000000000) >> 32); }
 static inline int64_t sbttous(sbintime_t s) { return sbttons(s) / 1000; }
 static inline int64_t sbttoms(sbintime_t s) { return sbttons(s) / 1000000; }
@@ -438,6 +447,7 @@ struct thread {
     TAILQ_ENTRY(thread) td_plist;
     lwpid_t td_tid;
     void *td_lkpi_task;     /* LinuxKPI's struct task_struct */
+    void *td_lkpi_start;    /* backend: start gate of an RFSTOPPED thread */
     int td_pinned;
     int td_priority;
     int td_pflags;
@@ -511,7 +521,9 @@ void sched_relinquish(struct thread *td);
 #define maybe_yield() sched_relinquish(curthread)
 #define should_yield() 0
 #define sched_prio(td, prio) ((void)0)
-#define sched_add(td, flags) ((void)0)
+/* Starts a thread created with RFSTOPPED (no-op for running threads). */
+void lkpi_sched_add(struct thread *td);
+#define sched_add(td, flags) lkpi_sched_add(td)
 #define sched_bind(td, cpu) ((void)0)
 #define sched_unbind(td) ((void)0)
 #define thread_lock(td) ((void)0)
@@ -758,6 +770,10 @@ void callout_schedule_sbt(struct callout *c, sbintime_t sbt, sbintime_t precisio
 #define CTR5(m, f, a, b, c, d, e) ((void)0)
 #define CTR6(m, f, a, b, c, d, e, g) ((void)0)
 #define CTR(...) ((void)0)
+
+/* ---- smp_rendezvous(9): one logical CPU on Redox, so just call action ---- */
+void smp_no_rendezvous_barrier(void *);
+void smp_rendezvous(void (*setup)(void *), void (*action)(void *), void (*teardown)(void *), void *arg);
 
 /* ---- threads ---- */
 bool td_ast_pending(struct thread *td, int ast);

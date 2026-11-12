@@ -49,3 +49,4 @@ freebsd/sys/compat/linuxkpi/common/src/linux_timesub.c
 freebsd/sys/compat/linuxkpi/common/src/linux_work.c
 freebsd/sys/compat/linuxkpi/common/src/linux_xarray.c
 freebsd/sys/contrib/ck/src/ck_epoch.c
+freebsd/sys/kern/subr_sbuf.c

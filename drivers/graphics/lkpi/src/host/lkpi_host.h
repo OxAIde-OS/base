@@ -1,0 +1,68 @@
+/*
+ * The boundary between the two halves of the backend.
+ *
+ * The src/kern files are built like the vendor code: freestanding, against our
+ * FreeBSD-kernel compat headers; the src/host files are built against relibc. Each
+ * side includes this header and nothing of the other's, so it may only use
+ * plain C types.
+ *
+ * Copyright (c) 2026 the Redox SP3 port authors. SPDX-License-Identifier: MIT
+ */
+#ifndef LKPI_HOST_H
+#define LKPI_HOST_H
+
+/*
+ * A monitor: a mutex plus a condition variable in caller-provided storage
+ * (struct lkpi_lock_storage, 64 bytes). All-zero storage is a valid,
+ * unlocked monitor, so statically allocated locks need no init call.
+ */
+#define LKPI_HOST_MON_SIZE 64
+void lkpi_host_mon_lock(void *mon);
+int lkpi_host_mon_trylock(void *mon);		/* 1 if acquired */
+void lkpi_host_mon_unlock(void *mon);
+/*
+ * Wait for a signal with the monitor locked. deadline_ns is an absolute
+ * lkpi_host_monotonic_ns() value, or -1 for no timeout. Returns 1 if the
+ * deadline passed, else 0 (which may be spurious: callers re-check).
+ */
+int lkpi_host_mon_wait(void *mon, long long deadline_ns);
+void lkpi_host_mon_signal(void *mon);
+void lkpi_host_mon_broadcast(void *mon);
+
+/* Clocks, in nanoseconds. */
+long long lkpi_host_monotonic_ns(void);
+long long lkpi_host_realtime_ns(void);
+void lkpi_host_sleep_ns(long long ns);
+void lkpi_host_yield(void);
+
+/* Threads. Returns 0 or an errno value. */
+int lkpi_host_thread_create(void (*fn)(void *), void *arg);
+void lkpi_host_thread_exit(void) __attribute__((noreturn));
+int lkpi_host_ncpus(void);
+
+/* Output, randomness, environment, fatal exit. */
+void lkpi_host_write(const char *s, unsigned long len);
+void lkpi_host_random(void *buf, unsigned long len);
+const char *lkpi_host_getenv(const char *name);
+void lkpi_host_abort(void) __attribute__((noreturn));
+
+/*
+ * PCI functions and MMIO. h is the handle the daemon passed to
+ * lkpi_pci_add_function(). The pcid connection behind it is not written
+ * yet: without it these fail (reads return all ones).
+ */
+unsigned int lkpi_host_pci_read(void *h, int reg, int width);
+void lkpi_host_pci_write(void *h, int reg, unsigned int val, int width);
+int lkpi_host_pci_bar(void *h, int rid, unsigned long long *base, unsigned long long *size);
+void *lkpi_host_physmap(unsigned long long phys, unsigned long long size, int write_combining);
+void lkpi_host_physunmap(void *va, unsigned long long size);
+
+/* Heap (the kernel side's malloc(9) sits on this). LKPI_M_* match M_*. */
+#define LKPI_M_NOWAIT 0x0001
+#define LKPI_M_ZERO 0x0100
+void *lkpi_host_alloc(unsigned long size, unsigned long align, int flags);
+void *lkpi_host_realloc(void *p, unsigned long size, int flags);
+void lkpi_host_free(void *p);
+unsigned long lkpi_host_usable_size(const void *p);
+
+#endif

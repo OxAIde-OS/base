@@ -448,7 +448,6 @@ struct fileops;
 struct filecaps;
 typedef struct cap_rights { uint64_t cr_rights[2]; } cap_rights_t;
 extern cap_rights_t cap_no_rights;
-#define DTYPE_DEV 11
 int fget_unlocked(struct thread *td, int fd, cap_rights_t *needrightsp, struct file **fpp);
 void finit(struct file *fp, u_int flag, short type, void *data, const struct fileops *ops);
 void fdclose(struct thread *td, struct file *fp, int idx);

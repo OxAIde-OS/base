@@ -10,6 +10,26 @@ extern u_int cpu_high, cpu_exthigh, cpu_id, cpu_procinfo;
 extern char cpu_vendor[];
 extern u_int cpu_vendor_id;
 extern u_int cpu_clflush_line_size;
+/* CPU vendor ids (PCI vendor numbers) and CPUID.1:EAX fields. */
+#define CPU_VENDOR_AMD 0x1022
+#define CPU_VENDOR_HYGON 0x1d94
+#define CPU_VENDOR_IDT 0x111d
+#define CPU_VENDOR_CENTAUR CPU_VENDOR_IDT
+#define CPU_VENDOR_INTEL 0x8086
+#define CPU_VENDOR_NSC 0x100b
+#define CPU_VENDOR_RISE 0xdead2bad
+#define CPU_VENDOR_SIS 0x1039
+#define CPU_VENDOR_TRANSMETA 0x1279
+#define CPU_VENDOR_UMC 0xbb8
+#define CPU_VENDOR_CYRIX 0x1078
+#define CPUID_STEPPING 0x0000000f
+#define CPUID_MODEL 0x000000f0
+#define CPUID_FAMILY 0x00000f00
+#define CPUID_EXT_MODEL 0x000f0000
+#define CPUID_EXT_FAMILY 0x0ff00000
+#define CPUID_TO_MODEL(id) ((((id) & CPUID_MODEL) >> 4) | (((id) & CPUID_EXT_MODEL) >> 12))
+#define CPUID_TO_FAMILY(id) ((((id) & CPUID_FAMILY) >> 8) + (((id) & CPUID_EXT_FAMILY) >> 20))
+#define CPUID_TO_STEPPING(id) ((id) & CPUID_STEPPING)
 #define CPUID_FPU 0x00000001
 #define CPUID_TSC 0x00000010
 #define CPUID_MSR 0x00000020

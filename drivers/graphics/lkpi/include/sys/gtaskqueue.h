@@ -8,6 +8,10 @@
 #define _REDOX_SYS_GTASKQUEUE_H_
 #include <redox/kern.h>
 
+#ifndef TASK_ENQUEUED
+#define TASK_ENQUEUED 0x1
+#define TASK_NOENQUEUE 0x2
+#endif
 typedef void gtask_fn_t(void *context);
 struct gtask {
 	STAILQ_ENTRY(gtask) ta_link;
@@ -17,6 +21,7 @@ struct gtask {
 	void *ta_context;
 };
 struct gtaskqueue;
+struct resource;
 struct taskqgroup;
 struct grouptask {
 	struct gtask gt_task;
