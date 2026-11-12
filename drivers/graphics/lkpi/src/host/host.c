@@ -380,6 +380,35 @@ lkpi_host_pci_bar(void *p, int rid, unsigned long long *base, unsigned long long
 	return h->bar(h, rid, base, size);
 }
 
+int
+lkpi_host_pci_msi_alloc(void *p, int count)
+{
+	struct lkpi_host_pci *h = p;
+
+	if (h == NULL || h->msi_alloc == NULL)
+		return -ENXIO;
+	return h->msi_alloc(h, count);
+}
+
+void
+lkpi_host_pci_msi_release(void *p)
+{
+	struct lkpi_host_pci *h = p;
+
+	if (h != NULL && h->msi_release != NULL)
+		h->msi_release(h);
+}
+
+int
+lkpi_host_pci_irq_start(void *p, int idx, void (*fire)(void *arg), void *arg)
+{
+	struct lkpi_host_pci *h = p;
+
+	if (h == NULL || h->irq_start == NULL)
+		return -ENXIO;
+	return h->irq_start(h, idx, fire, arg);
+}
+
 /* ---- DMA memory ---- */
 
 /* relibc's raw Redox calls (libredox ABI). */

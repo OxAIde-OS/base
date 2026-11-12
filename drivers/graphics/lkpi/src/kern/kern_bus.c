@@ -1080,6 +1080,34 @@ resource_list_find(struct resource_list *rl, int type, int rid)
 	return NULL;
 }
 
+struct resource_list_entry *
+resource_list_add(struct resource_list *rl, int type, int rid, rman_res_t start, rman_res_t end, rman_res_t count)
+{
+	struct resource_list_entry *rle = resource_list_find(rl, type, rid);
+
+	if (rle == NULL) {
+		rle = lkpi_bsd_malloc(sizeof(*rle), M_WAITOK | M_ZERO);
+		rle->type = type;
+		rle->rid = rid;
+		STAILQ_INSERT_TAIL(rl, rle, link);
+	}
+	rle->start = start;
+	rle->end = end;
+	rle->count = count;
+	return rle;
+}
+
+void
+resource_list_delete(struct resource_list *rl, int type, int rid)
+{
+	struct resource_list_entry *rle = resource_list_find(rl, type, rid);
+
+	if (rle != NULL) {
+		STAILQ_REMOVE(rl, rle, resource_list_entry, link);
+		lkpi_bsd_free(rle);
+	}
+}
+
 rman_res_t rman_get_start(struct resource *r) { return r->start; }
 rman_res_t rman_get_end(struct resource *r) { return r->end; }
 rman_res_t rman_get_size(struct resource *r) { return r->end - r->start + 1; }
@@ -1110,9 +1138,22 @@ bus_alloc_resource(device_t dev, int type, int *rid, rman_res_t start, rman_res_
 	(void)count;
 	if (fn == NULL || (d = dinfo_of(fn)) == NULL)
 		return NULL;
+	if (type == SYS_RES_IRQ) {
+		struct resource_list_entry *rle = resource_list_find(&d->resources, SYS_RES_IRQ, *rid);
+
+		if (rle == NULL)
+			return NULL;	/* rid 0 (INTx) is never set up: MSI only */
+		r = lkpi_bsd_malloc(sizeof(*r), M_WAITOK | M_ZERO);
+		r->type = type;
+		r->rid = *rid;
+		r->start = r->end = rle->start;
+		r->count = 1;
+		r->dev = dev;
+		return r;
+	}
 	if (type != SYS_RES_MEMORY) {
-		/* IRQs (MSI through the irq scheme) and I/O ports: hardware phase. */
-		printf("lkpi: %s: resource type %d rid %#x not supported yet\n", device_get_nameunit(dev), type, *rid);
+		/* I/O ports: i915 doesn't need them (VGA arbitration is off). */
+		printf("lkpi: %s: resource type %d rid %#x not supported\n", device_get_nameunit(dev), type, *rid);
 		return NULL;
 	}
 	if (lkpi_host_pci_bar(d->lkpi_host, *rid, &base, &size) != 0 || size == 0)
@@ -1193,6 +1234,211 @@ pci_reserve_map(device_t dev, device_t child, int type, int rid, rman_res_t star
 	return bus_alloc_resource(child, type, &rid, start, end, count, flags & ~RF_ACTIVE);
 }
 
-/* MSI goes with the irq scheme in the hardware phase. */
+/* ---- MSI and interrupt handlers ----
+ *
+ * MSI vectors come from the host (pcid + the irq scheme); each gets an
+ * IRQ number from first_msi_irq up, recorded as SYS_RES_IRQ rid 1..n as
+ * FreeBSD's pci_alloc_msi does. A host thread per vector calls intr_fire.
+ */
 int first_msi_irq = 256;
 int num_msi_irqs = 2048;
+static int next_msi_irq = 256;
+
+struct intr {
+	driver_filter_t *filter;
+	driver_intr_t *handler;
+	void *arg;
+	volatile int enabled;
+	volatile int running;
+	int irq;
+	int started;		/* host thread running */
+};
+#define LKPI_NINTR 64
+static struct intr intrs[LKPI_NINTR];
+
+static struct intr *
+intr_of(int irq)
+{
+	int i = irq - first_msi_irq;
+
+	return (i >= 0 && i < LKPI_NINTR) ? &intrs[i] : NULL;
+}
+
+static void
+intr_fire(void *arg)
+{
+	struct intr *it = arg;
+	int r = FILTER_SCHEDULE_THREAD;
+
+	atomic_add_int(&it->running, 1);
+	if (it->enabled) {
+		if (it->filter != NULL)
+			r = it->filter(it->arg);
+		if (it->handler != NULL && (r & FILTER_SCHEDULE_THREAD))
+			it->handler(it->arg);
+	}
+	atomic_subtract_int(&it->running, 1);
+}
+
+int
+pci_alloc_msi(device_t dev, int *count)
+{
+	struct pci_devinfo *d = dinfo_of(dev);
+	int i, n;
+
+	if (d->lkpi_msi_count != 0)
+		return (ENXIO);	/* already allocated */
+	if (d->cfg.msi.msi_location == 0 || *count < 1)
+		return (ENXIO);
+	n = lkpi_host_pci_msi_alloc(d->lkpi_host, *count);
+	if (n < 1)
+		return (n < 0 ? -n : ENXIO);
+	if (next_msi_irq + n > first_msi_irq + LKPI_NINTR) {
+		lkpi_host_pci_msi_release(d->lkpi_host);
+		return (ENOSPC);
+	}
+	d->lkpi_msi_irq = next_msi_irq;
+	d->lkpi_msi_count = n;
+	next_msi_irq += n;
+	for (i = 0; i < n; i++)
+		resource_list_add(&d->resources, SYS_RES_IRQ, 1 + i, d->lkpi_msi_irq + i, d->lkpi_msi_irq + i, 1);
+	*count = n;
+	return (0);
+}
+
+int
+pci_alloc_msix(device_t dev, int *count)
+{
+	(void)dev;
+	(void)count;
+	return (ENXIO);	/* the SP3's IGD has MSI only; use MSI */
+}
+
+int
+pci_release_msi(device_t dev)
+{
+	struct pci_devinfo *d = dinfo_of(dev);
+	int i;
+
+	if (d->lkpi_msi_count == 0)
+		return (ENODEV);
+	for (i = 0; i < d->lkpi_msi_count; i++) {
+		struct intr *it = intr_of(d->lkpi_msi_irq + i);
+
+		if (it != NULL)
+			it->enabled = 0;
+		resource_list_delete(&d->resources, SYS_RES_IRQ, 1 + i);
+	}
+	/* The vectors stay with the host (its threads keep running, quietly). */
+	d->lkpi_msi_count = 0;
+	return (0);
+}
+
+int
+bus_setup_intr(device_t dev, struct resource *r, int flags, driver_filter_t filter, driver_intr_t handler,
+    void *arg, void **cookiep)
+{
+	device_t fn = pci_function_of(dev);
+	struct pci_devinfo *d = fn != NULL ? dinfo_of(fn) : NULL;
+	struct intr *it;
+	int error;
+
+	(void)flags;
+	if (r == NULL || r->type != SYS_RES_IRQ || d == NULL || (it = intr_of((int)r->start)) == NULL)
+		return (EINVAL);
+	if (it->enabled)
+		return (EBUSY);
+	it->filter = filter;
+	it->handler = handler;
+	it->arg = arg;
+	it->irq = (int)r->start;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	it->enabled = 1;
+	if (!it->started) {
+		error = lkpi_host_pci_irq_start(d->lkpi_host, it->irq - d->lkpi_msi_irq, intr_fire, it);
+		if (error != 0) {
+			it->enabled = 0;
+			return (-error);
+		}
+		it->started = 1;
+	}
+	*cookiep = it;
+	return (0);
+}
+
+int
+bus_teardown_intr(device_t dev, struct resource *r, void *cookie)
+{
+	struct intr *it = cookie;
+
+	(void)dev;
+	(void)r;
+	if (it == NULL)
+		return (EINVAL);
+	it->enabled = 0;
+	while (it->running != 0)
+		pause("intrtd", 1);
+	return (0);
+}
+
+void
+_intr_drain(int irq)
+{
+	struct intr *it = intr_of(irq);
+
+	while (it != NULL && it->running != 0)
+		pause("intrdr", 1);
+}
+
+int
+bus_bind_intr(device_t dev, struct resource *r, int cpu)
+{
+	(void)dev;
+	(void)r;
+	(void)cpu;
+	return (0);	/* the irq scheme picks the CPU */
+}
+
+/* ---- BAR maps, VGA BIOS ---- */
+
+struct pci_map *
+pci_find_bar(device_t dev, int reg)
+{
+	struct pci_devinfo *d = dinfo_of(dev);
+	unsigned long long base, size;
+	int i;
+
+	if (reg < PCIR_BAR(0) || reg > PCIR_BAR(5) || (reg & 3) != 0)
+		return (NULL);
+	if (!d->lkpi_bars_probed) {
+		for (i = 0; i < 6; i++) {
+			struct pci_map *pm = &d->lkpi_bars[i];
+
+			pm->pm_reg = PCIR_BAR(i);
+			if (lkpi_host_pci_bar(d->lkpi_host, PCIR_BAR(i), &base, &size) == 0 && size != 0) {
+				pm->pm_value = (uint64_t)pci_read_config(dev, PCIR_BAR(i), 4);
+				if (PCI_BAR_MEM(pm->pm_value) && (pm->pm_value & PCIM_BAR_MEM_TYPE) == PCIM_BAR_MEM_64)
+					pm->pm_value |= (uint64_t)pci_read_config(dev, PCIR_BAR(i) + 4, 4) << 32;
+				pm->pm_size = (uint64_t)flsll(size) - 1;	/* log2, as FreeBSD */
+			}
+		}
+		d->lkpi_bars_probed = 1;
+	}
+	i = (reg - PCIR_BAR(0)) / 4;
+	return (d->lkpi_bars[i].pm_value != 0 ? &d->lkpi_bars[i] : NULL);
+}
+
+void *
+vga_pci_map_bios(device_t dev, size_t *size)
+{
+	(void)dev;
+	*size = 0;
+	return (NULL);	/* i915 takes the VBT from the ACPI OpRegion */
+}
+
+void
+vga_pci_unmap_bios(device_t dev, void *bios)
+{
+	(void)dev;
+	(void)bios;
+}

@@ -59,6 +59,10 @@ struct pci_devinfo {
 	struct resource_list resources;
 	pcicfgregs cfg;
 	void *lkpi_host;	/* Redox backend: host handle for config space and BARs */
+	int lkpi_msi_irq;	/* first IRQ number of the MSI vectors, or 0 */
+	int lkpi_msi_count;
+	struct pci_map lkpi_bars[6];	/* pci_find_bar, filled on first use */
+	int lkpi_bars_probed;
 };
 
 struct pci_map *pci_find_bar(device_t dev, int reg);

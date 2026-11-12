@@ -138,6 +138,9 @@ struct resource_list_entry {
 };
 STAILQ_HEAD(resource_list, resource_list_entry);
 struct resource_list_entry *resource_list_find(struct resource_list *rl, int type, int rid);
+struct resource_list_entry *resource_list_add(struct resource_list *rl, int type, int rid, rman_res_t start,
+    rman_res_t end, rman_res_t count);
+void resource_list_delete(struct resource_list *rl, int type, int rid);
 #define SYS_RES_IRQ 1
 #define SYS_RES_DRQ 2
 #define SYS_RES_MEMORY 3
