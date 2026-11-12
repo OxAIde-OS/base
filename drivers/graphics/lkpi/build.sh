@@ -48,7 +48,11 @@ for list in lists/*.txt; do
     done < "$list"
 done
 
-"$BIN/x86_64-unknown-redox-ld" -r -o $B/kern.o "${vobjs[@]}" "${kobjs[@]}"
+# Vendor functions src/kern replaces (overrides.txt) become weak, so ours win.
+"$BIN/x86_64-unknown-redox-ld" -r -o $B/vendor.o "${vobjs[@]}"
+grep -v '^#' overrides.txt | sed '/^$/d' > $B/overrides.syms
+"$BIN/x86_64-unknown-redox-objcopy" --weaken-symbols=$B/overrides.syms $B/vendor.o $B/vendor-weak.o
+"$BIN/x86_64-unknown-redox-ld" -r -o $B/kern.o $B/vendor-weak.o "${kobjs[@]}"
 
 # What relibc and libgcc provide.
 SYSROOT=$(realpath "$BIN/../x86_64-unknown-redox")
@@ -94,3 +98,6 @@ PY
 "$CC" -static -o out/lkpi-test $B/lkpi.o $B/stubs.o -lpthread
 echo "renamed away from libc: $(tr '\n' ' ' < $B/renamed.txt)"
 echo "out/lkpi-test: $(wc -l < $B/missing.txt) symbols stubbed ($(comm -12 $B/missing.txt $B/called.txt | wc -l) functions)"
+# A function referenced only by address (fb_create = foo) looks like data
+# here; calling its stub jumps into .bss. Name them so it shows.
+echo "data stubs (must really be data): $(comm -23 $B/missing.txt $B/called.txt | grep -v '^_GLOBAL_OFFSET_TABLE_$' | tr '\n' ' ')"

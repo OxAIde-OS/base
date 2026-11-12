@@ -117,6 +117,24 @@ contig_free(void *p)
 	lkpi_bsd_free(c);
 }
 
+/* For the VM layer's contiguous page runs (kern_vm.c). */
+void *
+lkpi_contig_alloc(u_long size, vm_paddr_t low, vm_paddr_t high, u_long align, vm_paddr_t boundary,
+    vm_paddr_t *pa)
+{
+	void *va = contig_alloc(size, 0, low, high, align, boundary);
+
+	if (va != NULL)
+		*pa = vtophys(va);
+	return va;
+}
+
+void
+lkpi_contig_free(void *va)
+{
+	contig_free(va);
+}
+
 void *
 lkpi_bsd_contigmalloc(u_long size, int flags, vm_paddr_t low, vm_paddr_t high, u_long align, vm_paddr_t boundary)
 {

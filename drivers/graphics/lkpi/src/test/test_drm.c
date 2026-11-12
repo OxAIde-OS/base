@@ -25,6 +25,13 @@
 #include <drm/drm_encoder.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_vblank.h>
+#include <drm/drm_atomic.h>
+#include <linux/shmem_fs.h>
+#include <linux/mm.h>
 #include <uapi/drm/drm.h>
 #include <uapi/drm/drm_mode.h>
 
@@ -92,6 +99,155 @@ struct t_dev {
 
 static const uint32_t t_formats[] = { DRM_FORMAT_XRGB8888 };
 
+/* ---- GEM: shmem-backed dumb buffers, mapped by faulting pages in ---- */
+
+struct t_bo {
+	struct drm_gem_object base;
+	struct page **pages;		/* wired shmem pages, filled by faults */
+};
+
+static int t_bo_count;
+
+static void
+t_bo_free(struct drm_gem_object *obj)
+{
+	struct t_bo *bo = container_of(obj, struct t_bo, base);
+	size_t i;
+
+	for (i = 0; i < obj->size >> PAGE_SHIFT; i++)
+		if (bo->pages[i] != NULL)
+			put_page(bo->pages[i]);
+	kvfree(bo->pages);
+	drm_gem_object_release(obj);
+	kfree(bo);
+	t_bo_count--;
+}
+
+static vm_fault_t
+t_bo_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct drm_gem_object *obj = vma->vm_private_data;
+	struct t_bo *bo = container_of(obj, struct t_bo, base);
+	unsigned long addr = (unsigned long)vmf->virtual_address;
+	pgoff_t i = (addr - vma->vm_start) >> PAGE_SHIFT;
+	vm_fault_t r;
+
+	if (i >= obj->size >> PAGE_SHIFT)
+		return VM_FAULT_SIGBUS;
+	if (bo->pages[i] == NULL) {
+		struct page *pg = shmem_read_mapping_page(obj->filp->f_shmem, i);
+
+		if (IS_ERR(pg))
+			return VM_FAULT_SIGBUS;
+		bo->pages[i] = pg;
+	}
+	VM_OBJECT_WLOCK(vma->vm_obj);
+	r = lkpi_vmf_insert_pfn_prot_locked(vma, addr, page_to_pfn(bo->pages[i]), vma->vm_page_prot);
+	VM_OBJECT_WUNLOCK(vma->vm_obj);
+	return r;
+}
+
+static const struct vm_operations_struct t_bo_vm_ops = {
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+	.fault = t_bo_fault,
+};
+
+static const struct drm_gem_object_funcs t_bo_funcs = {
+	.free = t_bo_free,
+	.vm_ops = &t_bo_vm_ops,
+};
+
+static int
+t_dumb_create(struct drm_file *file, struct drm_device *dev, struct drm_mode_create_dumb *args)
+{
+	struct t_bo *bo;
+	int error;
+
+	args->pitch = roundup(args->width * DIV_ROUND_UP(args->bpp, 8), 64);
+	args->size = round_page((u64)args->pitch * args->height);
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (bo == NULL)
+		return -ENOMEM;
+	bo->base.funcs = &t_bo_funcs;
+	if ((error = drm_gem_object_init(dev, &bo->base, args->size)) != 0) {
+		kfree(bo);
+		return error;
+	}
+	bo->pages = kvcalloc(args->size >> PAGE_SHIFT, sizeof(*bo->pages), GFP_KERNEL);
+	t_bo_count++;
+	error = drm_gem_handle_create(file, &bo->base, &args->handle);
+	drm_gem_object_put(&bo->base);	/* the handle holds it now */
+	return error;
+}
+
+/* drm-kmod's trimmed drm_gem_framebuffer_helper.c has no drm_gem_fb_create. */
+static const struct drm_framebuffer_funcs t_fb_funcs = {
+	.destroy = drm_gem_fb_destroy,
+	.create_handle = drm_gem_fb_create_handle,
+};
+
+static struct drm_framebuffer *
+t_fb_create(struct drm_device *dev, struct drm_file *file, const struct drm_mode_fb_cmd2 *cmd)
+{
+	struct drm_framebuffer *fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+	int error;
+
+	if (fb == NULL)
+		return ERR_PTR(-ENOMEM);
+	error = drm_gem_fb_init_with_funcs(dev, fb, file, cmd, &t_fb_funcs);
+	if (error != 0) {
+		kfree(fb);
+		return ERR_PTR(error);
+	}
+	return fb;
+}
+
+/* Planes and CRTCs: no hardware; a commit completes at once. */
+static int
+t_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_state *state)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *cs;
+
+	if (ps->crtc == NULL)
+		return 0;
+	cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
+	return drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING, DRM_PLANE_NO_SCALING,
+	    false, true);
+}
+
+static void
+t_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_state *state)
+{
+	(void)plane;
+	(void)state;
+}
+
+static const struct drm_plane_helper_funcs t_plane_helper = {
+	.atomic_check = t_plane_atomic_check,
+	.atomic_update = t_plane_atomic_update,
+};
+
+static void
+t_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	struct drm_pending_vblank_event *e = crtc->state->event;
+
+	(void)state;
+	if (e == NULL)
+		return;
+	crtc->state->event = NULL;
+	spin_lock_irq(&crtc->dev->event_lock);
+	drm_crtc_send_vblank_event(crtc, e);
+	spin_unlock_irq(&crtc->dev->event_lock);
+}
+
+static const struct drm_crtc_helper_funcs t_crtc_helper = {
+	.atomic_flush = t_crtc_atomic_flush,
+};
+
 static const struct drm_plane_funcs t_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
@@ -136,6 +292,7 @@ static const struct drm_connector_funcs t_connector_funcs = {
 };
 
 static const struct drm_mode_config_funcs t_mode_config_funcs = {
+	.fb_create = t_fb_create,
 	.atomic_check = drm_atomic_helper_check,
 	.atomic_commit = drm_atomic_helper_commit,
 };
@@ -148,11 +305,13 @@ static const struct file_operations t_fops = {
 	.poll = drm_poll,
 	.read = drm_read,
 	.llseek = noop_llseek,
+	.mmap = drm_gem_mmap,
 	.fop_flags = FOP_UNSIGNED_OFFSET,
 };
 
 static const struct drm_driver t_driver = {
-	.driver_features = DRIVER_MODESET | DRIVER_ATOMIC,
+	.driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,
+	.dumb_create = t_dumb_create,
 	.fops = &t_fops,
 	.name = "lkpitest",
 	.desc = "LinuxKPI backend test",
@@ -192,8 +351,12 @@ t_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	error = drm_universal_plane_init(drm, &t->plane, 1, &t_plane_funcs, t_formats, ARRAY_SIZE(t_formats),
 	    NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
-	if (error == 0)
+	if (error == 0) {
+		drm_plane_helper_add(&t->plane, &t_plane_helper);
 		error = drm_crtc_init_with_planes(drm, &t->crtc, &t->plane, NULL, &t_crtc_funcs, NULL);
+		if (error == 0)
+			drm_crtc_helper_add(&t->crtc, &t_crtc_helper);
+	}
 	if (error == 0)
 		error = drm_encoder_init(drm, &t->encoder, &t_encoder_funcs, DRM_MODE_ENCODER_VIRTUAL, NULL);
 	if (error != 0)
@@ -244,6 +407,119 @@ static struct pci_driver t_pci_driver = {
 
 /* ---- the test ---- */
 
+/* A dumb buffer, mapped through lkpi_dev_mmap, scanned out, then flipped. */
+static volatile int t_notified;
+
+static void
+t_notify(void *cookie)
+{
+	(void)cookie;
+	t_notified = 1;
+}
+
+static void
+test_scanout(struct lkpi_dev_file *f, uint32_t crtc_id, uint32_t conn_id, struct drm_mode_modeinfo *mode)
+{
+	struct drm_mode_create_dumb cd = { .width = mode->hdisplay, .height = mode->vdisplay, .bpp = 32 };
+	struct drm_mode_map_dumb md = { 0 };
+	struct drm_mode_destroy_dumb dd = { 0 };
+	struct drm_mode_fb_cmd fb = { 0 };
+	struct drm_mode_crtc sc = { 0 };
+	struct drm_mode_crtc_page_flip pf = { 0 };
+	struct drm_event_vblank ev;
+	uint32_t *px, *px2;
+	unsigned int fb_id;
+	long long t0;
+	unsigned long i, n;
+	long r;
+	void *va, *va2;
+
+	r = lkpi_dev_ioctl(f, L_IOWR(0xb2, struct drm_mode_create_dumb), &cd);
+	CHECK(r == 0 && cd.handle != 0, "CREATE_DUMB: %ld", r);
+	if (r != 0)
+		return;
+	md.handle = cd.handle;
+	r = lkpi_dev_ioctl(f, L_IOWR(0xb3, struct drm_mode_map_dumb), &md);
+	CHECK(r == 0 && md.offset != 0, "MAP_DUMB: %ld", r);
+	if (verbose)
+		printf("lkpi-test:   dumb %ux%u pitch %u size %llu, mmap offset %#llx\n", cd.width, cd.height,
+		    cd.pitch, (unsigned long long)cd.size, (unsigned long long)md.offset);
+
+	r = lkpi_dev_mmap(f, md.offset, cd.size, 3, &va);
+	CHECK(r == 0, "lkpi_dev_mmap: %ld", r);
+	if (r != 0)
+		goto destroy;
+	px = va;
+	n = cd.size / 4;
+	for (i = 0; i < n; i++)
+		px[i] = (uint32_t)(i * 2654435761u);
+	/* A second mapping of the same object is the same memory. */
+	r = lkpi_dev_mmap(f, md.offset, cd.size, 1, &va2);
+	CHECK(r == 0, "second lkpi_dev_mmap: %ld", r);
+	if (r == 0) {
+		px2 = va2;
+		CHECK(px2[12345] == (uint32_t)(12345 * 2654435761u) && px2[n - 1] == px[n - 1],
+		    "second mapping sees other data");
+		CHECK(lkpi_dev_munmap(f, va2) == 0, "munmap of the second mapping");
+	}
+
+	fb.width = cd.width;
+	fb.height = cd.height;
+	fb.pitch = cd.pitch;
+	fb.bpp = 32;
+	fb.depth = 24;
+	fb.handle = cd.handle;
+	r = lkpi_dev_ioctl(f, L_IOWR(0xae, struct drm_mode_fb_cmd), &fb);
+	CHECK(r == 0 && fb.fb_id != 0, "ADDFB: %ld", r);
+	if (r != 0)
+		goto unmap;
+
+	sc.crtc_id = crtc_id;
+	sc.fb_id = fb.fb_id;
+	sc.set_connectors_ptr = (uintptr_t)&conn_id;
+	sc.count_connectors = 1;
+	sc.mode = *mode;
+	sc.mode_valid = 1;
+	r = lkpi_dev_ioctl(f, L_IOWR(0xa2, struct drm_mode_crtc), &sc);
+	CHECK(r == 0, "SETCRTC %s: %ld", mode->name, r);
+
+	/* Flip to the same fb with an event; it must arrive through notify + read. */
+	t_notified = 0;
+	lkpi_dev_set_notify(f, t_notify, NULL);
+	CHECK((lkpi_dev_poll(f) & LKPI_POLLIN) == 0, "readable before the flip");
+	pf.crtc_id = crtc_id;
+	pf.fb_id = fb.fb_id;
+	pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
+	pf.user_data = 0x1234abcd;
+	r = lkpi_dev_ioctl(f, L_IOWR(0xb0, struct drm_mode_crtc_page_flip), &pf);
+	CHECK(r == 0, "PAGE_FLIP: %ld", r);
+	t0 = lkpi_host_monotonic_ns();
+	while (!t_notified && lkpi_host_monotonic_ns() - t0 < 1000000000LL)
+		lkpi_host_sleep_ns(1000000);
+	CHECK(t_notified, "no notify for the flip event");
+	CHECK(lkpi_dev_poll(f) & LKPI_POLLIN, "poll not readable after the flip");
+	r = lkpi_dev_read(f, &ev, sizeof(ev));
+	CHECK(r == sizeof(ev) && ev.base.type == DRM_EVENT_FLIP_COMPLETE && ev.user_data == 0x1234abcd,
+	    "flip event: read %ld, type %u, user_data %#llx", r, ev.base.type, (unsigned long long)ev.user_data);
+	lkpi_dev_set_notify(f, NULL, NULL);
+
+	/* Off again, then drop the fb. */
+	memset(&sc, 0, sizeof(sc));
+	sc.crtc_id = crtc_id;
+	r = lkpi_dev_ioctl(f, L_IOWR(0xa2, struct drm_mode_crtc), &sc);
+	CHECK(r == 0, "SETCRTC off: %ld", r);
+	fb_id = fb.fb_id;
+	r = lkpi_dev_ioctl(f, L_IOWR(0xaf, unsigned int), &fb_id);
+	CHECK(r == 0, "RMFB: %ld", r);
+unmap:
+	CHECK(lkpi_dev_munmap(f, va) == 0, "munmap");
+destroy:
+	dd.handle = cd.handle;
+	r = lkpi_dev_ioctl(f, L_IOWR(0xb4, struct drm_mode_destroy_dumb), &dd);
+	CHECK(r == 0, "DESTROY_DUMB: %ld", r);
+	CHECK(t_bo_count == 0, "%d buffer objects left", t_bo_count);
+}
+
 static bool
 node_exists(const char *name)
 {
@@ -286,7 +562,7 @@ test_ioctls(struct lkpi_dev_file *f)
 	CHECK(strcmp(name, "lkpitest") == 0, "driver name '%s'", name);
 
 	r = lkpi_dev_ioctl(f, L_IOWR(0x0c, struct drm_get_cap), &cap);
-	CHECK(r == 0 && cap.value == 0, "GET_CAP(DUMB_BUFFER): %ld, value %llu", r,
+	CHECK(r == 0 && cap.value == 1, "GET_CAP(DUMB_BUFFER): %ld, value %llu", r,
 	    (unsigned long long)cap.value);
 
 	r = lkpi_dev_ioctl(f, L_IOWR(0xa0, struct drm_mode_card_res), &res);
@@ -316,6 +592,9 @@ test_ioctls(struct lkpi_dev_file *f)
 		    gc.connection, gc.count_modes, gc.count_modes ? modes[0].name : "-");
 	CHECK(gc.count_modes > 0, "connector has no modes");
 	CHECK(gc.count_encoders == 1 && cencs[0] == encs[0], "connector encoders %u", gc.count_encoders);
+
+	if (gc.count_modes > 0)
+		test_scanout(f, crtcs[0], conns[0], &modes[0]);
 
 	/* No events queued: a non-blocking read must not block. */
 	r = lkpi_dev_read(f, buf, sizeof(buf));
