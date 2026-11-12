@@ -557,6 +557,48 @@ impl AcpiContext {
 
     /// Set Power State
     /// See https://uefi.org/sites/default/files/resources/ACPI_6_1.pdf
+    /// Switch the platform from legacy (SMM-owned) mode to ACPI mode, as the
+    /// ACPI spec requires of the OS: write FADT.ACPI_ENABLE to the SMI command
+    /// port and wait for PM1_CNT.SCI_EN. Until then the firmware keeps power
+    /// management events to itself (seen on the Surface Pro 3: SCI_EN = 0 at
+    /// boot, no lid/battery events).
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    pub fn enable_acpi_mode(&self) {
+        let Some(fadt) = self.fadt() else {
+            return;
+        };
+        let smi = fadt.smi_command_port;
+        let enable = fadt.acpi_enable;
+        let pm1a = fadt.pm1a_control_block as u16;
+        if pm1a == 0 {
+            return;
+        }
+        let sci_en = || Pio::<u16>::new(pm1a).read() & 1 != 0;
+        if sci_en() {
+            log::info!("ACPI mode already enabled (SCI_EN set)");
+            return;
+        }
+        if smi == 0 || enable == 0 {
+            log::warn!("firmware is in legacy mode and has no ACPI_ENABLE command");
+            return;
+        }
+        Pio::<u8>::new(smi as u16).write(enable);
+        let start = std::time::Instant::now();
+        while !sci_en() && start.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::yield_now();
+        }
+        if sci_en() {
+            log::info!(
+                "ACPI mode enabled (wrote {:#x} to SMI port {:#x}, {:?})",
+                enable,
+                smi,
+                start.elapsed()
+            );
+        } else {
+            log::warn!("ACPI_ENABLE written but SCI_EN did not come on");
+        }
+    }
+
     /// - search for PM1a
     /// See https://forum.osdev.org/viewtopic.php?t=16990 for practical details
     pub fn set_global_s_state(&self, state: u8) {

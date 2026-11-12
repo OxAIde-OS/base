@@ -89,6 +89,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     // TODO: I/O permission bitmap?
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     common::acquire_port_io_rights().expect("acpid: failed to set I/O privilege level to Ring 3");
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    acpi_context.enable_acpi_mode();
 
     let shutdown_pipe = kernel_acpi_handle
         .openat("kstop", libredox::flag::O_CLOEXEC, 0)
@@ -231,22 +233,31 @@ fn arm_ec_tick(t: &mut std::fs::File) {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn poll_ec_events(ctx: &self::acpi::AcpiContext) {
     use std::str::FromStr;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static EVENTS: AtomicU32 = AtomicU32::new(0);
     let mut ec = ec::Ec::new();
     for _ in 0..8 {
         if !ec.sci_event_pending() {
             return;
         }
         let q = ec.queue_query();
+        let n = EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
         if q == 0 {
+            // SCI_EVT was set but the EC had nothing queued.
+            if n <= 8 {
+                log::info!("EC event #{n}: empty query");
+            }
             return;
         }
         let path = format!("\\_SB.PCI0.SBRG.EC0._Q{q:02X}");
+        // Every query and failure is logged: a silent failure here looked
+        // like "the EC never raises lid events" on the Surface Pro 3.
         match ::acpi::aml::namespace::AmlName::from_str(&path) {
             Ok(name) => match ctx.aml_eval(name, Vec::new()) {
-                Ok(_) => log::info!("EC event {q:#04x}: ran {path}"),
-                Err(err) => log::debug!("EC event {q:#04x}: {path}: {err:?}"),
+                Ok(_) => log::info!("EC event #{n} {q:#04x}: ran {path}"),
+                Err(err) => log::warn!("EC event #{n} {q:#04x}: {path} failed: {err:?}"),
             },
-            Err(_) => log::warn!("EC event {q:#04x}: bad method name {path}"),
+            Err(_) => log::warn!("EC event #{n} {q:#04x}: bad method name {path}"),
         }
     }
 }
