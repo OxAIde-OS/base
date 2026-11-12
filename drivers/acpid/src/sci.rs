@@ -18,6 +18,7 @@ pub struct Sci {
     gpe0_sts: u16,
     gpe0_en: u16,
     gpe0_half: u16,
+    gpe0_len: u16,
     /// The EC's GPE (`_GPE` of the EC device), dispatched to `_Qxx` queries.
     pub ec_gpe: Option<u8>,
 }
@@ -45,6 +46,7 @@ impl Sci {
             gpe0_en: gpe0 + gpe0_len / 2,
             gpe0_half: if gpe0 == 0 { 0 } else { gpe0_len / 2 },
             ec_gpe: ec_gpe.filter(|&g| u16::from(g) / 8 < gpe0_len / 2),
+            gpe0_len,
         })
     }
 
@@ -53,7 +55,8 @@ impl Sci {
     }
 
     /// Enable the power button and the EC GPE, clearing stale status first.
-    pub fn enable(&self) {
+    pub fn enable(&mut self) {
+        self.ec_gpe = self.ec_gpe.filter(|&g| u16::from(g) / 8 < self.gpe0_len / 2);
         Pio::<u16>::new(self.pm1a_sts).write(PWRBTN);
         let en = Pio::<u16>::new(self.pm1a_en).read();
         Pio::<u16>::new(self.pm1a_en).write(en | PWRBTN);

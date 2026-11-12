@@ -132,44 +132,36 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     }
 
     // SCI (A4): power button and the EC GPE on the interrupt instead of
-    // only the poll. The 200 ms poll stays as a safety net.
+    // only the poll. The 200 ms poll stays as a safety net. The IRQ is opened
+    // now (before the null namespace) but enabled from the EC tick once the
+    // AML namespace was initialized with PCI access (pcid's register_pci):
+    // evaluating EC0._GPE here would initialize it without PCI access.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let sci = {
-        use std::str::FromStr;
-        let ec_gpe = ::acpi::aml::namespace::AmlName::from_str("\\_SB.PCI0.SBRG.EC0._GPE")
-            .ok()
-            .and_then(|n| acpi_context.aml_eval(n, Vec::new()).ok())
-            .and_then(|v| match v {
-                amlserde::AmlSerdeValue::Integer(g) => u8::try_from(g).ok(),
-                _ => None,
-            });
-        match (
-            self::sci::Sci::new(&acpi_context, ec_gpe),
-            acpi_context.fadt().map(|f| f.sci_interrupt),
-        ) {
-            (Some(sci), Some(irq)) => match std::fs::File::options()
-                .read(true)
-                .write(true)
-                .open(format!("/scheme/irq/{irq}"))
-            {
-                Ok(file) => {
-                    use std::os::fd::AsRawFd;
-                    event_queue
-                        .subscribe(file.as_raw_fd() as usize, 3, EventFlags::READ)
-                        .expect("acpid: failed to register SCI");
-                    sci.enable();
-                    Some((sci, file))
-                }
-                Err(e) => {
-                    log::warn!("SCI: cannot open IRQ {irq}: {e}");
-                    None
-                }
-            },
-            _ => None,
-        }
+    let mut sci = match (
+        self::sci::Sci::new(&acpi_context, None),
+        acpi_context.fadt().map(|f| f.sci_interrupt),
+    ) {
+        (Some(sci), Some(irq)) => match std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(format!("/scheme/irq/{irq}"))
+        {
+            Ok(file) => {
+                use std::os::fd::AsRawFd;
+                event_queue
+                    .subscribe(file.as_raw_fd() as usize, 3, EventFlags::READ)
+                    .expect("acpid: failed to register SCI");
+                Some((sci, file))
+            }
+            Err(e) => {
+                log::warn!("SCI: cannot open IRQ {irq}: {e}");
+                None
+            }
+        },
+        _ => None,
     };
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let mut sci = sci;
+    let mut sci_enabled = false;
 
     libredox::call::setrens(0, 0).expect("acpid: failed to enter null namespace");
 
@@ -236,6 +228,21 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 let _ = t.read(&mut buf);
                 poll_ec_events(&acpi_context);
                 arm_ec_tick(t);
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if !sci_enabled && acpi_context.aml_ready() {
+                sci_enabled = true;
+                if let Some((sci, _)) = sci.as_mut() {
+                    use std::str::FromStr;
+                    sci.ec_gpe = ::acpi::aml::namespace::AmlName::from_str("\\_SB.PCI0.SBRG.EC0._GPE")
+                        .ok()
+                        .and_then(|n| acpi_context.aml_eval(n, Vec::new()).ok())
+                        .and_then(|v| match v {
+                            amlserde::AmlSerdeValue::Integer(g) => u8::try_from(g).ok(),
+                            _ => None,
+                        });
+                    sci.enable();
+                }
             }
         } else {
             log::debug!("Received request to unknown fd: {}", event.fd);
