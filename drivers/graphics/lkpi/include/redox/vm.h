@@ -153,6 +153,30 @@ void *kmem_malloc(vm_size_t size, int flags);
 void kmem_free(void *addr, vm_size_t size);
 extern struct vm_map *kernel_map;
 extern u_long vm_cnt_v_free_count_dummy;
+/*
+ * Mapping an object into the calling process (legacy I915_GEM_MMAP). A Redox
+ * driver can't map into its client, so the backend's vm_map_find fails and
+ * clients use the fmap-based MMAP_OFFSET path instead.
+ */
+struct vm_map { vm_size_t size; };
+struct vmspace { struct vm_map vm_map; };
+#define KERN_SUCCESS 0
+#define KERN_INVALID_ADDRESS 1
+#define KERN_PROTECTION_FAILURE 2
+#define KERN_NO_SPACE 3
+#define KERN_INVALID_ARGUMENT 4
+#define KERN_FAILURE 5
+#define KERN_RESOURCE_SHORTAGE 6
+#define VMFS_NO_SPACE 0
+#define VMFS_ANY_SPACE 1
+#define VMFS_OPTIMAL_SPACE 2
+#define MAP_INHERIT_SHARE 0x00000000
+int vm_map_find(vm_map_t map, vm_object_t object, vm_ooffset_t offset, vm_offset_t *addr,
+    vm_size_t length, vm_offset_t max_addr, int find_space, vm_prot_t prot, vm_prot_t max, int cow);
+int vm_mmap_to_errno(int rv);
+int vm_object_set_memattr(vm_object_t object, vm_memattr_t memattr);
+vm_page_t vm_page_find_least(vm_object_t object, vm_pindex_t pindex);
+vm_page_t vm_page_next(vm_page_t m);
 #define vm_cnt_dummy 0
 #define vm_free_count() (1024 * 1024UL)
 #define vm_wait(obj) pause("vmwait", 1)

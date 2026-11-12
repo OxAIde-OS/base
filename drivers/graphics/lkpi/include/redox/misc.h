@@ -400,6 +400,15 @@ struct make_dev_args {
 void make_dev_args_init_impl(struct make_dev_args *args, size_t sz);
 #define make_dev_args_init(a) make_dev_args_init_impl((a), sizeof(struct make_dev_args))
 int make_dev_s(struct make_dev_args *args, struct cdev **cdev, const char *fmt, ...) __printflike(3, 4);
+#define MAKEDEV_REF 0x01
+#define MAKEDEV_WHTOUT 0x02
+#define MAKEDEV_NOWAIT 0x04
+#define MAKEDEV_WAITOK 0x08
+#define MAKEDEV_ETERNAL 0x10
+#define MAKEDEV_CHECKNAME 0x20
+int make_dev_alias_p(int flags, struct cdev **cdev, struct cdev *old, const char *fmt, ...)
+    __printflike(4, 5);
+void destroy_dev(struct cdev *dev);
 #define securelevel_gt(cr, level) 0
 #define jailed(cred) 0
 #define prison0 (*(struct prison *)0)

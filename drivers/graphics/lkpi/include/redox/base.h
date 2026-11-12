@@ -95,6 +95,17 @@ typedef _Bool bool;
 #define __bitcount64(x) __builtin_popcountll(x)
 #define __bitcountl(x) __builtin_popcountl(x)
 #define __bitcount(x) __builtin_popcount(x)
+/*
+ * Integer-constant-expression bit counts (LinuxKPI's HWEIGHT* without
+ * GCC 14's __builtin_popcountg, used in array sizes at file scope).
+ */
+#define __const_bitcount8(x) \
+	((((x) >> 0) & 1) + (((x) >> 1) & 1) + (((x) >> 2) & 1) + (((x) >> 3) & 1) + \
+	 (((x) >> 4) & 1) + (((x) >> 5) & 1) + (((x) >> 6) & 1) + (((x) >> 7) & 1))
+#define __const_bitcount16(x) (__const_bitcount8((x) & 0xff) + __const_bitcount8(((x) >> 8) & 0xff))
+#define __const_bitcount32(x) (__const_bitcount16((x) & 0xffff) + __const_bitcount16(((x) >> 16) & 0xffff))
+#define __const_bitcount64(x) \
+	(__const_bitcount32((x) & 0xffffffffULL) + __const_bitcount32(((x) >> 32) & 0xffffffffULL))
 #define __builtin_is_aligned(x, a) ((((uintptr_t)(x)) & ((a) - 1)) == 0)
 #define __read_mostly
 #define __read_frequently

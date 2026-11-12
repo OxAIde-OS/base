@@ -57,7 +57,7 @@ drm-kmod/drivers/gpu/drm/i915/i915_gem_ww.c
 drm-kmod/drivers/gpu/drm/i915/i915_getparam.c
 drm-kmod/drivers/gpu/drm/i915/i915_gpu_error.c
 #drm-kmod/drivers/gpu/drm/i915/i915_hwmon.c  (CONFIG_HWMON off)
-drm-kmod/drivers/gpu/drm/i915/i915_ioc32.c
+# drm-kmod/drivers/gpu/drm/i915/i915_ioc32.c  (CONFIG_COMPAT: 32-bit userspace only)
 drm-kmod/drivers/gpu/drm/i915/i915_ioctl.c
 drm-kmod/drivers/gpu/drm/i915/i915_irq.c
 drm-kmod/drivers/gpu/drm/i915/i915_memcpy.c
@@ -66,7 +66,7 @@ drm-kmod/drivers/gpu/drm/i915/i915_mm.c
 drm-kmod/drivers/gpu/drm/i915/i915_module.c
 drm-kmod/drivers/gpu/drm/i915/i915_params.c
 drm-kmod/drivers/gpu/drm/i915/i915_pci.c
-drm-kmod/drivers/gpu/drm/i915/i915_perf.c
+# drm-kmod/drivers/gpu/drm/i915/i915_perf.c  (CONFIG_I915_PERF off in drm-kmod; i915_perf.h has stubs)
 drm-kmod/drivers/gpu/drm/i915/i915_query.c
 drm-kmod/drivers/gpu/drm/i915/i915_request.c
 drm-kmod/drivers/gpu/drm/i915/i915_scatterlist.c
@@ -86,7 +86,7 @@ drm-kmod/drivers/gpu/drm/i915/display/i9xx_display_sr.c
 drm-kmod/drivers/gpu/drm/i915/display/i9xx_plane.c
 drm-kmod/drivers/gpu/drm/i915/display/i9xx_wm.c
 drm-kmod/drivers/gpu/drm/i915/display/icl_dsi.c
-#drm-kmod/drivers/gpu/drm/i915/display/intel_acpi.c  (CONFIG_ACPI off for now)
+drm-kmod/drivers/gpu/drm/i915/display/intel_acpi.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_alpm.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_atomic.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_atomic_plane.c
@@ -219,7 +219,7 @@ drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_huc_fw.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_link_bw.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_llc.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_load_detect.c
-drm-kmod/drivers/gpu/drm/i915/display/intel_lpe_audio.c
+# drm-kmod/drivers/gpu/drm/i915/display/intel_lpe_audio.c  (VLV/CHV only; needs platform_device + irq_chip; backend stubs intel_lpe_audio_*)
 drm-kmod/drivers/gpu/drm/i915/gt/intel_lrc.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_lspcon.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_lvds.c
