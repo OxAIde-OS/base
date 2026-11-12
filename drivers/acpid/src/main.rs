@@ -92,7 +92,11 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     common::acquire_port_io_rights().expect("acpid: failed to set I/O privilege level to Ring 3");
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    ec_probe(&acpi_context, "before ACPI enable");
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     acpi_context.enable_acpi_mode();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    ec_probe(&acpi_context, "after ACPI enable");
 
     let shutdown_pipe = kernel_acpi_handle
         .openat("kstop", libredox::flag::O_CLOEXEC, 0)
@@ -242,6 +246,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                             _ => None,
                         });
                     sci.enable();
+                    ec_probe(&acpi_context, "after namespace init");
                 }
             }
         } else {
@@ -303,6 +308,32 @@ fn arm_ec_tick(t: &mut std::fs::File) {
         };
         let _ = t.write(out);
     }
+}
+
+/// SP3 EC diagnostic: EC byte 0x04 (0x71 under Linux, 0x19 under Redox),
+/// and whether an EC read latches the EC GPE (0x38) status bit, as it does
+/// on every transaction step under Linux.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn ec_probe(ctx: &self::acpi::AcpiContext, tag: &str) {
+    use common::io::{Io, Pio};
+    let Some(fadt) = ctx.fadt() else { return };
+    let gpe0 = fadt.gpe0_block as u16;
+    if gpe0 == 0 || fadt.gpe0_ength < 16 {
+        return;
+    }
+    let mut sts = Pio::<u8>::new(gpe0 + 7);
+    let ec = ec::Ec::new();
+    let sc0 = Pio::<u8>::new(0x66).read();
+    let before = sts.read();
+    sts.write(1); // clear GPE 0x38 status (RW1C)
+    let cleared = sts.read();
+    let b4 = ec.read(4);
+    let after = sts.read();
+    let b9 = ec.read(9);
+    let after2 = sts.read();
+    log::info!(
+        "EC probe ({tag}): EC_SC {sc0:#04x}, byte 0x04 {b4:02x?}, 0x09 {b9:02x?}; GPE0 byte 7 {before:#04x} -> cleared {cleared:#04x} -> after RD_EC {after:#04x}, {after2:#04x}"
+    );
 }
 
 /// Run the EC's _Qxx handlers for pending EC events (SCI_EVT), as an OSPM
