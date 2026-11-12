@@ -23,6 +23,11 @@ void lkpi_bus_init(void);
 device_t lkpi_pci_add_function(const uint8_t *cfg, uint32_t domain, uint8_t bus, uint8_t slot, uint8_t func,
     void *host);
 
+/* kern_busdma.c: physically contiguous, zeroed, mapped memory */
+void *lkpi_contig_alloc(u_long size, vm_paddr_t low, vm_paddr_t high, u_long align, vm_paddr_t boundary,
+    vm_paddr_t *pa);
+void lkpi_contig_free(void *va);
+
 /* kern_callout.c, kern_taskqueue.c */
 void lkpi_callout_init(void);
 void lkpi_taskqueue_init(void);

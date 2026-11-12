@@ -401,12 +401,30 @@ vma_set_file(struct vm_area_struct *vma, struct linux_file *file)
  * the scheme's notify hook if poll armed it.
  */
 
+struct lkpi_dev_map;
 struct lkpi_dev_file {
 	struct linux_file *filp;
 	void (*notify)(void *);
 	void *cookie;
 	atomic_t armed;
+	struct lkpi_dev_map *maps;	/* kern_vm.c: client mappings */
 };
+
+struct linux_file *lkpi_dev_filp(struct lkpi_dev_file *f);
+struct lkpi_dev_map **lkpi_dev_maps(struct lkpi_dev_file *f);
+void lkpi_dev_unmap_all(struct lkpi_dev_file *f);
+
+struct linux_file *
+lkpi_dev_filp(struct lkpi_dev_file *f)
+{
+	return (f->filp);
+}
+
+struct lkpi_dev_map **
+lkpi_dev_maps(struct lkpi_dev_file *f)
+{
+	return (&f->maps);
+}
 
 static int
 poll_wake_fn(wait_queue_t *wq, unsigned int mode, int flags, void *key)
@@ -762,6 +780,7 @@ lkpi_dev_close(struct lkpi_dev_file *df)
 
 	dev_enter();
 	df->notify = NULL;
+	lkpi_dev_unmap_all(df);
 	poll_dequeue(filp);
 	filp->f_sigio = NULL;
 	fput(filp);

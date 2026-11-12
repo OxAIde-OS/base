@@ -410,17 +410,72 @@ lkpi_host_dma_free(void *va, unsigned long size)
 }
 
 void *
-lkpi_host_physmap(unsigned long long phys, unsigned long long size, int write_combining)
+lkpi_host_reserve(unsigned long size)
 {
-	(void)phys;
-	(void)size;
-	(void)write_combining;
-	return NULL;
+	void *va;
+
+	size = (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
+	va = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	return va == MAP_FAILED ? NULL : va;
+}
+
+unsigned long long
+lkpi_host_map_zeroed_fixed(void *va, unsigned long size)
+{
+	void *p;
+	int fd;
+
+	fd = open("/scheme/memory/zeroed@wb?phys_contiguous", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return ~0ULL;
+	p = mmap(va, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+	close(fd);
+	if (p != va)
+		return ~0ULL;
+	return lkpi_host_virt_to_phys(va);
+}
+
+void
+lkpi_host_release_fixed(void *va, unsigned long size)
+{
+	/* Back to inaccessible, but still reserved: nothing else may land here. */
+	(void)mmap(va, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+}
+
+void
+lkpi_host_unreserve(void *va, unsigned long size)
+{
+	munmap(va, (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1));
+}
+
+void *
+lkpi_host_physmap(unsigned long long phys, unsigned long long size, int type)
+{
+	static const char *const path[] = {
+		[LKPI_HOST_MEM_UC] = "/scheme/memory/physical@uc",
+		[LKPI_HOST_MEM_WC] = "/scheme/memory/physical@wc",
+		[LKPI_HOST_MEM_WB] = "/scheme/memory/physical@wb",
+	};
+	unsigned long long off = phys & (HOST_PAGE - 1);
+	void *va;
+	int fd;
+
+	if (type < 0 || type > LKPI_HOST_MEM_WB || phys == 0)
+		return NULL;
+	size = (size + off + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
+	fd = open(path[type], O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return NULL;
+	va = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)(phys - off));
+	close(fd);
+	return va == MAP_FAILED ? NULL : (char *)va + off;
 }
 
 void
 lkpi_host_physunmap(void *va, unsigned long long size)
 {
-	(void)va;
-	(void)size;
+	uintptr_t off = (uintptr_t)va & (HOST_PAGE - 1);
+
+	if (va != NULL)
+		munmap((char *)va - off, (size + off + HOST_PAGE - 1) & ~(HOST_PAGE - 1));
 }

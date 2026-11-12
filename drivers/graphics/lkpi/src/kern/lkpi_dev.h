@@ -43,6 +43,19 @@ long lkpi_dev_read(struct lkpi_dev_file *f, void *buf, unsigned long len);
 long lkpi_dev_write(struct lkpi_dev_file *f, const void *buf, unsigned long len);
 
 /*
+ * Map [offset, offset + size) of the file (a DRM mmap offset) for a
+ * client: runs the driver's mmap and faults every page in, then returns
+ * one range of this process in *va, which the scheme hands to the kernel
+ * (mmap_prep). The mapping keeps the driver object alive until
+ * lkpi_dev_munmap(va) or close. -ENOTSUP: the pages are neither one
+ * object's range nor a contiguous device range.
+ * prot: 1 read, 2 write.
+ */
+int lkpi_dev_mmap(struct lkpi_dev_file *f, unsigned long long offset, unsigned long size, int prot,
+    void **va);
+int lkpi_dev_munmap(struct lkpi_dev_file *f, void *va);
+
+/*
  * Current readiness (LKPI_POLL*). Also arms the notify hook: the next wakeup
  * on the queue the driver polls calls notify(cookie) once; poll again to
  * re-arm. notify runs on a driver thread with locks held: only post a

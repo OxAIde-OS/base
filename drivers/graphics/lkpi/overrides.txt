@@ -1,0 +1,8 @@
+# Vendor functions that src/kern replaces (build.sh weakens them in the vendor objects).
+# linux_page.c: the fault and vmap paths assume a FreeBSD pmap (see kern_vm.c).
+lkpi_vmf_insert_pfn_prot_locked
+lkpi_remap_pfn_range
+lkpi_io_mapping_map_user
+vmap
+linuxkpi_vmap_pfn
+vunmap

@@ -61,7 +61,14 @@ struct lkpi_host_pci {
 unsigned int lkpi_host_pci_read(void *h, int reg, int width);
 void lkpi_host_pci_write(void *h, int reg, unsigned int val, int width);
 int lkpi_host_pci_bar(void *h, int rid, unsigned long long *base, unsigned long long *size);
-void *lkpi_host_physmap(unsigned long long phys, unsigned long long size, int write_combining);
+/*
+ * Map device memory (BARs, stolen memory; never RAM, which the kernel
+ * refuses). type: LKPI_HOST_MEM_*. Returns NULL on failure.
+ */
+#define LKPI_HOST_MEM_UC 0
+#define LKPI_HOST_MEM_WC 1
+#define LKPI_HOST_MEM_WB 2
+void *lkpi_host_physmap(unsigned long long phys, unsigned long long size, int type);
 void lkpi_host_physunmap(void *va, unsigned long long size);
 
 /*
@@ -73,6 +80,19 @@ void *lkpi_host_dma_alloc(unsigned long size, unsigned long long *phys);
 void lkpi_host_dma_free(void *va, unsigned long size);
 /* Physical address behind va (a mapped page of this process), or ~0ULL. */
 unsigned long long lkpi_host_virt_to_phys(const void *va);
+
+/*
+ * Address-space reservations, for objects whose pages are filled in one
+ * at a time at fixed addresses (GEM/shmem objects). reserve returns an
+ * inaccessible range; map_zeroed_fixed backs [va, va+size) with pinned,
+ * physically contiguous zeroed memory and returns its physical address
+ * (~0ULL on failure); release_fixed returns a range to the reservation;
+ * unreserve drops the whole range.
+ */
+void *lkpi_host_reserve(unsigned long size);
+unsigned long long lkpi_host_map_zeroed_fixed(void *va, unsigned long size);
+void lkpi_host_release_fixed(void *va, unsigned long size);
+void lkpi_host_unreserve(void *va, unsigned long size);
 
 /* Heap (the kernel side's malloc(9) sits on this). LKPI_M_* match M_*. */
 #define LKPI_M_NOWAIT 0x0001
