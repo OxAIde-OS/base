@@ -3,8 +3,8 @@
 # freebsd/sys/compat/linuxkpi/common/src/linux_80211_macops.c  (not graphics)
 freebsd/sys/compat/linuxkpi/common/src/linux_acpi.c
 freebsd/sys/compat/linuxkpi/common/src/linux_aperture.c
-freebsd/sys/compat/linuxkpi/common/src/linux_cmdline.c
-freebsd/sys/compat/linuxkpi/common/src/linux_compat.c
+# freebsd/sys/compat/linuxkpi/common/src/linux_cmdline.c  (drm-kmod's video/cmdline.h has an inline video_get_options)
+# freebsd/sys/compat/linuxkpi/common/src/linux_compat.c  (cdev/VFS/socket/mmap glue: replaced by the Redox scheme backend)
 freebsd/sys/compat/linuxkpi/common/src/linux_current.c
 freebsd/sys/compat/linuxkpi/common/src/linux_devres.c
 freebsd/sys/compat/linuxkpi/common/src/linux_dmi.c
@@ -15,8 +15,8 @@ freebsd/sys/compat/linuxkpi/common/src/linux_folio.c
 freebsd/sys/compat/linuxkpi/common/src/linux_fpu.c
 freebsd/sys/compat/linuxkpi/common/src/linux_hdmi.c
 freebsd/sys/compat/linuxkpi/common/src/linux_hrtimer.c
-freebsd/sys/compat/linuxkpi/common/src/linux_i2cbb.c
-freebsd/sys/compat/linuxkpi/common/src/linux_i2c.c
+# freebsd/sys/compat/linuxkpi/common/src/linux_i2cbb.c  (exports adapters to FreeBSD iicbus; i2c_transfer is inline; backend registers adapters)
+# freebsd/sys/compat/linuxkpi/common/src/linux_i2c.c  (exports adapters to FreeBSD iicbus; i2c_transfer is inline; backend registers adapters)
 freebsd/sys/compat/linuxkpi/common/src/linux_idr.c
 freebsd/sys/compat/linuxkpi/common/src/linux_interrupt.c
 freebsd/sys/compat/linuxkpi/common/src/linux_kmod.c
@@ -48,3 +48,4 @@ freebsd/sys/compat/linuxkpi/common/src/linux_timesub.c
 # freebsd/sys/compat/linuxkpi/common/src/linux_usb.c  (not graphics)
 freebsd/sys/compat/linuxkpi/common/src/linux_work.c
 freebsd/sys/compat/linuxkpi/common/src/linux_xarray.c
+freebsd/sys/contrib/ck/src/ck_epoch.c

@@ -125,6 +125,19 @@ int bus_get_domain(device_t dev, int *domain);
 /* ---- rman / resources ---- */
 typedef uint64_t rman_res_t;
 struct resource;
+/* resource_list(9): a device's assigned resources (BARs, IRQs). */
+struct resource_list_entry {
+	STAILQ_ENTRY(resource_list_entry) link;
+	int type;
+	int rid;
+	struct resource *res;
+	rman_res_t start;
+	rman_res_t end;
+	rman_res_t count;
+	int flags;
+};
+STAILQ_HEAD(resource_list, resource_list_entry);
+struct resource_list_entry *resource_list_find(struct resource_list *rl, int type, int rid);
 #define SYS_RES_IRQ 1
 #define SYS_RES_DRQ 2
 #define SYS_RES_MEMORY 3
