@@ -57,10 +57,21 @@ struct lkpi_host_pci {
 	void (*write)(struct lkpi_host_pci *h, int reg, unsigned int val, int width);
 	/* Memory BAR at config offset rid (0x10..0x24): physical base, size. */
 	int (*bar)(struct lkpi_host_pci *h, int rid, unsigned long long *base, unsigned long long *size);
+	/* Enable MSI with up to count vectors; returns how many (>= 1) or -errno. */
+	int (*msi_alloc)(struct lkpi_host_pci *h, int count);
+	void (*msi_release)(struct lkpi_host_pci *h);
+	/*
+	 * Deliver vector idx: call fire(arg) on a host thread for every
+	 * interrupt (the host acks/unmasks after fire returns). 0 or -errno.
+	 */
+	int (*irq_start)(struct lkpi_host_pci *h, int idx, void (*fire)(void *arg), void *arg);
 };
 unsigned int lkpi_host_pci_read(void *h, int reg, int width);
 void lkpi_host_pci_write(void *h, int reg, unsigned int val, int width);
 int lkpi_host_pci_bar(void *h, int rid, unsigned long long *base, unsigned long long *size);
+int lkpi_host_pci_msi_alloc(void *h, int count);
+void lkpi_host_pci_msi_release(void *h);
+int lkpi_host_pci_irq_start(void *h, int idx, void (*fire)(void *arg), void *arg);
 /*
  * Map device memory (BARs, stolen memory; never RAM, which the kernel
  * refuses). type: LKPI_HOST_MEM_*. Returns NULL on failure.

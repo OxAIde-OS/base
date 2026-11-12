@@ -44,6 +44,7 @@ members = [
     "drivers/graphics/driver-graphics",
     "drivers/graphics/fbcond",
     "drivers/graphics/graphics-ipc",
+    "drivers/graphics/i915d",
     "drivers/graphics/ihdgd",
     "drivers/graphics/vesad",
     "drivers/graphics/virtio-gpud",

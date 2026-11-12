@@ -1,0 +1,18 @@
+[package]
+name = "i915d"
+description = "Intel graphics driver: Linux i915 and DRM through LinuxKPI (drivers/graphics/lkpi)"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+redox_syscall.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+pcid = { path = "../../pcid" }
+
+[lints]
+workspace = true

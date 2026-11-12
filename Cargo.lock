@@ -1167,6 +1167,19 @@ dependencies = [
  "inputd",
  "libredox 0.2.0",
  "log",
+ "redox_event",
+ "redox_syscall 0.9.5",
+]
+
+[[package]]
+name = "i915d"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "libredox 0.2.0",
+ "log",
+ "pcid",
  "redox_syscall 0.9.5",
 ]
 

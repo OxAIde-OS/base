@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Build the LinuxKPI backend and the lkpi-test program.
+# Build the LinuxKPI backend library and the lkpi-test program.
 #
-#   ./check.sh && ./build.sh     -> out/lkpi-test (x86_64-unknown-redox)
+#   ./build.sh     -> out/liblkpi.a (linked by i915d) and out/lkpi-test
+#                     (x86_64-unknown-redox; reruns check.sh when needed)
 #
-# 1. src/kern/*.c with the kernel-side flags, src/host/*.c against relibc.
+# 1. src/kern/*.c with the kernel-side flags, src/host/*.c against relibc,
+#    src/test/*.c (lkpi-test only) like src/kern.
 # 2. ld -r with every vendor object from check.sh.
 # 3. Every symbol still undefined (and not in relibc or libgcc) gets a
 #    generated stub in out/backend/stubs.c: functions panic with their
@@ -27,10 +29,16 @@ if [ ! -f out/status.txt ] || [ -n "$(find include flags.sh lists -newer out/sta
 fi
 
 kobjs=()
-for f in src/kern/*.c src/test/*.c; do
+for f in src/kern/*.c; do
     o=$B/$(basename "${f%.c}").o
     "$CC" "${KCFLAGS[@]}" -Isrc/host -Isrc/kern -c "$f" -o "$o"
     kobjs+=("$o")
+done
+tobjs=()
+for f in src/test/*.c; do
+    o=$B/test_$(basename "${f%.c}").o
+    "$CC" "${KCFLAGS[@]}" -Isrc/host -Isrc/kern -c "$f" -o "$o"
+    tobjs+=("$o")
 done
 hobjs=()
 for f in src/host/*.c; do
@@ -95,7 +103,12 @@ for s in missing:
         print(f'char {s}[4096] __attribute__((aligned(64)));')
 PY
 "$CC" -O1 -w -ffreestanding -fno-builtin -c $B/stubs.c -o $B/stubs.o
-"$CC" -static -o out/lkpi-test $B/lkpi.o $B/stubs.o -lpthread
+rm -f out/liblkpi.a
+"$BIN/x86_64-unknown-redox-ar" rcs out/liblkpi.a $B/lkpi.o $B/stubs.o
+# Test objects call kernel-side names too (mtx_init, pause, ...): same renames.
+"$BIN/x86_64-unknown-redox-ld" -r -o $B/test.o "${tobjs[@]}"
+"$BIN/x86_64-unknown-redox-objcopy" --redefine-syms=$B/rename-map.txt $B/test.o $B/test-renamed.o
+"$CC" -static -o out/lkpi-test $B/test-renamed.o out/liblkpi.a -lpthread
 echo "renamed away from libc: $(tr '\n' ' ' < $B/renamed.txt)"
 echo "out/lkpi-test: $(wc -l < $B/missing.txt) symbols stubbed ($(comm -12 $B/missing.txt $B/called.txt | wc -l) functions)"
 # A function referenced only by address (fb_create = foo) looks like data
