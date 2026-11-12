@@ -9,6 +9,7 @@
 
 mod acpi;
 mod dw;
+mod sam;
 
 use common::{MemoryType, Prot};
 
@@ -16,31 +17,31 @@ use common::{MemoryType, Prot};
 const I2C1_BASE: usize = 0xFE10_5000;
 /// I2C1's PCI config space in ACPI mode (SIRC.CNTR(3)); PMCSR at +0x84.
 const I2C1_CFG: usize = 0xFE10_6000;
-const PMCSR: usize = 0x84;
+pub(crate) const PMCSR: usize = 0x84;
 /// N-trig touch controller (TCH1): I2C address and HID descriptor
 /// register (from its _DSM, function 1).
 const TOUCH_ADDR: u16 = 0x60;
 const TOUCH_HID_DESC_REG: u16 = 1;
 
-fn le16(b: &[u8], i: usize) -> u16 {
+pub(crate) fn le16(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
 }
 
-const OP_RESET: u8 = 0x01;
-const OP_SET_POWER: u8 = 0x08;
+pub(crate) const OP_RESET: u8 = 0x01;
+pub(crate) const OP_SET_POWER: u8 = 0x08;
 
 /// The parts of the HID-over-I2C descriptor we use.
-struct HidDesc {
-    report_desc_len: u16,
-    report_desc_reg: u16,
-    max_input_len: u16,
-    cmd_reg: u16,
-    vendor: u16,
-    product: u16,
+pub(crate) struct HidDesc {
+    pub(crate) report_desc_len: u16,
+    pub(crate) report_desc_reg: u16,
+    pub(crate) max_input_len: u16,
+    pub(crate) cmd_reg: u16,
+    pub(crate) vendor: u16,
+    pub(crate) product: u16,
 }
 
 impl HidDesc {
-    fn parse(d: &[u8]) -> Option<HidDesc> {
+    pub(crate) fn parse(d: &[u8]) -> Option<HidDesc> {
         if d.len() < 30 || le16(d, 0) != 30 || le16(d, 2) != 0x0100 {
             return None;
         }
@@ -207,9 +208,20 @@ fn main() {
     );
     let probe = match std::env::args().nth(1).as_deref() {
         Some("--probe") => true,
+        Some("--aml") => {
+            let sym = std::env::args().nth(2).unwrap_or_default();
+            let args = std::env::args().nth(3).unwrap_or_else(|| "[]".into());
+            println!("{sym}: {:?}", acpi::eval_args(&sym, &args));
+            return;
+        }
+        Some("--sam") => {
+            let secs = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(30);
+            sam::run(secs);
+            return;
+        }
         None => false,
         Some(_) => {
-            eprintln!("usage: i2chidd [--probe]");
+            eprintln!("usage: i2chidd [--probe | --sam SECS]");
             std::process::exit(2);
         }
     };
