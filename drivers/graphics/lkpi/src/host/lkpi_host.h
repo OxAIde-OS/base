@@ -48,14 +48,31 @@ void lkpi_host_abort(void) __attribute__((noreturn));
 
 /*
  * PCI functions and MMIO. h is the handle the daemon passed to
- * lkpi_pci_add_function(). The pcid connection behind it is not written
- * yet: without it these fail (reads return all ones).
+ * lkpi_pci_add_function(): a struct lkpi_host_pci, whose callbacks reach
+ * the function (pcid for real hardware, a fake for lkpi-test). A NULL
+ * callback reads as all ones / fails with ENXIO.
  */
+struct lkpi_host_pci {
+	unsigned int (*read)(struct lkpi_host_pci *h, int reg, int width);
+	void (*write)(struct lkpi_host_pci *h, int reg, unsigned int val, int width);
+	/* Memory BAR at config offset rid (0x10..0x24): physical base, size. */
+	int (*bar)(struct lkpi_host_pci *h, int rid, unsigned long long *base, unsigned long long *size);
+};
 unsigned int lkpi_host_pci_read(void *h, int reg, int width);
 void lkpi_host_pci_write(void *h, int reg, unsigned int val, int width);
 int lkpi_host_pci_bar(void *h, int rid, unsigned long long *base, unsigned long long *size);
 void *lkpi_host_physmap(unsigned long long phys, unsigned long long size, int write_combining);
 void lkpi_host_physunmap(void *va, unsigned long long size);
+
+/*
+ * DMA memory: pinned, physically contiguous, zeroed, write-back pages from
+ * the memory scheme (as drivers/common's Dma). size is rounded up to whole
+ * pages. Returns NULL on failure.
+ */
+void *lkpi_host_dma_alloc(unsigned long size, unsigned long long *phys);
+void lkpi_host_dma_free(void *va, unsigned long size);
+/* Physical address behind va (a mapped page of this process), or ~0ULL. */
+unsigned long long lkpi_host_virt_to_phys(const void *va);
 
 /* Heap (the kernel side's malloc(9) sits on this). LKPI_M_* match M_*. */
 #define LKPI_M_NOWAIT 0x0001

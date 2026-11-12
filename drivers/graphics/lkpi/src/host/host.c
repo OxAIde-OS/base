@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
@@ -310,33 +312,101 @@ lkpi_host_realloc(void *p, unsigned long size, int flags)
 	return n;
 }
 
-/* ---- PCI and MMIO (pcid hookup comes with the hardware phase) ---- */
+/* ---- PCI and MMIO (physmap comes with the pcid hookup) ---- */
 
 unsigned int
-lkpi_host_pci_read(void *h, int reg, int width)
+lkpi_host_pci_read(void *p, int reg, int width)
 {
-	(void)h;
-	(void)reg;
-	return width == 1 ? 0xffu : width == 2 ? 0xffffu : 0xffffffffu;
+	struct lkpi_host_pci *h = p;
+
+	if (h == NULL || h->read == NULL)
+		return width == 1 ? 0xffu : width == 2 ? 0xffffu : 0xffffffffu;
+	return h->read(h, reg, width);
 }
 
 void
-lkpi_host_pci_write(void *h, int reg, unsigned int val, int width)
+lkpi_host_pci_write(void *p, int reg, unsigned int val, int width)
 {
-	(void)h;
-	(void)reg;
-	(void)val;
-	(void)width;
+	struct lkpi_host_pci *h = p;
+
+	if (h != NULL && h->write != NULL)
+		h->write(h, reg, val, width);
 }
 
 int
-lkpi_host_pci_bar(void *h, int rid, unsigned long long *base, unsigned long long *size)
+lkpi_host_pci_bar(void *p, int rid, unsigned long long *base, unsigned long long *size)
 {
-	(void)h;
-	(void)rid;
+	struct lkpi_host_pci *h = p;
+
 	*base = 0;
 	*size = 0;
-	return ENXIO;
+	if (h == NULL || h->bar == NULL)
+		return ENXIO;
+	return h->bar(h, rid, base, size);
+}
+
+/* ---- DMA memory ---- */
+
+/* relibc's raw Redox calls (libredox ABI). */
+extern size_t redox_sys_call_v0(size_t fd, uint8_t *payload, size_t payload_len, size_t flags,
+    const uint64_t *metadata, size_t metadata_len);
+#define REDOX_CALL_READ (1UL << 10)
+#define REDOX_ERR(r) ((r) > (size_t)-4096)
+#define HOST_PAGE 4096UL
+
+static int translation_fd = -1;
+static pthread_once_t translation_once = PTHREAD_ONCE_INIT;
+
+static void
+translation_open(void)
+{
+	translation_fd = open("/scheme/memory/translation", O_RDONLY | O_CLOEXEC);
+}
+
+unsigned long long
+lkpi_host_virt_to_phys(const void *va)
+{
+	uint64_t buf = (uint64_t)(uintptr_t)va & ~(HOST_PAGE - 1);
+	size_t r;
+
+	pthread_once(&translation_once, translation_open);
+	if (translation_fd < 0)
+		return ~0ULL;
+	r = redox_sys_call_v0((size_t)translation_fd, (uint8_t *)&buf, sizeof(buf), REDOX_CALL_READ, NULL, 0);
+	if (REDOX_ERR(r))
+		return ~0ULL;
+	return buf + ((uintptr_t)va & (HOST_PAGE - 1));
+}
+
+void *
+lkpi_host_dma_alloc(unsigned long size, unsigned long long *phys)
+{
+	void *va;
+	int fd;
+
+	size = (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
+	if (size == 0)
+		return NULL;
+	fd = open("/scheme/memory/zeroed@wb?phys_contiguous", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return NULL;
+	va = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (va == MAP_FAILED)
+		return NULL;
+	*phys = lkpi_host_virt_to_phys(va);
+	if (*phys == ~0ULL) {
+		munmap(va, size);
+		return NULL;
+	}
+	return va;
+}
+
+void
+lkpi_host_dma_free(void *va, unsigned long size)
+{
+	if (va != NULL)
+		munmap(va, (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1));
 }
 
 void *

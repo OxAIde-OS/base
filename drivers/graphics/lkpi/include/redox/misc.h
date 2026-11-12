@@ -163,7 +163,7 @@ struct sysctl_req {
 #define SYSCTL_HANDLER_ARGS struct sysctl_oid *oidp, void *arg1, intmax_t arg2, struct sysctl_req *req
 #define SYSCTL_DECL(name) extern struct sysctl_oid_list sysctl_##name##_children
 #define SYSCTL_CHILDREN(oid) (&(oid)->oid_children)
-#define SYSCTL_STATIC_CHILDREN(...) ((struct sysctl_oid_list *)0)
+#define SYSCTL_STATIC_CHILDREN(...) (&lkpi_sysctl_node.oid_children)	/* always empty */
 #define SYSCTL_NODE(parent, nbr, name, access, handler, descr) \
     struct sysctl_oid_list sysctl_##parent##_##name##_children
 #define SYSCTL_ROOT_NODE(nbr, name, access, handler, descr) struct sysctl_oid_list sysctl_##name##_children
@@ -181,21 +181,26 @@ struct sysctl_req {
 #define SYSCTL_PROC(...)
 #define SYSCTL_OPAQUE(...)
 #define SYSCTL_COUNTER_U64(...)
-#define SYSCTL_ADD_NODE(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_ROOT_NODE(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_INT(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_UINT(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_LONG(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_ULONG(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_BOOL(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_U8(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_U16(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_U32(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_U64(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_S64(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_STRING(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_PROC(...) ((struct sysctl_oid *)0)
-#define SYSCTL_ADD_OPAQUE(...) ((struct sysctl_oid *)0)
+/*
+ * No sysctl tree on Redox. Callers (LinuxKPI sysfs, drm) treat a NULL oid
+ * as ENOMEM, so every add returns one inert node.
+ */
+extern struct sysctl_oid lkpi_sysctl_node;
+#define SYSCTL_ADD_NODE(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_ROOT_NODE(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_INT(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_UINT(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_LONG(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_ULONG(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_BOOL(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_U8(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_U16(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_U32(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_U64(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_S64(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_STRING(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_PROC(...) (&lkpi_sysctl_node)
+#define SYSCTL_ADD_OPAQUE(...) (&lkpi_sysctl_node)
 #define sysctl_ctx_init(ctx) ((void)(ctx))
 #define sysctl_ctx_free(ctx) 0
 #define sysctl_remove_oid(oid, del, rec) 0
@@ -353,13 +358,7 @@ int rtprio_thread_compat(struct thread *td, struct rtprio *rtp);
 
 /* ---- misc ---- */
 #define KTR_DEV 0
-#define CTR0(...)
-#define CTR1(...)
-#define CTR2(...)
-#define CTR3(...)
-#define CTR4(...)
-#define CTR5(...)
-#define CTR6(...)
+/* CTR0..CTR6: redox/kern.h */
 #define kdb_backtrace() ((void)0)
 #define kdb_enter(why, msg) panic("%s", msg)
 #define stack_save(st) ((void)0)
@@ -433,13 +432,30 @@ static inline int tolower(int c) { return isupper(c) ? c + 0x20 : c; }
 #define major(d) ((int)(((dev_t)(d) >> 32) & 0xffffffff))
 #define minor(d) ((int)((dev_t)(d) & 0xffffffff))
 #define makedev(M, m) ((dev_t)(((uint64_t)(uint32_t)(M) << 32) | (uint32_t)(m)))
-struct cdev;
+/*
+ * A device node. kern_cdev.c keeps them in a registry the DRM scheme opens
+ * by name ("drm/0", "dri/card0"); an alias points at its target through
+ * si_parent and shares its si_drv1.
+ */
+struct cdev {
+	void *si_drv1;
+	void *si_drv2;
+	struct cdev *si_parent;
+	struct cdev *si_next;
+	dev_t si_rdev;
+	uid_t si_uid;
+	gid_t si_gid;
+	int si_mode;
+	u_int si_flags;
+	struct vnode si_vnode;		/* what Linux open() gets as its inode */
+	char si_name[64];
+};
 const char *devtoname(struct cdev *cdev);
 dev_t dev2udev(struct cdev *x);
 void devctl_notify(const char *system, const char *subsystem, const char *type, const char *data);
 
 /* ---- sysctl: no tree on Redox ---- */
-#define SYSCTL_ADD_OID(...) ((struct sysctl_oid *)0)
+#define SYSCTL_ADD_OID(...) (&lkpi_sysctl_node)
 #define sysctl_remove_name(parent, name, del, recurse) 0
 
 /* ---- file descriptors (the DRM scheme backend implements these) ---- */

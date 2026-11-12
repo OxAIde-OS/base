@@ -25,11 +25,14 @@
 
 #include "lkpi_host.h"
 #include "../kern/lkpi_kern.h"
+#include "../kern/lkpi_dev.h"
 
 void exit(int) __dead2;
 
-static int failures;
-static bool verbose;
+int failures;
+bool verbose;
+void test_drm(void);
+bool test_drm_attached(void);
 
 #define CHECK(cond, ...) do {						\
 	if (!(cond)) {							\
@@ -218,6 +221,36 @@ test_rcu(void)
 	rcu_barrier();
 }
 
+/* Device nodes: drm's module init registers "drm/<minor>"; with no GPU
+ * there is no minor behind them, so open must fail with ENODEV. */
+static void
+test_dev(void)
+{
+	static char names[16384];
+	unsigned long n = lkpi_dev_list(names, sizeof(names)), i;
+	struct lkpi_dev_file *f;
+	int nodes = 0, drm0 = 0, r;
+
+	CHECK(n <= sizeof(names), "node list too long (%lu)", n);
+	for (i = 0; i < n && i < sizeof(names); i += strlen(names + i) + 1) {
+		nodes++;
+		if (strcmp(names + i, "drm/0") == 0)
+			drm0 = 1;
+	}
+	if (verbose)
+		printf("lkpi-test:   %d device nodes\n", nodes);
+	CHECK(drm0, "drm/0 not registered");
+	r = lkpi_dev_open("drm/0", LKPI_O_RDWR, &f);
+	if (test_drm_attached())	/* minor 0 is the test driver's card0 */
+		CHECK(r == 0, "open drm/0 returned %d with a DRM device attached", r);
+	else
+		CHECK(r == -ENODEV, "open drm/0 returned %d, wanted -ENODEV", r);
+	if (r == 0)
+		lkpi_dev_close(f);
+	r = lkpi_dev_open("nonexistent", LKPI_O_RDWR, &f);
+	CHECK(r == -ENOENT, "open of a missing node returned %d", r);
+}
+
 #define RUN(t) do { if (verbose) printf("lkpi-test: %s\n", #t); t(); } while (0)
 
 static void
@@ -230,6 +263,8 @@ run_tests(void)
 	t_flag = 0;
 	RUN(test_locks);
 	RUN(test_rcu);
+	RUN(test_dev);
+	RUN(test_drm);
 }
 
 int
