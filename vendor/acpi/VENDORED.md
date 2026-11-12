@@ -11,3 +11,7 @@ Vendored from https://gitlab.redox-os.org/redox-os/acpi.git branch redox-6.x com
 - `aml/mod.rs` `SuperNameIfExists`: `LevelDoesNotExist` resolves to an
   unresolved reference, so `CondRefOf` of a path under a missing scope is
   false instead of an error (EC `_REG` → `PNOT` on the Surface Pro 3).
+- `aml/mod.rs` `Notify`: no longer fails with `LibUnimplemented` (which
+  aborted EC `_REG`, lid `_Q36`, `ALSD._STA`, ...). The target resolves to its
+  path and the call is queued in `NOTIFICATIONS` (64 max); the OS drains it
+  with `take_notifications()`.

@@ -331,7 +331,12 @@ fn poll_ec_events(ctx: &self::acpi::AcpiContext) {
         // like "the EC never raises lid events" on the Surface Pro 3.
         match ::acpi::aml::namespace::AmlName::from_str(&path) {
             Ok(name) => match ctx.aml_eval(name, Vec::new()) {
-                Ok(_) => log::info!("EC event #{n} {q:#04x}: ran {path}"),
+                Ok(_) => {
+                    log::info!("EC event #{n} {q:#04x}: ran {path}");
+                    for (dev, value) in ::acpi::aml::take_notifications() {
+                        log::info!("EC event #{n}: Notify({dev}, {value:#x})");
+                    }
+                }
                 Err(err) => log::warn!("EC event #{n} {q:#04x}: {path} failed: {err:?}"),
             },
             Err(_) => log::warn!("EC event #{n} {q:#04x}: bad method name {path}"),

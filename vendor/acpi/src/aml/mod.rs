@@ -98,6 +98,15 @@ macro_rules! extract_args {
 /// `Interpreter` implements a virtual machine for the dynamic AML bytecode. It can be used by a
 /// host operating system to load tables containing AML bytecode (generally the DSDT and SSDTs) and
 /// will then manage the AML namespace and all objects created during the life of the system.
+/// Notify(device, value) calls made by AML, oldest first (at most 64), for the
+/// OS to drain with [`take_notifications`]. Redox local addition.
+pub static NOTIFICATIONS: Spinlock<Vec<(String, u64)>> = Spinlock::new(Vec::new());
+
+/// Take the queued AML notifications.
+pub fn take_notifications() -> Vec<(String, u64)> {
+    core::mem::take(&mut *NOTIFICATIONS.lock())
+}
+
 pub struct Interpreter<H>
 where
     H: Handler,
@@ -647,13 +656,23 @@ where
                         }
                     }
                     Opcode::Notify => {
-                        // TODO: may need special handling on the node to get path?
-                        extract_args!(op => [Argument::Namestring(name), Argument::Object(value)]);
-                        let value = value.as_integer()?;
-
-                        info!("Notify {:?} with value {}", name, value);
-                        // TODO: support
-                        return Err(AmlError::LibUnimplemented);
+                        // Redox: record the notification for the OS instead of failing
+                        // the whole method (EC _REG, _Q36 lid, battery _Qxx all notify).
+                        let target = match &op.arguments[..] {
+                            [Argument::Namestring(name), _] => name.to_string(),
+                            _ => alloc::string::String::from("?"),
+                        };
+                        let value = match &op.arguments[..] {
+                            [_, Argument::Object(value)] => value.as_integer()?,
+                            _ => 0,
+                        };
+                        trace!("Notify {} with value {:#x}", target, value);
+                        let mut queue = NOTIFICATIONS.lock();
+                        if queue.len() >= 64 {
+                            queue.remove(0);
+                        }
+                        queue.push((target, value));
+                        context.retire_op(op);
                     }
                     Opcode::FromBCD => self.do_from_bcd(&mut context, op)?,
                     Opcode::ToBCD => self.do_to_bcd(&mut context, op)?,
@@ -1616,6 +1635,10 @@ where
                         ResolveBehaviour::SimpleName | ResolveBehaviour::SuperName | ResolveBehaviour::Target => {
                             let object = self.namespace.lock().search(&name, &context.current_scope);
                             match object {
+                                // Redox: Notify needs the device's path, not the object.
+                                Ok((resolved_name, _)) if context.last_op()?.op == Opcode::Notify => {
+                                    context.last_op()?.arguments.push(Argument::Namestring(resolved_name));
+                                }
                                 Ok((_resolved_name, object)) => {
                                     context.last_op()?.arguments.push(Argument::Object(
                                         Object::Reference { kind: ReferenceKind::Named, inner: object }.wrap(),
