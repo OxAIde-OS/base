@@ -28,6 +28,9 @@ void *lkpi_contig_alloc(u_long size, vm_paddr_t low, vm_paddr_t high, u_long ali
     vm_paddr_t *pa);
 void lkpi_contig_free(void *va);
 
+/* kern_misc.c */
+void lkpi_intel_stolen_probe(device_t dev);
+
 /* kern_callout.c, kern_taskqueue.c */
 void lkpi_callout_init(void);
 void lkpi_taskqueue_init(void);

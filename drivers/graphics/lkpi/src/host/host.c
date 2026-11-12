@@ -245,6 +245,41 @@ lkpi_host_abort(void)
 	abort();
 }
 
+/* ---- files ---- */
+
+void *
+lkpi_host_read_file(const char *path, unsigned long *size)
+{
+	FILE *f = fopen(path, "rb");
+	unsigned char *buf = NULL;
+	unsigned long len = 0, cap = 0;
+	size_t n;
+
+	if (f == NULL)
+		return NULL;
+	for (;;) {
+		if (len == cap) {
+			unsigned char *nb;
+
+			cap = cap ? cap * 2 : 65536;
+			nb = lkpi_host_realloc(buf, cap, 0);
+			if (nb == NULL) {
+				lkpi_host_free(buf);
+				fclose(f);
+				return NULL;
+			}
+			buf = nb;
+		}
+		n = fread(buf + len, 1, cap - len, f);
+		if (n == 0)
+			break;
+		len += n;
+	}
+	fclose(f);
+	*size = len;
+	return buf;
+}
+
 /* ---- heap ----
  *
  * Every block carries a 16-byte header just below the returned pointer:

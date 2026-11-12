@@ -806,9 +806,44 @@ lkpi_pci_add_function(const uint8_t *cfg, uint32_t domain, uint8_t bus, uint8_t 
 	bus_topo_lock();
 	dev = device_add_child(pci_bus, d->cfg.baseclass == PCIC_DISPLAY ? "vgapci" : NULL, DEVICE_UNIT_ANY);
 	dev->ivars = d;
+	lkpi_intel_stolen_probe(dev);	/* i915 reads it in its probe */
 	device_probe_and_attach(dev);
 	bus_topo_unlock();
 	return dev;
+}
+
+/* Intel stolen memory (FreeBSD reads it in its early PCI quirks). */
+
+vm_paddr_t intel_graphics_stolen_base;
+vm_paddr_t intel_graphics_stolen_size;
+
+/*
+ * Gen6+ integrated graphics at 0:2.0: BDSM (0x5c) holds the base, the
+ * GMCH control word (0x50) the size (GMS, bits 7:3, in 32 MiB units; gen8+
+ * uses bits 15:8). Called when the IGD's function is added.
+ */
+void
+lkpi_intel_stolen_probe(device_t dev)
+{
+	uint16_t devid = pci_get_device(dev), gmch;
+	uint32_t bdsm;
+	unsigned int gms;
+	bool gen8plus;
+
+	if (pci_get_vendor(dev) != 0x8086 || pci_get_class(dev) != PCIC_DISPLAY || pci_get_bus(dev) != 0 ||
+	    pci_get_slot(dev) != 2 || pci_get_function(dev) != 0)
+		return;
+	/* Haswell (0x04xx, 0x0axx, 0x0cxx, 0x0dxx) and older are gen6/7 style. */
+	gen8plus = !((devid & 0xff00) == 0x0100 || (devid & 0xff00) == 0x0400 ||
+	    (devid & 0xff00) == 0x0a00 || (devid & 0xff00) == 0x0c00 || (devid & 0xff00) == 0x0d00 ||
+	    (devid & 0xff00) == 0x0f00);
+	bdsm = pci_read_config(dev, 0x5c, 4);
+	gmch = pci_read_config(dev, 0x50, 2);
+	gms = gen8plus ? (gmch >> 8) & 0xff : (gmch >> 3) & 0x1f;
+	intel_graphics_stolen_base = bdsm & 0xfff00000u;
+	intel_graphics_stolen_size = (vm_paddr_t)gms * 32 * 1024 * 1024;
+	printf("lkpi: Intel stolen memory %#jx, %ju MiB\n", (uintmax_t)intel_graphics_stolen_base,
+	    (uintmax_t)(intel_graphics_stolen_size >> 20));
 }
 
 void
