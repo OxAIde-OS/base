@@ -365,6 +365,41 @@ int rtprio_thread_compat(struct thread *td, struct rtprio *rtp);
 #define stack_save(st) ((void)0)
 #define priv_check(td, priv) 0
 #define PRIV_DRIVER 14
+#define PRIV_SCHED_SETPRIORITY 202
+#define PRIV_SCHED_SET 204
+#define UID_ROOT 0
+#define GID_WHEEL 0
+#define GID_VIDEO 44
+#define OSRELEASELEN 32
+extern const char *panicstr;
+extern char osrelease[];
+/* FreeBSD clock ids (clock_gettime(2)). */
+#ifndef CLOCK_REALTIME
+#define CLOCK_REALTIME 0
+#define CLOCK_MONOTONIC 4
+#define CLOCK_UPTIME 5
+#define CLOCK_MONOTONIC_RAW 4
+#define CLOCK_BOOTTIME CLOCK_UPTIME
+#endif
+
+/* make_dev_s(9) */
+struct cdevsw;
+struct ucred;
+struct make_dev_args {
+	size_t mda_size;
+	int mda_flags;
+	struct cdevsw *mda_devsw;
+	struct ucred *mda_cr;
+	uid_t mda_uid;
+	gid_t mda_gid;
+	int mda_mode;
+	int mda_unit;
+	void *mda_si_drv1;
+	void *mda_si_drv2;
+};
+void make_dev_args_init_impl(struct make_dev_args *args, size_t sz);
+#define make_dev_args_init(a) make_dev_args_init_impl((a), sizeof(struct make_dev_args))
+int make_dev_s(struct make_dev_args *args, struct cdev **cdev, const char *fmt, ...) __printflike(3, 4);
 #define securelevel_gt(cr, level) 0
 #define jailed(cred) 0
 #define prison0 (*(struct prison *)0)

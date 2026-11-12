@@ -18,7 +18,7 @@ I915=$K/drivers/gpu/drm/i915
 CFLAGS=(
     -std=gnu11 -O2 -ffreestanding -fno-strict-aliasing -fno-common -fms-extensions
     -nostdinc -isystem "$($CC -print-file-name=include)"
-    -D_KERNEL -D__FreeBSD__=15 -D__FreeBSD_version=1500000 -DLINUXKPI_VERSION=61000
+    -D_KERNEL -D__FreeBSD__=15 -D__FreeBSD_version=1500000 -DLINUXKPI_VERSION=61400
     -D__redox_lkpi__
     -include "$L/common/include/linux/compiler_types.h"
     -include "$L/common/include/linux/kconfig.h"

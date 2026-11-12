@@ -20,8 +20,8 @@ drm-kmod/drivers/gpu/drm/i915/display/hsw_ips.c
 drm-kmod/drivers/gpu/drm/i915/i915_active.c
 drm-kmod/drivers/gpu/drm/i915/i915_cmd_parser.c
 drm-kmod/drivers/gpu/drm/i915/i915_config.c
-drm-kmod/drivers/gpu/drm/i915/i915_debugfs.c
-drm-kmod/drivers/gpu/drm/i915/i915_debugfs_params.c
+#drm-kmod/drivers/gpu/drm/i915/i915_debugfs.c  (CONFIG_DEBUG_FS off)
+#drm-kmod/drivers/gpu/drm/i915/i915_debugfs_params.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/i915_deps.c
 drm-kmod/drivers/gpu/drm/i915/i915_driver.c
 drm-kmod/drivers/gpu/drm/i915/i915_drm_client.c
@@ -56,7 +56,7 @@ drm-kmod/drivers/gpu/drm/i915/gem/i915_gem_wait.c
 drm-kmod/drivers/gpu/drm/i915/i915_gem_ww.c
 drm-kmod/drivers/gpu/drm/i915/i915_getparam.c
 drm-kmod/drivers/gpu/drm/i915/i915_gpu_error.c
-drm-kmod/drivers/gpu/drm/i915/i915_hwmon.c
+#drm-kmod/drivers/gpu/drm/i915/i915_hwmon.c  (CONFIG_HWMON off)
 drm-kmod/drivers/gpu/drm/i915/i915_ioc32.c
 drm-kmod/drivers/gpu/drm/i915/i915_ioctl.c
 drm-kmod/drivers/gpu/drm/i915/i915_irq.c
@@ -86,7 +86,7 @@ drm-kmod/drivers/gpu/drm/i915/display/i9xx_display_sr.c
 drm-kmod/drivers/gpu/drm/i915/display/i9xx_plane.c
 drm-kmod/drivers/gpu/drm/i915/display/i9xx_wm.c
 drm-kmod/drivers/gpu/drm/i915/display/icl_dsi.c
-drm-kmod/drivers/gpu/drm/i915/display/intel_acpi.c
+#drm-kmod/drivers/gpu/drm/i915/display/intel_acpi.c  (CONFIG_ACPI off for now)
 drm-kmod/drivers/gpu/drm/i915/display/intel_alpm.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_atomic.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_atomic_plane.c
@@ -114,8 +114,8 @@ drm-kmod/drivers/gpu/drm/i915/display/intel_ddi.c
 drm-kmod/drivers/gpu/drm/i915/intel_device_info.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_display.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_display_conversion.c
-drm-kmod/drivers/gpu/drm/i915/display/intel_display_debugfs.c
-drm-kmod/drivers/gpu/drm/i915/display/intel_display_debugfs_params.c
+#drm-kmod/drivers/gpu/drm/i915/display/intel_display_debugfs.c  (CONFIG_DEBUG_FS off)
+#drm-kmod/drivers/gpu/drm/i915/display/intel_display_debugfs_params.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/display/intel_display_device.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_display_driver.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_display_irq.c
@@ -160,8 +160,8 @@ drm-kmod/drivers/gpu/drm/i915/gt/intel_execlists_submission.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_fb_bo.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_fb.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_fbc.c
-drm-kmod/drivers/gpu/drm/i915/display/intel_fbdev.c
-drm-kmod/drivers/gpu/drm/i915/display/intel_fbdev_fb.c
+#drm-kmod/drivers/gpu/drm/i915/display/intel_fbdev.c  (CONFIG_DRM_FBDEV_EMULATION off)
+#drm-kmod/drivers/gpu/drm/i915/display/intel_fbdev_fb.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/display/intel_fb_pin.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_fdi.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_fifo_underrun.c
@@ -183,12 +183,12 @@ drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_buffer_pool.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_gt.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_ccs_mode.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_clock_utils.c
-drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_debugfs.c
-drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_engines_debugfs.c
+#drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_debugfs.c  (CONFIG_DEBUG_FS off)
+#drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_engines_debugfs.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_irq.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_mcr.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_pm.c
-drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_pm_debugfs.c
+#drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_pm_debugfs.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_pm_irq.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_requests.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_gt_sysfs.c
@@ -198,11 +198,11 @@ drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_ads.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_capture.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_ct.c
-drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_debugfs.c
+#drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_debugfs.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_fw.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_hwconfig.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_log.c
-drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_log_debugfs.c
+#drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_log_debugfs.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_rc.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_submission.c
@@ -214,7 +214,7 @@ drm-kmod/drivers/gpu/drm/i915/display/intel_hotplug.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_hotplug_irq.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_hti.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_huc.c
-drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_huc_debugfs.c
+#drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_huc_debugfs.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_huc_fw.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_link_bw.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_llc.c
@@ -237,7 +237,7 @@ drm-kmod/drivers/gpu/drm/i915/display/intel_pch_display.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_pch_refclk.c
 drm-kmod/drivers/gpu/drm/i915/intel_pcode.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_pfit.c
-drm-kmod/drivers/gpu/drm/i915/display/intel_pipe_crc.c
+#drm-kmod/drivers/gpu/drm/i915/display/intel_pipe_crc.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/display/intel_plane_initial.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_pmdemand.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_ppgtt.c
@@ -271,14 +271,14 @@ drm-kmod/drivers/gpu/drm/i915/display/intel_snps_phy.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_sprite.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_sprite_uapi.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_sseu.c
-drm-kmod/drivers/gpu/drm/i915/gt/intel_sseu_debugfs.c
+#drm-kmod/drivers/gpu/drm/i915/gt/intel_sseu_debugfs.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/intel_step.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_tc.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_timeline.c
 drm-kmod/drivers/gpu/drm/i915/gt/intel_tlb.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_tv.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_uc.c
-drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_uc_debugfs.c
+#drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_uc_debugfs.c  (CONFIG_DEBUG_FS off)
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_uc_fw.c
 drm-kmod/drivers/gpu/drm/i915/intel_uncore.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_vblank.c

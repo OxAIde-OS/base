@@ -17,7 +17,14 @@
 typedef __builtin_va_list va_list;
 #define _VA_LIST_DEFINED
 #endif
-#include <stdbool.h>
+/*
+ * FreeBSD's kernel makes bool a typedef, not stdbool.h's macro: LinuxKPI pastes
+ * the type name (LINUXKPI_PARAM_##type), which a macro would expand first.
+ */
+#define __bool_true_false_are_defined 1
+typedef _Bool bool;
+#define true 1
+#define false 0
 #include <limits.h>
 
 /* <sys/cdefs.h> */

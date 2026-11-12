@@ -228,15 +228,30 @@ void *lkpi_bsd_realloc(void *p, size_t size, int flags);
 void lkpi_bsd_free(void *p);
 size_t lkpi_bsd_malloc_usable_size(const void *p);
 void *lkpi_bsd_malloc_aligned(size_t size, size_t align, int flags);
-#define malloc(size, type, flags) lkpi_bsd_malloc((size), (flags))
-#define mallocarray(n, size, type, flags) lkpi_bsd_malloc((size_t)(n) * (size), (flags))
-#define malloc_domainset(size, type, ds, flags) lkpi_bsd_malloc((size), (flags))
-#define malloc_domainset_aligned(size, align, type, ds, flags) lkpi_bsd_malloc_aligned((size), (align), (flags))
-#define malloc_aligned(size, align, type, flags) lkpi_bsd_malloc_aligned((size), (align), (flags))
-#define realloc(p, size, type, flags) lkpi_bsd_realloc((p), (size), (flags))
-#define reallocf(p, size, type, flags) lkpi_bsd_realloc((p), (size), (flags))
-#define free(p, type) lkpi_bsd_free(p)
-#define zfree(p, type) lkpi_bsd_free(p)
+/*
+ * Real functions, not function-like macros: drm/i915 call struct members
+ * named free/malloc/realloc (obj->funcs->free(obj)), which a macro would
+ * capture.
+ */
+struct domainset;
+static inline void *malloc(size_t size, struct malloc_type *type, int flags)
+{ (void)type; return lkpi_bsd_malloc(size, flags); }
+static inline void *mallocarray(size_t n, size_t size, struct malloc_type *type, int flags)
+{ (void)type; return __builtin_mul_overflow(n, size, &size) ? NULL : lkpi_bsd_malloc(size, flags); }
+static inline void *malloc_domainset(size_t size, struct malloc_type *type, struct domainset *ds, int flags)
+{ (void)type; (void)ds; return lkpi_bsd_malloc(size, flags); }
+static inline void *malloc_domainset_aligned(size_t size, size_t align, struct malloc_type *type, struct domainset *ds, int flags)
+{ (void)type; (void)ds; return lkpi_bsd_malloc_aligned(size, align, flags); }
+static inline void *malloc_aligned(size_t size, size_t align, struct malloc_type *type, int flags)
+{ (void)type; return lkpi_bsd_malloc_aligned(size, align, flags); }
+static inline void *realloc(void *p, size_t size, struct malloc_type *type, int flags)
+{ (void)type; return lkpi_bsd_realloc(p, size, flags); }
+static inline void *reallocf(void *p, size_t size, struct malloc_type *type, int flags)
+{ (void)type; return lkpi_bsd_realloc(p, size, flags); }
+static inline void free(void *p, struct malloc_type *type)
+{ (void)type; lkpi_bsd_free(p); }
+static inline void zfree(void *p, struct malloc_type *type)
+{ (void)type; lkpi_bsd_free(p); }
 #define malloc_usable_size(p) lkpi_bsd_malloc_usable_size(p)
 #define malloc_size(s) (s)
 #define contigmalloc(size, type, flags, lo, hi, align, boundary) \
@@ -568,7 +583,7 @@ enum sysinit_sub_id { SI_SUB_DUMMY = 0, SI_SUB_LOCK = 0x1B00000, SI_SUB_KLD = 0x
     SI_SUB_DRIVERS = 0x3100000, SI_SUB_CONFIGURE = 0x3800000, SI_SUB_VFS = 0x4000000, SI_SUB_PROTO_BEGIN = 0x8000000,
     SI_SUB_INIT_IF = 0x3000000, SI_SUB_KICK_SCHEDULER = 0xa000000, SI_SUB_TASKQ = 0x5200000, SI_SUB_SMP = 0xf000000,
     SI_SUB_LAST = 0xfffffff, SI_SUB_TUNABLES = 0x0700000, SI_SUB_INTRINSIC = 0x0800000, SI_SUB_VM = 0x1000000,
-    SI_SUB_EXEC = 0x2900000, SI_SUB_SYSCALLS = 0x3000000, SI_SUB_CREATE_INIT = 0x3c00000, SI_SUB_PSEUDO = 0x7000000 };
+    SI_SUB_EXEC = 0x2900000, SI_SUB_SYSCALLS = 0x3000000, SI_SUB_CREATE_INIT = 0x3c00000, SI_SUB_PSEUDO = 0x7000000, SI_SUB_ROOT_CONF = 0xb000000 };
 enum sysinit_elem_order { SI_ORDER_FIRST = 0x0000000, SI_ORDER_SECOND = 0x0000001, SI_ORDER_THIRD = 0x0000002,
     SI_ORDER_FOURTH = 0x0000003, SI_ORDER_FIFTH = 0x0000004, SI_ORDER_SIXTH = 0x0000005, SI_ORDER_SEVENTH = 0x0000006,
     SI_ORDER_EIGHTH = 0x0000007, SI_ORDER_MIDDLE = 0x1000000, SI_ORDER_ANY = 0xfffffff };
