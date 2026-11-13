@@ -198,6 +198,11 @@ impl Ec {
         val
     }
 }
+/// EC address of a byte at `offset` into `region` (EC space is 256 bytes).
+fn ec_address(region: &OpRegion, offset: usize) -> Result<u8, AmlError> {
+    u8::try_from(region.base as usize + offset).map_err(|_| AmlError::NoHandlerForRegionAccess(RegionSpace::EmbeddedControl))
+}
+
 impl Ec {
     fn read_wide(&self, region: &OpRegion, offset: usize, bytes: usize) -> Result<u64, AmlError> {
         let mut v = 0u64;
@@ -221,7 +226,9 @@ impl RegionHandler for Ec {
         offset: usize,
     ) -> Result<u8, acpi::aml::AmlError> {
         assert_eq!(region.space, RegionSpace::EmbeddedControl);
-        self.read(offset as u8).ok_or(AmlError::MutexAcquireTimeout) // TODO proper error type
+        // `offset` is relative to the OperationRegion's base: the SP3 has EC
+        // regions at 0x09 (PWRS: AC and battery-present bits) and 0x0B (BATS).
+        self.read(ec_address(region, offset)?).ok_or(AmlError::MutexAcquireTimeout) // TODO proper error type
     }
     fn write_u8(
         &self,
@@ -230,7 +237,7 @@ impl RegionHandler for Ec {
         value: u8,
     ) -> Result<(), acpi::aml::AmlError> {
         assert_eq!(region.space, RegionSpace::EmbeddedControl);
-        self.write(offset as u8, value)
+        self.write(ec_address(region, offset)?, value)
             .ok_or(AmlError::MutexAcquireTimeout) // TODO proper error type
     }
     // Wider fields are read and written as consecutive byte transactions,
