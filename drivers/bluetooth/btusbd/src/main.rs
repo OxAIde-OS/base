@@ -2,6 +2,9 @@
 //!
 //!   btusbd --probe SCHEME PORT   reset the controller and print its
 //!                                version and address, then exit
+//!   btusbd --scan SCHEME PORT    classic inquiry and LE scan; prints how
+//!                                many devices answered (no addresses or
+//!                                names: they are the neighbours')
 //!
 //! USB transport: HCI commands are class requests to the interface
 //! (bmRequestType 0x20, bRequest 0), events arrive on the interrupt IN
@@ -20,6 +23,17 @@ const OP_RESET: u16 = 0x0c03;
 const OP_READ_LOCAL_NAME: u16 = 0x0c14;
 const OP_READ_LOCAL_VERSION: u16 = 0x1001;
 const OP_READ_BD_ADDR: u16 = 0x1009;
+const OP_SET_EVENT_MASK: u16 = 0x0c01;
+const OP_WRITE_INQUIRY_MODE: u16 = 0x0c45;
+const OP_WRITE_LE_HOST_SUPPORTED: u16 = 0x0c6d;
+const OP_INQUIRY: u16 = 0x0401;
+const OP_LE_SET_SCAN_PARAMETERS: u16 = 0x200b;
+const OP_LE_SET_SCAN_ENABLE: u16 = 0x200c;
+const EV_INQUIRY_COMPLETE: u8 = 0x01;
+const EV_INQUIRY_RESULT: u8 = 0x02;
+const EV_INQUIRY_RESULT_RSSI: u8 = 0x22;
+const EV_EXTENDED_INQUIRY_RESULT: u8 = 0x2f;
+const EV_LE_META: u8 = 0x3e;
 const EV_COMMAND_COMPLETE: u8 = 0x0e;
 const EV_COMMAND_STATUS: u8 = 0x0f;
 
@@ -153,6 +167,99 @@ fn probe(scheme: &str, port: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Classic inquiry, then an LE scan; count distinct devices.
+fn scan(scheme: &str, port: &str) -> Result<(), String> {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    let mut hci = open(scheme, port)?;
+    hci.call(OP_RESET, &[])?;
+    // Linux's default mask, which includes LE Meta (bit 61).
+    hci.call(OP_SET_EVENT_MASK, &0x3dbf_f807_fffb_ffffu64.to_le_bytes())?;
+    let _ = hci.call(OP_WRITE_LE_HOST_SUPPORTED, &[1, 0]);
+    let _ = hci.call(OP_WRITE_INQUIRY_MODE, &[2]); // results with RSSI and EIR
+
+    // Classic: general inquiry access code, 5 x 1.28 s, unlimited responses.
+    let mut classic: HashMap<[u8; 6], i8> = HashMap::new();
+    hci.command(OP_INQUIRY, &[0x33, 0x8b, 0x9e, 5, 0])?;
+    let t0 = Instant::now();
+    loop {
+        let ev = hci.event()?;
+        match ev[0] {
+            EV_INQUIRY_COMPLETE => break,
+            EV_INQUIRY_RESULT_RSSI | EV_EXTENDED_INQUIRY_RESULT if ev.len() >= 3 => {
+                // One response per event for EIR; RSSI variant: n x 14 bytes.
+                let n = if ev[0] == EV_EXTENDED_INQUIRY_RESULT { 1 } else { ev[2] as usize };
+                let stride = if ev[0] == EV_EXTENDED_INQUIRY_RESULT { 0 } else { 14 };
+                for i in 0..n {
+                    let at = 3 + i * stride;
+                    if ev.len() >= at + 14 {
+                        let mut a = [0u8; 6];
+                        a.copy_from_slice(&ev[at..at + 6]);
+                        classic.insert(a, ev[at + 13] as i8);
+                    }
+                }
+            }
+            EV_INQUIRY_RESULT if ev.len() >= 3 => {
+                for i in 0..ev[2] as usize {
+                    let at = 3 + i * 6;
+                    if ev.len() >= at + 6 {
+                        let mut a = [0u8; 6];
+                        a.copy_from_slice(&ev[at..at + 6]);
+                        classic.entry(a).or_insert(0);
+                    }
+                }
+            }
+            EV_COMMAND_STATUS if ev.len() >= 3 && ev[2] != 0 => {
+                return Err(format!("inquiry refused: status {:#04x}", ev[2]));
+            }
+            _ => {}
+        }
+        if t0.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+    }
+    let best = classic.values().filter(|r| **r != 0).max();
+    println!(
+        "btusbd: classic inquiry ({:?}): {} device(s){}",
+        t0.elapsed(),
+        classic.len(),
+        best.map(|r| format!(", strongest {r} dBm")).unwrap_or_default()
+    );
+
+    // LE: passive scan, 10 ms interval/window, duplicates filtered.
+    hci.call(OP_LE_SET_SCAN_PARAMETERS, &[0, 0x10, 0, 0x10, 0, 0, 0])?;
+    hci.call(OP_LE_SET_SCAN_ENABLE, &[1, 1])?;
+    let mut le: HashMap<[u8; 6], i8> = HashMap::new();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(8) {
+        let ev = hci.event()?;
+        // LE Meta, subevent 2 (advertising report): num, then per report
+        // event type, address type, address, data length, data, RSSI.
+        if ev[0] == EV_LE_META && ev.len() >= 4 && ev[2] == 0x02 {
+            let mut at = 4;
+            for _ in 0..ev[3] {
+                if ev.len() < at + 9 {
+                    break;
+                }
+                let mut a = [0u8; 6];
+                a.copy_from_slice(&ev[at + 2..at + 8]);
+                let dlen = ev[at + 8] as usize;
+                let rssi = ev.get(at + 9 + dlen).copied().unwrap_or(0) as i8;
+                le.insert(a, rssi);
+                at += 10 + dlen;
+            }
+        }
+    }
+    hci.call(OP_LE_SET_SCAN_ENABLE, &[0, 0])?;
+    let best = le.values().max();
+    println!(
+        "btusbd: LE scan (8 s): {} device(s){}",
+        le.len(),
+        best.map(|r| format!(", strongest {r} dBm")).unwrap_or_default()
+    );
+    Ok(())
+}
+
 fn main() {
     common::setup_logging("bluetooth", "usb", "btusbd", common::output_level(), common::file_level());
     let args: Vec<String> = std::env::args().collect();
@@ -163,6 +270,13 @@ fn main() {
         }
         return;
     }
-    eprintln!("usage: btusbd --probe SCHEME PORT");
+    if args.len() == 4 && args[1] == "--scan" {
+        if let Err(e) = scan(&args[2], &args[3]) {
+            eprintln!("btusbd: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    eprintln!("usage: btusbd --probe|--scan SCHEME PORT");
     std::process::exit(2);
 }
