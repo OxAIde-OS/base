@@ -1,0 +1,12 @@
+[package]
+name = "battery"
+description = "Battery and AC adapter status from ACPI (_BST, _BIX, _PSR) through acpid"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libredox.workspace = true
+redox_syscall.workspace = true
+
+[lints]
+workspace = true

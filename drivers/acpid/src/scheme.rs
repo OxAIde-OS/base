@@ -420,8 +420,12 @@ impl SchemeSync for AcpiScheme<'_, '_> {
             return Err(Error::new(EBADF));
         };
 
-        let Ok(result) = self.ctx.aml_eval(aml_name, args) else {
-            return Err(Error::new(EINVAL));
+        let result = match self.ctx.aml_eval(aml_name, args) {
+            Ok(r) => r,
+            Err(err) => {
+                log::warn!("evaluating {name} failed: {err:?}");
+                return Err(Error::new(EINVAL));
+            }
         };
 
         let Ok(serialized_result) = ron::ser::to_string(&result) else {

@@ -198,6 +198,22 @@ impl Ec {
         val
     }
 }
+impl Ec {
+    fn read_wide(&self, region: &OpRegion, offset: usize, bytes: usize) -> Result<u64, AmlError> {
+        let mut v = 0u64;
+        for i in 0..bytes {
+            v |= u64::from(RegionHandler::read_u8(self, region, offset + i)?) << (8 * i);
+        }
+        Ok(v)
+    }
+    fn write_wide(&self, region: &OpRegion, offset: usize, bytes: usize, value: u64) -> Result<(), AmlError> {
+        for i in 0..bytes {
+            RegionHandler::write_u8(self, region, offset + i, (value >> (8 * i)) as u8)?;
+        }
+        Ok(())
+    }
+}
+
 impl RegionHandler for Ec {
     fn read_u8(
         &self,
@@ -217,55 +233,26 @@ impl RegionHandler for Ec {
         self.write(offset as u8, value)
             .ok_or(AmlError::MutexAcquireTimeout) // TODO proper error type
     }
-    fn read_u16(&self, _region: &OpRegion, _offset: usize) -> Result<u16, acpi::aml::AmlError> {
-        warn!("Got u16 EC read from AML!");
-        Err(acpi::aml::AmlError::NoHandlerForRegionAccess(
-            RegionSpace::EmbeddedControl,
-        )) // TODO proper error type
+    // Wider fields are read and written as consecutive byte transactions,
+    // least significant byte first, as Linux's EC driver does. The SP3's
+    // battery methods (_BST, _BIX) use 16- and 32-bit EC fields; refusing
+    // them made every battery evaluation fail.
+    fn read_u16(&self, region: &OpRegion, offset: usize) -> Result<u16, acpi::aml::AmlError> {
+        Ok(self.read_wide(region, offset, 2)? as u16)
     }
-    fn read_u32(&self, _region: &OpRegion, _offset: usize) -> Result<u32, acpi::aml::AmlError> {
-        warn!("Got u32 EC read from AML!");
-        Err(acpi::aml::AmlError::NoHandlerForRegionAccess(
-            RegionSpace::EmbeddedControl,
-        )) // TODO proper error type
+    fn read_u32(&self, region: &OpRegion, offset: usize) -> Result<u32, acpi::aml::AmlError> {
+        Ok(self.read_wide(region, offset, 4)? as u32)
     }
-    fn read_u64(&self, _region: &OpRegion, _offset: usize) -> Result<u64, acpi::aml::AmlError> {
-        warn!("Got u64 EC read from AML!");
-        Err(acpi::aml::AmlError::NoHandlerForRegionAccess(
-            RegionSpace::EmbeddedControl,
-        )) // TODO proper error type
+    fn read_u64(&self, region: &OpRegion, offset: usize) -> Result<u64, acpi::aml::AmlError> {
+        self.read_wide(region, offset, 8)
     }
-    fn write_u16(
-        &self,
-        _region: &OpRegion,
-        _offset: usize,
-        _value: u16,
-    ) -> Result<(), acpi::aml::AmlError> {
-        warn!("Got u16 EC write from AML!");
-        Err(acpi::aml::AmlError::NoHandlerForRegionAccess(
-            RegionSpace::EmbeddedControl,
-        )) // TODO proper error type
+    fn write_u16(&self, region: &OpRegion, offset: usize, value: u16) -> Result<(), acpi::aml::AmlError> {
+        self.write_wide(region, offset, 2, value.into())
     }
-    fn write_u32(
-        &self,
-        _region: &OpRegion,
-        _offset: usize,
-        _value: u32,
-    ) -> Result<(), acpi::aml::AmlError> {
-        warn!("Got u32 EC write from AML!");
-        Err(acpi::aml::AmlError::NoHandlerForRegionAccess(
-            RegionSpace::EmbeddedControl,
-        )) // TODO proper error type
+    fn write_u32(&self, region: &OpRegion, offset: usize, value: u32) -> Result<(), acpi::aml::AmlError> {
+        self.write_wide(region, offset, 4, value.into())
     }
-    fn write_u64(
-        &self,
-        _region: &OpRegion,
-        _offset: usize,
-        _value: u64,
-    ) -> Result<(), acpi::aml::AmlError> {
-        warn!("Got u64 EC write from AML!");
-        Err(acpi::aml::AmlError::NoHandlerForRegionAccess(
-            RegionSpace::EmbeddedControl,
-        )) // TODO proper error type
+    fn write_u64(&self, region: &OpRegion, offset: usize, value: u64) -> Result<(), acpi::aml::AmlError> {
+        self.write_wide(region, offset, 8, value)
     }
 }
