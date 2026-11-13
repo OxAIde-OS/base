@@ -189,9 +189,37 @@ pub struct RenderScheme {
     next: usize,
     /// O_PATH handles (stat, fpath): no i915 file behind them.
     paths: std::collections::HashSet<usize>,
+    /// Exported buffers and fences: handle -> the driver-created fd (a
+    /// dma-buf, sync_file or syncobj fd in the LinuxKPI fd table).
+    exports: HashMap<usize, Export>,
     /// Shared i915 file for read-only device queries (VERSION, GET_CAP,
     /// GETPARAM) from clients that have not opened their own yet.
     probe: Option<DrmFile>,
+}
+
+struct Export {
+    driver_fd: i32,
+    what: &'static str,
+}
+
+const NR_PRIME_HANDLE_TO_FD: u32 = 0x2d;
+const NR_PRIME_FD_TO_HANDLE: u32 = 0x2e;
+const NR_SYNCOBJ_HANDLE_TO_FD: u32 = 0xc1;
+const NR_SYNCOBJ_FD_TO_HANDLE: u32 = 0xc2;
+
+/// The handle <-> fd ioctls: (nr, struct size, what the fd is). The fd is
+/// the s32 at offset 8 in both drm_prime_handle and drm_syncobj_handle.
+fn fd_ioctl(cmd: u64) -> Option<(u32, usize, &'static str)> {
+    let nr = (cmd & 0xff) as u32;
+    let size = ((cmd >> 16) & 0x3fff) as usize;
+    if (cmd >> 8) & 0xff != u64::from(b'd') {
+        return None;
+    }
+    match (nr, size) {
+        (NR_PRIME_HANDLE_TO_FD | NR_PRIME_FD_TO_HANDLE, 12) => Some((nr, size, "dmabuf")),
+        (NR_SYNCOBJ_HANDLE_TO_FD | NR_SYNCOBJ_FD_TO_HANDLE, 16) => Some((nr, size, "syncobj")),
+        _ => None,
+    }
 }
 
 /// Device queries that need no per-client state.
@@ -203,7 +231,7 @@ const ROOT: usize = 0;
 
 impl RenderScheme {
     pub fn new() -> Self {
-        RenderScheme { clients: HashMap::new(), paths: std::collections::HashSet::new(), probe: None, next: 1 }
+        RenderScheme { clients: HashMap::new(), paths: std::collections::HashSet::new(), probe: None, exports: HashMap::new(), next: 1 }
     }
 }
 
@@ -270,6 +298,69 @@ impl SchemeSync for RenderScheme {
         r.map(|()| payload.len())
     }
 
+    /// Export (PRIME_HANDLE_TO_FD, SYNCOBJ_HANDLE_TO_FD): relibc dups the
+    /// render fd with buf = cmd (u64) + the ioctl struct. The driver's fd
+    /// becomes a new handle of this scheme, i.e. an ordinary Redox fd the
+    /// client can pass to other processes.
+    fn dup(&mut self, old_id: usize, buf: &[u8], _ctx: &CallerCtx) -> Result<OpenResult> {
+        if buf.len() < 8 {
+            return Err(Error::new(EINVAL));
+        }
+        let cmd = u64::from_ne_bytes(buf[..8].try_into().unwrap());
+        let (nr, size, what) = fd_ioctl(cmd).ok_or(Error::new(EINVAL))?;
+        if !matches!(nr, NR_PRIME_HANDLE_TO_FD | NR_SYNCOBJ_HANDLE_TO_FD) || buf.len() != 8 + size {
+            return Err(Error::new(EINVAL));
+        }
+        let client = self.clients.get_mut(&old_id).ok_or(Error::new(EBADF))?;
+        let mut arg = buf[8..].to_vec();
+        if nr == NR_PRIME_HANDLE_TO_FD {
+            // DRM_CLOEXEC/DRM_RDWR come as Redox O_CLOEXEC (0x0100_0000) and
+            // O_RDWR (0x3_0000); i915 is built with FreeBSD's (0x0010_0000, 2).
+            let f = u32::from_ne_bytes(arg[4..8].try_into().unwrap());
+            let mut lk = 0u32;
+            if f & 0x0100_0000 != 0 {
+                lk |= 0x0010_0000;
+            }
+            if f & 0x0002_0000 != 0 {
+                lk |= 2;
+            }
+            if f & !(0x0100_0000 | 0x0003_0000) != 0 {
+                return Err(Error::new(EINVAL));
+            }
+            arg[4..8].copy_from_slice(&lk.to_ne_bytes());
+        }
+        client.file()?.ioctl_raw(cmd as u32, arg.as_mut_ptr().cast()).map_err(|e| errno(-e))?;
+        let driver_fd = i32::from_ne_bytes(arg[8..12].try_into().unwrap());
+        let id = self.next;
+        self.next += 1;
+        self.exports.insert(id, Export { driver_fd, what });
+        Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
+    }
+
+    /// Import (PRIME_FD_TO_HANDLE, SYNCOBJ_FD_TO_HANDLE): relibc calls with
+    /// [render fd, exported fd]; the exported fd stands in for its driver fd.
+    fn call_multiple_ids(&mut self, ids: &[usize], payload: &mut [u8], metadata: &[u64], _ctx: &CallerCtx) -> Result<usize> {
+        let [client_id, export_id] = ids else {
+            return Err(Error::new(EINVAL));
+        };
+        let cmd = *metadata.first().ok_or(Error::new(EINVAL))?;
+        let (nr, size, what) = fd_ioctl(cmd).ok_or(Error::new(EINVAL))?;
+        if !matches!(nr, NR_PRIME_FD_TO_HANDLE | NR_SYNCOBJ_FD_TO_HANDLE) || payload.len() != size {
+            return Err(Error::new(EINVAL));
+        }
+        let export = self.exports.get(export_id).ok_or(Error::new(EBADF))?;
+        if export.what != what {
+            return Err(Error::new(EINVAL));
+        }
+        let driver_fd = export.driver_fd;
+        let client = self.clients.get_mut(client_id).ok_or(Error::new(EBADF))?;
+        let user_fd: [u8; 4] = payload[8..12].try_into().unwrap();
+        payload[8..12].copy_from_slice(&driver_fd.to_ne_bytes());
+        let r = client.file()?.ioctl_raw(cmd as u32, payload.as_mut_ptr().cast()).map_err(|e| errno(-e));
+        payload[8..12].copy_from_slice(&user_fd);
+        r.map(|()| 0)
+    }
+
     fn mmap_prep(&mut self, id: usize, offset: u64, size: usize, _flags: MapFlags, _ctx: &CallerCtx) -> Result<usize> {
         let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
         if let Some(va) = client.maps.get(&offset) {
@@ -295,6 +386,8 @@ impl SchemeSync for RenderScheme {
             stat.st_mode = syscall::flag::MODE_DIR | 0o755;
         } else if self.clients.contains_key(&id) || self.paths.contains(&id) {
             stat.st_mode = syscall::flag::MODE_CHR | 0o666;
+        } else if self.exports.contains_key(&id) {
+            stat.st_mode = syscall::flag::MODE_FILE | 0o600;
         } else {
             return Err(Error::new(EBADF));
         }
@@ -303,8 +396,11 @@ impl SchemeSync for RenderScheme {
 
     // relibc routes an fd's DRM ioctls here when its path is /scheme/gpu.*.
     fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+        let export = self.exports.get(&id).map(|e| e.what);
         FpathWriter::with(buf, SCHEME, |w| {
-            if id != 0 {
+            if let Some(what) = export {
+                w.push_str(what);
+            } else if id != 0 {
                 w.push_str("renderD128");
             }
             Ok(())
@@ -315,6 +411,9 @@ impl SchemeSync for RenderScheme {
         // Dropping the DrmFile closes the i915 file (and its mappings).
         if let Some(c) = self.clients.remove(&id) {
             c.log_stats(id);
+        }
+        if let Some(e) = self.exports.remove(&id) {
+            crate::drm::close_driver_fd(e.driver_fd);
         }
         self.paths.remove(&id);
     }

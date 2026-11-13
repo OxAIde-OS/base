@@ -21,6 +21,12 @@ extern "C" {
         va: *mut *mut c_void,
     ) -> c_int;
     fn lkpi_dev_munmap(f: *mut LkpiDevFile, va: *mut c_void) -> c_int;
+    fn lkpi_fd_close(fd: c_int) -> c_int;
+}
+
+/// Close a driver-created fd (dma-buf, sync_file, syncobj).
+pub fn close_driver_fd(fd: i32) {
+    unsafe { lkpi_fd_close(fd) };
 }
 
 const LKPI_O_RDWR: c_int = 0x0002;

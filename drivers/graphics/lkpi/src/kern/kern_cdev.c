@@ -38,6 +38,7 @@
 /* From here on "cdev" and "file" are FreeBSD's, as in linux_compat.c. */
 #undef cdev
 #undef file
+#include "lkpi_fileops.h"
 
 /* ---- the registry ---- */
 
@@ -474,10 +475,6 @@ linux_poll_wakeup(struct linux_file *filp)
 
 /* ---- the fd table (driver-created fds: dma-buf, sync_file, syncobj) ---- */
 
-struct fileops {
-	int (*fo_close)(struct file *fp, struct thread *td);
-};
-
 static int
 linux_fo_close(struct file *fp, struct thread *td)
 {
@@ -576,6 +573,27 @@ fdclose(struct thread *td, struct file *fp, int fd)
 	mtx_unlock(&fd_mtx);
 	if (fp != NULL)
 		fdrop(fp, td);
+}
+
+/*
+ * Close a driver-created fd (a dma-buf, sync_file or syncobj fd returned by
+ * PRIME_HANDLE_TO_FD / SYNCOBJ_HANDLE_TO_FD): the scheme hands these out as
+ * handles of its own and closes them when the client's fd goes away.
+ */
+int
+lkpi_fd_close(int fd)
+{
+	struct file *fp;
+
+	if (fd < 0 || fd >= LKPI_NFD)
+		return (-EBADF);
+	mtx_lock(&fd_mtx);
+	fp = fd_table[fd];
+	mtx_unlock(&fd_mtx);
+	if (fp == NULL)
+		return (-EBADF);
+	fdclose(NULL, fp, fd);
+	return (0);
 }
 
 cap_rights_t cap_no_rights;
