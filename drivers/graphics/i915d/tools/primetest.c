@@ -102,6 +102,13 @@ static int child(int dmafd, int sigfd, int unsigfd) {
     who = "B";
     int fd = open("/dev/dri/renderD128", O_RDWR);
     if (fd < 0) { printf("primetest B: open: %s\n", strerror(errno)); return 1; }
+    /* CPU access through the dma-buf fd itself, as a compositor's client
+     * drawing into a shared window buffer would. */
+    uint32_t *dm = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dmafd, 0);
+    if (dm == MAP_FAILED) { printf("primetest B: mmap of the dma-buf fd: %s\n", strerror(errno)); return 1; }
+    printf("primetest B: dma-buf fd mapped, word 1 reads %#x\n", dm[1]);
+    if (dm[1] != 0x5ca1ab1e) return 1;
+    dm[2] = 0xfeedface;
     struct drm_prime_handle ph = { .fd = dmafd };
     if (xioctl(fd, PRIME_FD_TO_HANDLE, &ph, "PRIME_FD_TO_HANDLE")) return 1;
     uint32_t *m = map_bo(fd, ph.handle);
@@ -150,11 +157,12 @@ int main(void) {
     int status = 0;
     waitpid(pid, &status, 0);
     int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    printf("primetest A: child %s; A reads %#x\n", ok ? "passed" : "FAILED", m[0]);
+    printf("primetest A: child %s; A reads %#x (GPU) and %#x (B's CPU write through the dma-buf fd)\n",
+           ok ? "passed" : "FAILED", m[0], m[2]);
     close(ph.fd);
     close(sh.fd);
     close(uh.fd);
-    int pass = ok && m[0] == 0xc0ffee;
-    printf("primetest: %s\n", pass ? "PASS (buffer and fences shared between processes; GPU write seen by both)" : "FAIL");
+    int pass = ok && m[0] == 0xc0ffee && m[2] == 0xfeedface;
+    printf("primetest: %s\n", pass ? "PASS (buffer, CPU mapping and fences shared between processes; GPU and CPU writes seen by both)" : "FAIL");
     return pass ? 0 : 1;
 }
