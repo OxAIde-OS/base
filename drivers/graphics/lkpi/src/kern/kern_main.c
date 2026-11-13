@@ -510,6 +510,12 @@ lkpi_init(void)
 	 * One logical CPU: critical_enter() is a no-op here, so per-CPU data
 	 * (DPCPU) must not be shared by threads that think they own a CPU.
 	 */
+	/* totalram_pages(): i915 sizes its system memory region from it. */
+	physmem = lkpi_host_total_pages();
+	if (physmem == 0) {
+		printf("lkpi: total RAM unknown; assuming 4 GiB\n");
+		physmem = (4UL << 30) / PAGE_SIZE;
+	}
 	mp_ncpus = 1;
 	mp_maxid = 0;
 	CPU_ZERO(&all_cpus);

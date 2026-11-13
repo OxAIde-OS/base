@@ -47,7 +47,19 @@ lkpi_bsd_malloc_aligned(size_t size, size_t align, int flags)
 void *
 lkpi_bsd_realloc(void *p, size_t size, int flags)
 {
-	void *n = lkpi_host_realloc(p, size, flags);
+	size_t old;
+	void *n;
+
+	if (p != NULL && lkpi_contig_owned(p, &old)) {
+		/* A contigmalloc block (kmalloc > PAGE_SIZE): move it to the heap. */
+		n = lkpi_host_alloc(size, 16, flags);
+		if (n != NULL) {
+			memcpy(n, p, MIN(old, size));
+			lkpi_contig_free(p);
+		}
+	} else {
+		n = lkpi_host_realloc(p, size, flags);
+	}
 
 	if (n == NULL && (flags & M_NOWAIT) == 0)
 		panic("realloc(%zu, M_WAITOK) failed", size);
@@ -57,12 +69,19 @@ lkpi_bsd_realloc(void *p, size_t size, int flags)
 void
 lkpi_bsd_free(void *p)
 {
-	lkpi_host_free(p);
+	if (p != NULL && lkpi_contig_owned(p, NULL))
+		lkpi_contig_free(p);	/* free(9) of a contigmalloc block */
+	else
+		lkpi_host_free(p);
 }
 
 size_t
 lkpi_bsd_malloc_usable_size(const void *p)
 {
+	size_t n;
+
+	if (p != NULL && lkpi_contig_owned(p, &n))
+		return n;
 	return lkpi_host_usable_size(p);
 }
 

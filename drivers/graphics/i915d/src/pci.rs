@@ -210,3 +210,64 @@ extern "C" fn host_irq_start(
         Err(_) => -12, // -ENOMEM
     }
 }
+
+/*
+ * Crash guard. While i915 runs, the GPU reads and writes RAM this process
+ * owns (GGTT-bound objects, context images, the status page). If the process
+ * dies, that RAM goes back to Redox while the GPU may still write to it, and
+ * the corruption takes the whole system down. So on a panic or a fatal
+ * signal, turn off bus mastering (and memory decode) first.
+ */
+static GUARD: std::sync::atomic::AtomicPtr<PciHost> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Clear PCI command bits 1 (memory) and 2 (bus master). Best effort: if the
+/// pcid handle is busy (the crash came from inside a config access), retry
+/// briefly, then give up.
+pub fn quiesce_device() {
+    let host = GUARD.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+    if host.is_null() {
+        return;
+    }
+    let host = unsafe { &*host };
+    for _ in 0..100 {
+        let mut handle = match host.handle.try_lock() {
+            Ok(h) => h,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+        };
+        unsafe {
+            let cmd = handle.read_config(0x04);
+            handle.write_config(0x04, cmd & !0x6);
+        }
+        let msg = b"i915d: crash guard: GPU bus mastering off\n";
+        unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
+        return;
+    }
+}
+
+extern "C" fn guard_signal(sig: libc::c_int) {
+    quiesce_device();
+    // SA_RESETHAND restored the default action: die of the same signal.
+    unsafe { libc::raise(sig) };
+}
+
+pub fn install_crash_guard(host: &'static PciHost) {
+    GUARD.store((host as *const PciHost).cast_mut(), std::sync::atomic::Ordering::SeqCst);
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        quiesce_device();
+        prev(info);
+    }));
+    for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT, libc::SIGTERM] {
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = guard_signal as *const () as usize;
+            sa.sa_flags = libc::SA_RESETHAND;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}

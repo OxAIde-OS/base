@@ -1297,6 +1297,10 @@ intr_fire(void *arg)
 	struct intr *it = arg;
 	int r = FILTER_SCHEDULE_THREAD;
 
+	static volatile int fired;
+
+	if (atomic_fetchadd_int(&fired, 1) == 0)
+		printf("lkpi: first interrupt (irq %d, handler %s)\n", it->irq, it->enabled ? "on" : "off");
 	atomic_add_int(&it->running, 1);
 	if (it->enabled) {
 		if (it->filter != NULL)

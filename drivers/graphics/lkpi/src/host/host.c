@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,10 +50,122 @@ mon_check_zero_init(void)
 	}
 }
 
+/*
+ * Blocked-thread dump (a debugging aid for hangs): a thread that blocks in
+ * a monitor records where, as a frame-pointer backtrace. Creating
+ * /tmp/lkpi-dump makes the watchdog print every blocked thread once (and
+ * delete the file); symbolize the addresses with addr2line.
+ */
+#define BT_DEPTH 14
+struct blockinfo {
+	struct blockinfo *next;
+	unsigned long tid;
+	const void *mon;
+	int how;		/* 0 running, 1 lock, 2 wait */
+	long long since;
+	void *bt[BT_DEPTH];
+};
+static struct blockinfo *_Atomic blockinfos;
+static __thread struct blockinfo *my_bi;
+static unsigned long next_tid;
+
+static void
+bt_capture(void **bt)
+{
+	void **fp = __builtin_frame_address(0);
+	int i;
+
+	for (i = 0; i < BT_DEPTH; i++) {
+		void **next;
+
+		if (fp == NULL || ((uintptr_t)fp & 7) != 0) {
+			bt[i] = NULL;
+			continue;
+		}
+		bt[i] = fp[1];
+		next = fp[0];
+		if (next <= fp || (uintptr_t)next - (uintptr_t)fp > (4UL << 20))
+			fp = NULL;
+		else
+			fp = next;
+	}
+}
+
+static void
+block_enter(const void *mon, int how)
+{
+	struct blockinfo *bi = my_bi;
+
+	if (bi == NULL) {
+		bi = calloc(1, sizeof(*bi));
+		if (bi == NULL)
+			return;
+		bi->tid = __atomic_add_fetch(&next_tid, 1, __ATOMIC_RELAXED);
+		bi->next = atomic_load(&blockinfos);
+		while (!atomic_compare_exchange_weak(&blockinfos, &bi->next, bi))
+			;
+		my_bi = bi;
+	}
+	bt_capture(bi->bt);
+	bi->mon = mon;
+	bi->since = lkpi_host_monotonic_ns();
+	__atomic_store_n(&bi->how, how, __ATOMIC_RELEASE);
+}
+
+static void
+block_leave(void)
+{
+	if (my_bi != NULL)
+		__atomic_store_n(&my_bi->how, 0, __ATOMIC_RELEASE);
+}
+
+static void *
+dump_watchdog(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		struct blockinfo *bi;
+		long long now;
+
+		sleep(2);
+		if (access("/tmp/lkpi-dump", F_OK) != 0)
+			continue;
+		unlink("/tmp/lkpi-dump");
+		now = lkpi_host_monotonic_ns();
+		fprintf(stderr, "lkpi-dump: blocked threads\n");
+		for (bi = atomic_load(&blockinfos); bi != NULL; bi = bi->next) {
+			int how = __atomic_load_n(&bi->how, __ATOMIC_ACQUIRE), i;
+
+			if (how == 0)
+				continue;
+			fprintf(stderr, "lkpi-dump: t%lu %s mon %p for %lld ms:", bi->tid, how == 1 ? "lock" : "wait",
+			    bi->mon, (now - bi->since) / 1000000);
+			for (i = 0; i < BT_DEPTH && bi->bt[i] != NULL; i++)
+				fprintf(stderr, " %p", bi->bt[i]);
+			fprintf(stderr, "\n");
+		}
+		fprintf(stderr, "lkpi-dump: end\n");
+	}
+	return NULL;
+}
+
+__attribute__((constructor)) static void
+dump_watchdog_start(void)
+{
+	pthread_t t;
+
+	if (pthread_create(&t, NULL, dump_watchdog, NULL) == 0)
+		pthread_detach(t);
+}
+
 void
 lkpi_host_mon_lock(void *p)
 {
+	if (pthread_mutex_trylock(&((struct mon *)p)->m) == 0)
+		return;
+	block_enter(p, 1);
 	pthread_mutex_lock(&((struct mon *)p)->m);
+	block_leave();
 }
 
 int
@@ -73,15 +187,21 @@ lkpi_host_mon_wait(void *p, long long deadline_ns)
 	struct timespec ts;
 
 	if (deadline_ns < 0) {
+		block_enter(p, 2);
 		pthread_cond_wait(&mon->c, &mon->m);
+		block_leave();
 		return 0;
 	}
 	if (lkpi_host_monotonic_ns() >= deadline_ns)
 		return 1;
 	ts.tv_sec = deadline_ns / 1000000000LL;
 	ts.tv_nsec = deadline_ns % 1000000000LL;
-	if (pthread_cond_clockwait(&mon->c, &mon->m, CLOCK_MONOTONIC, &ts) == ETIMEDOUT)
+	block_enter(p, 2);
+	if (pthread_cond_clockwait(&mon->c, &mon->m, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) {
+		block_leave();
 		return 1;
+	}
+	block_leave();
 	return lkpi_host_monotonic_ns() >= deadline_ns;
 }
 
@@ -237,6 +357,17 @@ const char *
 lkpi_host_getenv(const char *name)
 {
 	return getenv(name);
+}
+
+/* Total RAM in 4 KiB pages, from the memory scheme (as `free` reads it). */
+unsigned long
+lkpi_host_total_pages(void)
+{
+	struct statvfs st;
+
+	if (statvfs("/scheme/memory", &st) != 0 || st.f_bsize == 0)
+		return 0;
+	return (unsigned long)(((unsigned long long)st.f_blocks * st.f_bsize) / 4096);
 }
 
 void
@@ -508,7 +639,12 @@ holder_alloc(void *va, unsigned long size)
 	pthread_mutex_lock(&holder_mtx);
 	r = write(holder_fd, op, sizeof(op));
 	pthread_mutex_unlock(&holder_mtx);
-	return r == (ssize_t)(uintptr_t)va ? 0 : -1;
+	if (r != (ssize_t)(uintptr_t)va) {
+		fprintf(stderr, "lkpi: holder alloc of %lu bytes at %p failed (%zd, errno %d)\n", size, va, r,
+		    errno);
+		return -1;
+	}
+	return 0;
 }
 
 static void
@@ -531,7 +667,12 @@ holder_map(void *dst, const void *hva, unsigned long size)
 	p = mmap(dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, holder_fd,
 	    (off_t)(uintptr_t)hva);
 	pthread_mutex_unlock(&holder_mtx);
-	return p == dst ? 0 : -1;
+	if (p != dst) {
+		fprintf(stderr, "lkpi: holder map of %lu bytes at %p from %p failed (errno %d)\n", size, dst,
+		    hva, errno);
+		return -1;
+	}
+	return 0;
 }
 
 /* munmap of a range that may hold borrowed (holder-backed) pages. */
@@ -621,7 +762,15 @@ lkpi_host_release_fixed(void *va, unsigned long size)
 void
 lkpi_host_unreserve(void *va, unsigned long size)
 {
-	local_unmap(va, (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1));
+	size = (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
+	local_unmap(va, size);
+	/*
+	 * A reservation can still have pages from lkpi_host_map_zeroed_fixed
+	 * (a shmem object freed whole): free their holder side too, or a later
+	 * allocation reusing these addresses fails in the holder.
+	 */
+	if (holder_ready())
+		holder_free(va, size);
 }
 
 void *

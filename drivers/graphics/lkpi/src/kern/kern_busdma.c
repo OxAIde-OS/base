@@ -135,6 +135,30 @@ lkpi_contig_free(void *va)
 	contig_free(va);
 }
 
+/*
+ * Whether p is inside a contiguous block, and how many bytes from p to its
+ * end. LinuxKPI's kmalloc takes anything over a page from contigmalloc and
+ * kfree hands it to free(9), which on FreeBSD accepts both.
+ */
+bool
+lkpi_contig_owned(const void *p, size_t *usable)
+{
+	struct contig *c;
+	bool found = false;
+
+	mtx_lock(&contig_mtx);
+	for (c = contig_list; c != NULL; c = c->next) {
+		if ((const char *)p >= (char *)c->va && (const char *)p < (char *)c->va + c->size) {
+			if (usable != NULL)
+				*usable = (size_t)((char *)c->va + c->size - (const char *)p);
+			found = true;
+			break;
+		}
+	}
+	mtx_unlock(&contig_mtx);
+	return found;
+}
+
 void *
 lkpi_bsd_contigmalloc(u_long size, int flags, vm_paddr_t low, vm_paddr_t high, u_long align, vm_paddr_t boundary)
 {

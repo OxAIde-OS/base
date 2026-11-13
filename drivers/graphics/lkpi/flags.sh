@@ -10,7 +10,7 @@ I915=$K/drivers/gpu/drm/i915
 # Include order: our overrides and FreeBSD-kernel compat headers first, then
 # LinuxKPI, then drm-kmod's own headers. No libc headers (freestanding).
 KCFLAGS=(
-    -std=gnu11 -O2 -ffreestanding -fno-strict-aliasing -fno-common -fms-extensions
+    -std=gnu11 -O2 -fno-omit-frame-pointer -ffreestanding -fno-strict-aliasing -fno-common -fms-extensions
     -nostdinc -isystem "$($CC -print-file-name=include)"
     -D_KERNEL -D__FreeBSD__=16 -D__FreeBSD_version=1600031 -DLINUXKPI_VERSION=61400
     -D__redox_lkpi__
@@ -32,4 +32,4 @@ KCFLAGS=(
 for c in $(cat lists/kconfig.txt 2>/dev/null); do KCFLAGS+=("-DCONFIG_$c"); done
 
 CFLAGS=("${KCFLAGS[@]}")   # check.sh's historical name
-HCFLAGS=(-std=gnu11 -O2 -Wall -Wno-unused -Isrc/host)
+HCFLAGS=(-std=gnu11 -O2 -fno-omit-frame-pointer -Wall -Wno-unused -Isrc/host)
