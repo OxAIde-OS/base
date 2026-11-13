@@ -231,7 +231,21 @@ fn main() {
             eprintln!("mrvl8897d: PMK file must hold 64 hex digits");
             std::process::exit(1);
         }
-        let r = mlan::connect(&ssid, &pmk);
+        // The AP can be missing from a scan right after boot (seen on the SP3:
+        // four attempts, "not in scan list", no network for the whole boot).
+        // When serving, keep trying for a while before giving up.
+        let rounds = if serve { 6 } else { 1 };
+        let mut r = mlan::connect(&ssid, &pmk);
+        for round in 2..=rounds {
+            match r {
+                Err(ref err) => {
+                    eprintln!("mrvl8897d: {err}; retrying in 10 s (round {round}/{rounds})");
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    r = mlan::connect(&ssid, &pmk);
+                }
+                _ => break,
+            }
+        }
         pmk.fill(0);
         match r {
             Ok(2) => {
