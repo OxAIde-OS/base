@@ -13,6 +13,8 @@ libc.workspace = true
 
 drm-sys.workspace = true
 redox_event.workspace = true
+redox-scheme.workspace = true
+scheme-utils = { path = "../../../scheme-utils" }
 
 common = { path = "../../common" }
 driver-graphics = { path = "../driver-graphics" }

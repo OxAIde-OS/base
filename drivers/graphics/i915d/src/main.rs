@@ -15,6 +15,7 @@ mod ffi;
 mod gputest;
 mod lid;
 mod pci;
+mod render;
 
 use std::ffi::c_char;
 use std::path::Path;
@@ -106,6 +107,7 @@ fn run_pci(handle: PciFunctionHandle) -> ! {
         let gen8_plus = !matches!(dev >> 8, 0x01 | 0x04 | 0x0A | 0x0C | 0x0D | 0x0F);
         gputest::run(gen8_plus);
     }
+    render::spawn();
     // The PID keeps the name unique: a scheme stays registered after its
     // daemon dies while clients still hold handles to it, and a restarted
     // i915d could not register the same name ("File exists").
@@ -167,6 +169,9 @@ fn serve(scheme_name: &str, unique: String) -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--render-test") {
+        render::client_test(!args.iter().any(|a| a == "--gen7"));
+    }
     if args.iter().any(|a| a == "--fake" || a == "--pci") {
         common::setup_logging("graphics", "pci", "i915d", common::output_level(), common::file_level());
     }
