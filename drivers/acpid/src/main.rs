@@ -373,6 +373,7 @@ fn poll_ec_events(ctx: &self::acpi::AcpiContext) {
                     log::info!("EC event #{n} {q:#04x}: ran {path}");
                     for (dev, value) in ::acpi::aml::take_notifications() {
                         log::info!("EC event #{n}: Notify({dev}, {value:#x})");
+                        power_button(&dev.to_string(), value);
                     }
                 }
                 Err(err) => log::warn!("EC event #{n} {q:#04x}: {path} failed: {err:?}"),
@@ -382,7 +383,44 @@ fn poll_ec_events(ctx: &self::acpi::AcpiContext) {
     }
 }
 
+/// When acpid started (button events from before then are stale).
+fn acpid_started() -> std::time::Instant {
+    static T: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *T.get_or_init(std::time::Instant::now)
+}
+
+/// The Surface Pro 3's power button: the EC's _Q60/_Q61 notify VGBI with
+/// 0xC6 (press) and 0xC7 (release). A full press and release shuts the
+/// system down (there is no sleep state to offer: the firmware has no S3,
+/// only modern standby). The press that powered the machine on is still
+/// queued in the EC at boot, so presses in the first 10 s are ignored and
+/// a release alone does nothing.
+fn power_button(dev: &str, value: u64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PRESSED: AtomicBool = AtomicBool::new(false);
+    if !dev.ends_with("VGBI") {
+        return;
+    }
+    match value {
+        0xC6 => {
+            let armed = acpid_started().elapsed() > std::time::Duration::from_secs(10);
+            PRESSED.store(armed, Ordering::SeqCst);
+            if !armed {
+                log::info!("power button: press ignored (just booted)");
+            }
+        }
+        0xC7 if PRESSED.swap(false, Ordering::SeqCst) => {
+            log::warn!("power button: shutting down");
+            if let Err(err) = std::process::Command::new("/usr/bin/shutdown").spawn() {
+                log::error!("power button: cannot run /usr/bin/shutdown: {err}");
+            }
+        }
+        _ => {}
+    }
+}
+
 fn main() {
     common::init();
+    acpid_started();
     daemon::Daemon::new(daemon);
 }
