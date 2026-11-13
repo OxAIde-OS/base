@@ -30,11 +30,20 @@ pub struct Func {
 fn handle_parsed_header(
     pcie: &Pcie,
     tree: &mut BTreeMap<PciAddress, Func>,
-    endpoint_header: EndpointHeader,
+    mut endpoint_header: EndpointHeader,
     full_device_id: FullDeviceId,
 ) {
     let mut bars = [PciBar::None; 6];
     let mut skip = false;
+    // Sizing a BAR writes all-ones to it. With decoding on, the device (or a
+    // hypervisor tracking it) briefly sees a BAR at that address: QEMU with a
+    // passed-through GPU tried to map a 64-bit BAR at 0xffffffff10000000 and
+    // exited. Turn memory and I/O decoding off while sizing, as Linux does.
+    let mut saved_decode = CommandRegister::empty();
+    endpoint_header.update_command(pcie, |cmd| {
+        saved_decode = cmd & (CommandRegister::MEMORY_ENABLE | CommandRegister::IO_ENABLE);
+        cmd - (CommandRegister::MEMORY_ENABLE | CommandRegister::IO_ENABLE)
+    });
     for i in 0..6 {
         if skip {
             skip = false;
@@ -66,6 +75,7 @@ fn handle_parsed_header(
             None => bars[i as usize] = PciBar::None,
         }
     }
+    endpoint_header.update_command(pcie, |cmd| cmd | saved_decode);
 
     let mut string = String::new();
     for (i, bar) in bars.iter().enumerate() {
