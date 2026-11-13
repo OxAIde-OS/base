@@ -471,7 +471,36 @@ where
         if self.dsdt_revision >= 2 { 8 } else { 4 }
     }
 
-    fn do_execute_method(&self, mut context: MethodContext) -> Result<WrappedObject, AmlError> {
+    /// Run a method to completion. Nested calls push the caller's context on
+    /// `context_stack`; if anything fails, those contexts are dropped again
+    /// (with their method-locals levels). Before this, an error left them on
+    /// the stack and the next evaluation's `Return` popped a stale caller:
+    /// one call got another call's result (seen on the Surface Pro 3's
+    /// battery methods). The failing method's own level is not reachable
+    /// here; `add_level` tolerates it being left behind.
+    fn do_execute_method(&self, context: MethodContext) -> Result<WrappedObject, AmlError> {
+        let depth = self.context_stack.lock().len();
+        let result = self.do_execute_method_inner(context);
+        if result.is_err() {
+            let abandoned: Vec<MethodContext> = {
+                let mut stack = self.context_stack.lock();
+                let keep = depth.min(stack.len());
+                stack.drain(keep..).collect()
+            };
+            for ctx in abandoned.iter().rev() {
+                let scope = core::iter::once(&ctx.current_block).chain(ctx.block_stack.iter()).find_map(|b| match &b.kind {
+                    BlockKind::Method { method_scope } => Some(method_scope.clone()),
+                    _ => None,
+                });
+                if let Some(scope) = scope {
+                    let _ = self.namespace.lock().remove_level(scope);
+                }
+            }
+        }
+        result
+    }
+
+    fn do_execute_method_inner(&self, mut context: MethodContext) -> Result<WrappedObject, AmlError> {
         /*
          * This is the main loop that executes operations. Every op is handled at the top-level of
          * the loop to prevent pathological stack growth from nested operations.
@@ -811,7 +840,7 @@ where
                             Argument::PkgLength(then_length),
                             Argument::Object(predicate),
                         ]);
-                        let predicate = predicate.as_integer()?;
+                        let predicate = predicate.clone().unwrap_transparent_reference().as_integer()?;
                         let remaining_then_length = then_length - (context.current_block.pc - start_pc);
 
                         if predicate > 0 {
@@ -2416,7 +2445,7 @@ where
                 }
 
                 Object::Reference {
-                    kind: ReferenceKind::RefOf,
+                    kind: ReferenceKind::Index,
                     inner: Object::BufferField {
                         buffer: object.clone(),
                         offset: index_value as usize * 8,
@@ -2431,7 +2460,7 @@ where
                 }
 
                 Object::Reference {
-                    kind: ReferenceKind::RefOf,
+                    kind: ReferenceKind::Index,
                     inner: Object::BufferField {
                         buffer: object.clone(),
                         offset: index_value as usize * 8,
@@ -2442,7 +2471,7 @@ where
             }
             Object::Package(ref package) => {
                 let Some(element) = package.get(index_value as usize) else { Err(AmlError::IndexOutOfBounds)? };
-                Object::Reference { kind: ReferenceKind::RefOf, inner: element.clone() }
+                Object::Reference { kind: ReferenceKind::Index, inner: element.clone() }
             }
             _ => Err(AmlError::IndexOutOfBounds)?,
         }
@@ -2473,7 +2502,11 @@ where
                     ReferenceKind::Local | ReferenceKind::Index => {
                         if let Object::Reference { kind: _, inner: ref inner_inner } = **inner {
                             (inner_inner.clone(), false)
+                        } else if *kind == ReferenceKind::Index && matches!(**inner, Object::BufferField { .. }) {
+                            // Index into a Buffer or String: write the byte in place.
+                            (inner.clone(), false)
                         } else {
+                            // Local, or Index into a Package: the element is replaced.
                             (inner.clone().unwrap_transparent_reference(), true)
                         }
                     }
