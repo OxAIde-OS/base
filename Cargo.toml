@@ -28,6 +28,7 @@ members = [
     "drivers/pcid-spawner",
     "drivers/pciprobe",
     "drivers/graphics/backlight",
+    "drivers/power/battery",
     "drivers/input/i2chidd",
     "drivers/rtcd",
     "drivers/vboxd",
