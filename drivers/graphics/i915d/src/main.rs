@@ -12,6 +12,7 @@
 mod adapter;
 mod drm;
 mod ffi;
+mod lid;
 mod pci;
 
 use std::ffi::c_char;
@@ -141,6 +142,7 @@ fn serve(scheme_name: &str, unique: String) -> ! {
         .subscribe(scheme.event_handle().raw(), Source::Scheme, event::EventFlags::READ)
         .expect("i915d: subscribing to the scheme");
     log::info!("i915d: serving {scheme_name}");
+    lid::spawn_watcher();
     scheme.tick().expect("i915d: scheme");
     loop {
         let event = match event_queue.next_event() {

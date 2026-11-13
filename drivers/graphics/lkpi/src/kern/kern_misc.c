@@ -452,11 +452,22 @@ vt_unfreeze_main_vd(void)
 {
 }
 
+/*
+ * backlight(9): remember the panel backlight LinuxKPI registers for a
+ * driver (i915's intel_backlight), so the daemon can set it through the
+ * device's own backlight methods (lkpi_backlight_get/set below), which go
+ * through the driver and keep its state consistent.
+ */
+static device_t lkpi_bl_dev;
+kobjop_t lkpi_kobj_find(device_t dev, const char *name);
+int lkpi_backlight_get(void);
+int lkpi_backlight_set(int percent);
+
 struct cdev *
 backlight_register(const char *name, device_t dev)
 {
-	(void)name;
-	(void)dev;
+	printf("lkpi: backlight %s registered\n", name);
+	lkpi_bl_dev = dev;
 	return (NULL);
 }
 
@@ -464,7 +475,38 @@ int
 backlight_destroy(struct cdev *dev)
 {
 	(void)dev;
+	lkpi_bl_dev = NULL;
 	return (0);
+}
+
+typedef int backlight_status_t(device_t, struct backlight_props *);
+
+/* Brightness in percent, or a negative errno. */
+int
+lkpi_backlight_get(void)
+{
+	struct backlight_props props = { 0 };
+	backlight_status_t *f;
+
+	if (lkpi_bl_dev == NULL ||
+	    (f = (backlight_status_t *)lkpi_kobj_find(lkpi_bl_dev, "backlight_get_status")) == NULL)
+		return (-ENODEV);
+	if (f(lkpi_bl_dev, &props) != 0)
+		return (-EIO);
+	return ((int)props.brightness);
+}
+
+int
+lkpi_backlight_set(int percent)
+{
+	struct backlight_props props = { 0 };
+	backlight_status_t *f;
+
+	if (lkpi_bl_dev == NULL ||
+	    (f = (backlight_status_t *)lkpi_kobj_find(lkpi_bl_dev, "backlight_update_status")) == NULL)
+		return (-ENODEV);
+	props.brightness = percent < 0 ? 0 : percent > 100 ? 100 : (uint32_t)percent;
+	return (-f(lkpi_bl_dev, &props));
 }
 
 int
