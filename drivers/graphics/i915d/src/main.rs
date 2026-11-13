@@ -34,9 +34,40 @@ fn device_nodes() -> Vec<String> {
 }
 
 fn init() {
+    // i915 touches legacy VGA ports (0x3c2/0x3c4/0x3cc: VGA disable, I/O
+    // and memory decode reset). Before the backend starts its threads.
+    if let Err(err) = common::acquire_port_io_rights() {
+        log::error!("i915d: no I/O port rights ({err}); VGA register access will fault");
+    }
     let t0 = Instant::now();
     unsafe { ffi::lkpi_init() };
     log::info!("i915d: LinuxKPI up in {:?}", t0.elapsed());
+}
+
+/// Give the backend a function i915 looks at but doesn't drive: the host
+/// bridge (00.0: MCHBAR, GMCH) and the PCH's LPC bridge (1f.0: PCH type).
+/// Config space only; nothing attaches to them.
+fn add_peer(segment: u16, bus: u8, device: u8, function: u8) {
+    let path = format!("/scheme/pci/{segment:04x}--{bus:02x}--{device:02x}.{function}");
+    let handle = match PciFunctionHandle::connect_by_path(Path::new(&path)) {
+        Ok(h) => h,
+        Err(err) => {
+            log::warn!("i915d: {path}: {err}; i915 will run without it");
+            return;
+        }
+    };
+    let host = pci::PciHost::new(handle);
+    let cfg = host.config_header();
+    log::info!(
+        "i915d: peer {path}: {:04x}:{:04x} class {:02x}{:02x}",
+        u16::from_le_bytes([cfg[0], cfg[1]]),
+        u16::from_le_bytes([cfg[2], cfg[3]]),
+        cfg[11],
+        cfg[10]
+    );
+    unsafe {
+        ffi::lkpi_pci_add_function(cfg.as_ptr(), u32::from(segment), bus, device, function, host.as_host())
+    };
 }
 
 fn run_pci(handle: PciFunctionHandle) -> ! {
@@ -46,6 +77,10 @@ fn run_pci(handle: PciFunctionHandle) -> ! {
     let cfg = host.config_header();
     init();
     let addr = func.addr;
+    if addr.bus() == 0 {
+        add_peer(addr.segment(), 0, 0x00, 0);
+        add_peer(addr.segment(), 0, 0x1f, 0);
+    }
     let t0 = Instant::now();
     unsafe {
         ffi::lkpi_pci_add_function(
@@ -76,8 +111,16 @@ fn serve(scheme_name: &str, unique: String) -> ! {
             std::thread::sleep(Duration::from_secs(3600));
         }
     }
-    let adapter = adapter::DrmAdapter::new("dri/card0", b"i915", b"Intel Graphics (i915 via LinuxKPI)", unique)
-        .unwrap_or_else(|e| panic!("i915d: opening dri/card0: {e}"));
+    let adapter = match adapter::DrmAdapter::new("dri/card0", b"i915", b"Intel Graphics (i915 via LinuxKPI)", unique) {
+        Ok(a) => a,
+        Err(e) => {
+            // A node can outlive a failed attach; the driver is gone.
+            log::error!("i915d: opening dri/card0: {e}; nothing to serve");
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+    };
 
     user_data! {
         enum Source {

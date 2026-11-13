@@ -519,6 +519,12 @@ lkpi_init(void)
 		lkpi_trace_sysinit = 1;
 	if (lkpi_host_getenv("LKPI_SYSINIT_MAX") != NULL)
 		si_max = strtoul(lkpi_host_getenv("LKPI_SYSINIT_MAX"), NULL, 0);
+	/* drm.debug: a DRM_UT_* bitmask (0x1ff: everything but vblank noise). */
+	if (lkpi_host_getenv("LKPI_DRM_DEBUG") != NULL) {
+		extern unsigned long __drm_debug;
+
+		__drm_debug = strtoul(lkpi_host_getenv("LKPI_DRM_DEBUG"), NULL, 0);
+	}
 	lkpi_thread_init();
 	lkpi_bus_init();
 	lkpi_callout_init();

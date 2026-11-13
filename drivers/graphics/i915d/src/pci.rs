@@ -5,6 +5,7 @@
 use std::ffi::{c_int, c_uint, c_void};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::sync::Mutex;
 
 use pcid_interface::irq_helpers::{pci_try_allocate_interrupt_vector, InterruptMethod, InterruptVector};
@@ -163,6 +164,19 @@ extern "C" fn host_irq_start(
         }
     };
     let arg = SendPtr(arg);
+    // A read with nothing pending returns 0 bytes: wait for the fd to be
+    // readable first, as the other Redox drivers do.
+    let queue = match event::RawEventQueue::new() {
+        Ok(q) => q,
+        Err(err) => {
+            log::error!("i915d: irq event queue: {err}");
+            return -5;
+        }
+    };
+    if let Err(err) = queue.subscribe(irq.as_raw_fd() as usize, 0, event::EventFlags::READ) {
+        log::error!("i915d: subscribing to the irq: {err}");
+        return -5;
+    }
     let spawned = std::thread::Builder::new()
         .name(format!("i915d-irq{idx}"))
         .spawn(move || {
@@ -171,9 +185,12 @@ extern "C" fn host_irq_start(
             loop {
                 match irq.read(&mut buf) {
                     Ok(8) => {}
-                    Ok(n) => {
-                        log::error!("i915d: short irq read ({n} bytes)");
-                        return;
+                    Ok(_) => {
+                        if let Err(err) = queue.next_event() {
+                            log::error!("i915d: irq event queue: {err}");
+                            return;
+                        }
+                        continue;
                     }
                     Err(err) => {
                         log::error!("i915d: irq read: {err}");

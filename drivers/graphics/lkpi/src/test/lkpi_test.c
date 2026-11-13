@@ -22,6 +22,9 @@
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/kthread.h>
+#include <linux/gfp.h>
+#include <linux/mm.h>
+#include <linux/vmalloc.h>
 
 #include "lkpi_host.h"
 #include "../kern/lkpi_kern.h"
@@ -251,6 +254,87 @@ test_dev(void)
 	CHECK(r == -ENOENT, "open of a missing node returned %d", r);
 }
 
+/*
+ * vmap of scattered pages: the host maps them a second time, back to back
+ * (from its holder address space). Writes through either mapping must show
+ * in the other. Four threads at once, allocating and freeing meanwhile:
+ * holder borrows and unmaps racing each other once deadlocked the kernel.
+ */
+#define T_VMAP_PAGES 8
+#define T_VMAP_THREADS 4
+static struct completion t_vmap_done[T_VMAP_THREADS];
+static volatile int t_vmap_bad;
+
+static void
+t_vmap_once(int tag)
+{
+	struct page *pages[T_VMAP_PAGES], *spare;
+	unsigned int i, j;
+	char *va;
+
+	for (i = 0; i < T_VMAP_PAGES; i++) {
+		/* Reverse order and a gap: never contiguous in our address space. */
+		pages[T_VMAP_PAGES - 1 - i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (pages[T_VMAP_PAGES - 1 - i] == NULL) {
+			t_vmap_bad++;
+			return;
+		}
+	}
+	spare = alloc_page(GFP_KERNEL);
+	va = vmap(pages, T_VMAP_PAGES, VM_MAP, PAGE_KERNEL);
+	if (va == NULL) {
+		t_vmap_bad++;
+	} else {
+		for (i = 0; i < T_VMAP_PAGES; i++)
+			memset(va + i * PAGE_SIZE, tag + i, PAGE_SIZE);
+		for (i = 0; i < T_VMAP_PAGES; i++) {
+			unsigned char *p = page_address(pages[i]);
+
+			for (j = 0; j < PAGE_SIZE; j += 512)
+				if (p[j] != (unsigned char)(tag + i))
+					t_vmap_bad++;
+			p[0] = 0x5a;
+			if ((unsigned char)va[i * PAGE_SIZE] != 0x5a)
+				t_vmap_bad++;
+		}
+		vunmap(va);
+	}
+	if (spare != NULL)
+		__free_page(spare);
+	for (i = 0; i < T_VMAP_PAGES; i++)
+		__free_page(pages[i]);
+}
+
+static int
+t_vmap_thread(void *arg)
+{
+	int id = (int)(uintptr_t)arg, k;
+
+	for (k = 0; k < 50; k++)
+		t_vmap_once(id * 16 + k);
+	complete(&t_vmap_done[id]);
+	return 0;
+}
+
+static void
+test_vmap(void)
+{
+	int i;
+
+	t_vmap_bad = 0;
+	t_vmap_once(1);
+	CHECK(t_vmap_bad == 0, "single vmap: %d mismatches", t_vmap_bad);
+	t_vmap_bad = 0;
+	for (i = 0; i < T_VMAP_THREADS; i++) {
+		init_completion(&t_vmap_done[i]);
+		kthread_run(t_vmap_thread, (void *)(uintptr_t)i, "t_vmap%d", i);
+	}
+	for (i = 0; i < T_VMAP_THREADS; i++)
+		CHECK(wait_for_completion_timeout(&t_vmap_done[i], msecs_to_jiffies(30000)) != 0,
+		    "vmap thread %d stuck", i);
+	CHECK(t_vmap_bad == 0, "concurrent vmap: %d mismatches", t_vmap_bad);
+}
+
 #define RUN(t) do { if (verbose) printf("lkpi-test: %s\n", #t); t(); } while (0)
 
 static void
@@ -263,6 +347,7 @@ run_tests(void)
 	t_flag = 0;
 	RUN(test_locks);
 	RUN(test_rcu);
+	RUN(test_vmap);
 	RUN(test_dev);
 	RUN(test_drm);
 }
