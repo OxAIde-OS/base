@@ -22,6 +22,8 @@ use driver_graphics::GraphicsScheme;
 use event::{user_data, EventQueue};
 use pcid_interface::PciFunctionHandle;
 
+const DISABLE_FILE: &str = "/etc/i915d.disable";
+
 fn device_nodes() -> Vec<String> {
     let mut buf = vec![0u8; 16384];
     let n = unsafe { ffi::lkpi_dev_list(buf.as_mut_ptr().cast::<c_char>(), buf.len() as _) } as usize;
@@ -172,6 +174,11 @@ fn main() {
         let name = format!("{}_i915", handle.config().func.name());
         common::setup_logging("graphics", "pci", &name, common::output_level(), common::file_level());
         daemon.ready();
+        // Off switch: leave the GPU alone (vesad keeps the display).
+        if Path::new(DISABLE_FILE).exists() {
+            log::info!("i915d: {DISABLE_FILE} exists; not starting");
+            std::process::exit(0);
+        }
         run_pci(handle)
     });
 }

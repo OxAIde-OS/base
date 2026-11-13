@@ -1,0 +1,11 @@
+# i915d: Linux's i915 (drm-kmod, LinuxKPI backend). Only GPUs tested on real
+# hardware are listed; vesad keeps the display if i915d fails or is disabled.
+# Off switch: create /etc/i915d.disable (in the image, e.g. through the
+# filesystem config, since live images do not keep runtime changes).
+[[drivers]]
+name = "Intel HD Graphics (i915)"
+class = 0x03
+ids = { 0x8086 = [
+    0x0A16, # Haswell ULT GT2 (HD 4400), Surface Pro 3
+] }
+command = ["i915d"]
