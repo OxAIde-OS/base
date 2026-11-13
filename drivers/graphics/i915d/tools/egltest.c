@@ -41,11 +41,13 @@ int main(void) {
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     if (!getdpy) { printf("egltest: no eglGetPlatformDisplayEXT\n"); return 1; }
     EGLDisplay dpy = getdpy(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    double t_dpy = now_ms();
     EGLint major, minor;
     if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &major, &minor)) {
         printf("egltest: eglInitialize failed: %#x\n", eglGetError());
         return 1;
     }
+    double t_init = now_ms();
     printf("egltest: EGL %d.%d, %s\n", major, minor, eglQueryString(dpy, EGL_VENDOR));
     eglBindAPI(EGL_OPENGL_ES_API);
     EGLint cattr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
@@ -56,6 +58,8 @@ int main(void) {
     }
     printf("egltest: GL_RENDERER %s\negltest: GL_VERSION %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
     double t1 = now_ms();
+    printf("egltest: startup: get display %.0f ms, eglInitialize %.0f ms, context + current %.0f ms\n",
+           t_dpy - t0, t_init - t_dpy, t1 - t_init);
 
     GLuint fbo, rb;
     glGenFramebuffers(1, &fbo);
