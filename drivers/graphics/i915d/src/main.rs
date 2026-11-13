@@ -12,6 +12,7 @@
 mod adapter;
 mod drm;
 mod ffi;
+mod gputest;
 mod lid;
 mod pci;
 
@@ -98,6 +99,13 @@ fn run_pci(handle: PciFunctionHandle) -> ! {
         )
     };
     log::info!("i915d: attach took {:?}; device nodes: {:?}", t0.elapsed(), device_nodes());
+    if std::env::args().any(|a| a == "--gpu-test") || std::env::var_os("I915D_GPU_TEST").is_some() {
+        // Gen4-7 (Sandy Bridge, Ivy Bridge, Haswell: 0x01xx, 0x04xx, 0x0Axx,
+        // 0x0Cxx, 0x0Dxx, Valleyview 0x0Fxx) use the older MI_STORE_DWORD layout.
+        let dev = u16::from_le_bytes([cfg[2], cfg[3]]);
+        let gen8_plus = !matches!(dev >> 8, 0x01 | 0x04 | 0x0A | 0x0C | 0x0D | 0x0F);
+        gputest::run(gen8_plus);
+    }
     // The PID keeps the name unique: a scheme stays registered after its
     // daemon dies while clients still hold handles to it, and a restarted
     // i915d could not register the same name ("File exists").
