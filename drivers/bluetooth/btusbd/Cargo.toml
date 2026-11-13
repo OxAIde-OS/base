@@ -1,0 +1,13 @@
+[package]
+name = "btusbd"
+description = "Bluetooth HCI over USB (class E0/01/01) for Redox"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+log.workspace = true
+common = { path = "../../common" }
+xhcid = { path = "../../usb/xhcid" }
+
+[lints]
+workspace = true
