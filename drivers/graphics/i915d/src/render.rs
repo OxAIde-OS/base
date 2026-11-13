@@ -132,13 +132,15 @@ struct Client {
 pub struct RenderScheme {
     clients: HashMap<usize, Client>,
     next: usize,
+    /// O_PATH handles (stat, fpath): no i915 file behind them.
+    paths: std::collections::HashSet<usize>,
 }
 
 const ROOT: usize = 0;
 
 impl RenderScheme {
     pub fn new() -> Self {
-        RenderScheme { clients: HashMap::new(), next: 1 }
+        RenderScheme { clients: HashMap::new(), paths: std::collections::HashSet::new(), next: 1 }
     }
 }
 
@@ -147,12 +149,18 @@ impl SchemeSync for RenderScheme {
         Ok(ROOT)
     }
 
-    fn openat(&mut self, dirfd: usize, path: &str, _flags: usize, _fcntl: u32, _ctx: &CallerCtx) -> Result<OpenResult> {
+    fn openat(&mut self, dirfd: usize, path: &str, flags: usize, _fcntl: u32, _ctx: &CallerCtx) -> Result<OpenResult> {
         if dirfd != ROOT {
             return Err(Error::new(EBADF));
         }
         if path.trim_matches('/') != "renderD128" {
             return Err(Error::new(ENOENT));
+        }
+        if flags & libc::O_PATH as usize != 0 {
+            let id = self.next;
+            self.next += 1;
+            self.paths.insert(id);
+            return Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() });
         }
         let file = DrmFile::open("dri/renderD128").map_err(|e| Error::new((-e).max(1)))?;
         let id = self.next;
@@ -205,6 +213,19 @@ impl SchemeSync for RenderScheme {
         Ok(())
     }
 
+    // A character device (relibc adds st_rdev = makedev(226, 128) for
+    // gpu.*/renderD<N>); the root is a directory.
+    fn fstat(&mut self, id: usize, stat: &mut syscall::Stat, _ctx: &CallerCtx) -> Result<()> {
+        if id == ROOT {
+            stat.st_mode = syscall::flag::MODE_DIR | 0o755;
+        } else if self.clients.contains_key(&id) || self.paths.contains(&id) {
+            stat.st_mode = syscall::flag::MODE_CHR | 0o666;
+        } else {
+            return Err(Error::new(EBADF));
+        }
+        Ok(())
+    }
+
     // relibc routes an fd's DRM ioctls here when its path is /scheme/gpu.*.
     fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
         FpathWriter::with(buf, SCHEME, |w| {
@@ -218,6 +239,7 @@ impl SchemeSync for RenderScheme {
     fn on_close(&mut self, id: usize) {
         // Dropping the DrmFile closes the i915 file (and its mappings).
         self.clients.remove(&id);
+        self.paths.remove(&id);
     }
 }
 
@@ -237,6 +259,13 @@ pub fn spawn() {
             return;
         }
         log::info!("i915d: render node at /scheme/{SCHEME}/renderD128");
+        // Where libdrm and Mesa look for render nodes.
+        let link = std::path::Path::new("/dev/dri/renderD128");
+        let _ = std::fs::create_dir_all("/dev/dri");
+        let _ = std::fs::remove_file(link);
+        if let Err(e) = std::os::unix::fs::symlink(format!("/scheme/{SCHEME}/renderD128"), link) {
+            log::warn!("i915d: {}: {e}", link.display());
+        }
         let _ = scheme_utils::Blocking::new(&socket, 16).process_requests_blocking(scheme);
     });
 }
