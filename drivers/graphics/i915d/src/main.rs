@@ -12,6 +12,7 @@
 mod adapter;
 mod drm;
 mod ffi;
+mod gpu_layouts;
 mod gputest;
 mod lid;
 mod pci;
