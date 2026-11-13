@@ -74,6 +74,16 @@ impl DrmFile {
         }
     }
 
+    /// An already-encoded ioctl command on a raw argument (render-node IPC).
+    pub fn ioctl_raw(&self, cmd: u32, arg: *mut c_void) -> Result<(), Errno> {
+        let r = unsafe { lkpi_dev_ioctl(self.0, cmd, arg) };
+        if r < 0 {
+            Err(r as Errno)
+        } else {
+            Ok(())
+        }
+    }
+
     /// `_IO('d', nr)`.
     pub fn ioctl_none(&self, nr: u32) -> Result<(), Errno> {
         let cmd = (u32::from(b'd') << 8) | nr;
