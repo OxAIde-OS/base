@@ -21,10 +21,13 @@ use syscall::flag::{MapFlags, MunmapFlags};
 use syscall::schemev2::NewFdFlags;
 
 use crate::drm::DrmFile;
+use scheme_utils::FpathWriter;
 
 pub const SCHEME: &str = "gpu.i915";
 
+const NR_VERSION: u32 = 0x00;
 const NR_GEM_CLOSE: u32 = 0x09;
+const NR_GET_CAP: u32 = 0x0c;
 const NR_GETPARAM: u32 = 0x46;
 const NR_GEM_BUSY: u32 = 0x57;
 const NR_GEM_CREATE: u32 = 0x5b;
@@ -32,19 +35,44 @@ const NR_GEM_MMAP_OFFSET: u32 = 0x64;
 const NR_GEM_EXECBUFFER2: u32 = 0x69;
 const NR_GEM_WAIT: u32 = 0x6c;
 
-/// Struct size the client must send for each whitelisted ioctl.
-fn struct_size(nr: u32) -> Option<usize> {
-    Some(match nr {
-        NR_GEM_CLOSE => 8,
-        NR_GETPARAM => 16,
-        NR_GEM_BUSY => 8,
-        NR_GEM_CREATE => 16,
-        NR_GEM_MMAP_OFFSET => 32,
-        NR_GEM_EXECBUFFER2 => 64,
-        NR_GEM_WAIT => 16,
-        _ => return None,
-    })
+#[derive(Clone, Copy)]
+enum Count {
+    Fixed(usize),
+    U32At(usize),
+    U64At(usize),
 }
+
+/// A pointer field: where it is, how many elements of what size it points
+/// to, and the pointer fields inside each element. Must match relibc's
+/// table (src/header/sys_ioctl/redox/gpu.rs, gpu-render-ioctl.patch).
+struct Ptr {
+    at: usize,
+    count: Count,
+    elem: usize,
+    nested: &'static [Ptr],
+}
+
+const EXEC_OBJECT2: &[Ptr] = &[Ptr { at: 8, count: Count::U32At(4), elem: 32, nested: &[] }];
+
+const LAYOUTS: &[(u32, usize, &[Ptr])] = &[
+    (
+        NR_VERSION,
+        64,
+        &[
+            Ptr { at: 24, count: Count::U64At(16), elem: 1, nested: &[] },
+            Ptr { at: 40, count: Count::U64At(32), elem: 1, nested: &[] },
+            Ptr { at: 56, count: Count::U64At(48), elem: 1, nested: &[] },
+        ],
+    ),
+    (NR_GEM_CLOSE, 8, &[]),
+    (NR_GET_CAP, 16, &[]),
+    (NR_GETPARAM, 16, &[Ptr { at: 8, count: Count::Fixed(1), elem: 4, nested: &[] }]),
+    (NR_GEM_BUSY, 8, &[]),
+    (NR_GEM_CREATE, 16, &[]),
+    (NR_GEM_MMAP_OFFSET, 32, &[]),
+    (NR_GEM_EXECBUFFER2, 64, &[Ptr { at: 0, count: Count::U32At(8), elem: 56, nested: EXEC_OBJECT2 }]),
+    (NR_GEM_WAIT, 16, &[]),
+];
 
 fn rd_u32(p: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(p[at..at + 4].try_into().unwrap())
@@ -60,25 +88,6 @@ fn wr_u64(p: &mut [u8], at: usize, v: u64) {
 struct Fixups(Vec<(usize, u64)>);
 
 impl Fixups {
-    /// Turn the offset at `field` into an address, checking that `count`
-    /// elements of `elem` bytes fit in the payload. Returns the array's
-    /// payload offset (None for NULL).
-    fn fix(&mut self, p: &mut [u8], field: usize, elem: usize, count: usize) -> Result<Option<usize>> {
-        let off = rd_u64(p, field);
-        if off == 0 {
-            return Ok(None);
-        }
-        let off_us = usize::try_from(off).map_err(|_| Error::new(EINVAL))?;
-        let end = elem.checked_mul(count).and_then(|n| n.checked_add(off_us)).ok_or(Error::new(EINVAL))?;
-        if off_us < 8 || end > p.len() {
-            return Err(Error::new(EINVAL));
-        }
-        let base = p.as_ptr() as u64;
-        wr_u64(p, field, base + off);
-        self.0.push((field, off));
-        Ok(Some(off_us))
-    }
-
     fn restore(self, p: &mut [u8]) {
         for (field, off) in self.0.into_iter().rev() {
             wr_u64(p, field, off);
@@ -86,33 +95,31 @@ impl Fixups {
     }
 }
 
-fn marshal(nr: u32, p: &mut [u8], fx: &mut Fixups) -> Result<()> {
-    match nr {
-        NR_GETPARAM => {
-            // { s32 param; s32 pad; int *value }
-            fx.fix(p, 8, 4, 1)?;
+/// Turn the payload offsets in the pointer fields of the struct (or element)
+/// at `base` into addresses, recursively, checking every array fits.
+fn marshal(p: &mut [u8], base: usize, ptrs: &[Ptr], fx: &mut Fixups) -> Result<()> {
+    for ptr in ptrs {
+        let field = base + ptr.at;
+        let off = rd_u64(p, field);
+        if off == 0 {
+            continue;
         }
-        NR_GEM_MMAP_OFFSET => {
-            if rd_u64(p, 24) != 0 {
-                return Err(Error::new(EINVAL)); // extensions not supported yet
-            }
+        let count = match ptr.count {
+            Count::Fixed(n) => n,
+            Count::U32At(at) => rd_u32(p, base + at) as usize,
+            Count::U64At(at) => usize::try_from(rd_u64(p, base + at)).map_err(|_| Error::new(EINVAL))?,
+        };
+        let off_us = usize::try_from(off).map_err(|_| Error::new(EINVAL))?;
+        let end = ptr.elem.checked_mul(count).and_then(|n| n.checked_add(off_us)).ok_or(Error::new(EINVAL))?;
+        if off_us < 8 || end > p.len() {
+            return Err(Error::new(EINVAL));
         }
-        NR_GEM_EXECBUFFER2 => {
-            // buffers_ptr @0 (exec_object2[56] x buffer_count @8),
-            // cliprects_ptr @32 (unused; extensions not supported yet)
-            if rd_u64(p, 32) != 0 {
-                return Err(Error::new(EINVAL));
-            }
-            let count = rd_u32(p, 8) as usize;
-            if let Some(objs) = fx.fix(p, 0, 56, count)? {
-                for i in 0..count {
-                    let obj = objs + i * 56;
-                    let relocs = rd_u32(p, obj + 4) as usize;
-                    fx.fix(p, obj + 8, 32, relocs)?;
-                }
-            }
+        let addr = p.as_ptr() as u64 + off;
+        wr_u64(p, field, addr);
+        fx.0.push((field, off));
+        for i in 0..count {
+            marshal(p, off_us + i * ptr.elem, ptr.nested, fx)?;
         }
-        _ => {}
     }
     Ok(())
 }
@@ -161,12 +168,16 @@ impl SchemeSync for RenderScheme {
         if (cmd >> 8) & 0xff != u32::from(b'd') {
             return Err(Error::new(ENOTTY));
         }
-        let size = struct_size(nr).ok_or(Error::new(ENOTTY))?;
+        let &(_, size, ptrs) = LAYOUTS.iter().find(|l| l.0 == nr).ok_or(Error::new(ENOTTY))?;
         if ((cmd >> 16) & 0x3fff) as usize != size || payload.len() < size {
             return Err(Error::new(EINVAL));
         }
+        // Extension chains are not marshalled yet.
+        if (nr == NR_GEM_MMAP_OFFSET && rd_u64(payload, 24) != 0) || (nr == NR_GEM_EXECBUFFER2 && rd_u64(payload, 32) != 0) {
+            return Err(Error::new(EINVAL));
+        }
         let mut fx = Fixups(Vec::new());
-        let r = marshal(nr, payload, &mut fx).and_then(|()| {
+        let r = marshal(payload, 0, ptrs, &mut fx).and_then(|()| {
             client
                 .file
                 .ioctl_raw(cmd, payload.as_mut_ptr().cast())
@@ -192,6 +203,16 @@ impl SchemeSync for RenderScheme {
             client.file.munmap(va);
         }
         Ok(())
+    }
+
+    // relibc routes an fd's DRM ioctls here when its path is /scheme/gpu.*.
+    fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+        FpathWriter::with(buf, SCHEME, |w| {
+            if id != 0 {
+                w.push_str("renderD128");
+            }
+            Ok(())
+        })
     }
 
     fn on_close(&mut self, id: usize) {
