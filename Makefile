@@ -40,6 +40,13 @@ ifeq ($(TARGET),aarch64-unknown-redox)
 	INITFS_BINS += bcm2835-sdhcid
 endif
 
+# i915d links drivers/graphics/lkpi/out/liblkpi.a, built for x86_64 by
+# drivers/graphics/lkpi/build.sh (run fetch-vendor.sh, check.sh, build.sh
+# before cooking base).
+ifeq ($(TARGET),x86_64-unknown-redox)
+    DRIVERS_BINS += i915d
+endif
+
 # For testing/benchmarking only
 # BASE_BINS += drawbench
 
