@@ -602,15 +602,33 @@ impl SchemeSync for InputScheme<'_> {
     }
 
     fn on_close(&mut self, id: usize) {
-        if let Handle::Consumer { vt, .. } = self.handles.remove(id).unwrap() {
-            self.vts.remove(&vt);
-            if self.active_vt == Some(vt) {
-                if let Some(&new_vt) = self.vts.last() {
-                    self.switch_vt(new_vt);
-                } else {
-                    self.active_vt = None;
+        match self.handles.remove(id).unwrap() {
+            Handle::Consumer { vt, .. } => {
+                self.vts.remove(&vt);
+                if self.active_vt == Some(vt) {
+                    if let Some(&new_vt) = self.vts.last() {
+                        self.switch_vt(new_vt);
+                    } else {
+                        self.active_vt = None;
+                    }
                 }
             }
+            Handle::Display { device, .. } => {
+                // The active display's driver went away (it died or was
+                // restarted): forget it, so the next display that registers
+                // takes over the VTs instead of them staying on a dead scheme.
+                let was_active = match &self.active_display {
+                    ActiveDisplay::Early { id: active, .. } | ActiveDisplay::Regular { id: active, .. } => {
+                        *active == id
+                    }
+                    ActiveDisplay::Unknown => false,
+                };
+                if was_active {
+                    log::warn!("inputd: active display {device} closed");
+                    self.active_display = ActiveDisplay::Unknown;
+                }
+            }
+            _ => {}
         }
     }
 }
