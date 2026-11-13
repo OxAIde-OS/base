@@ -147,8 +147,41 @@ fn marshal(p: &mut [u8], base: usize, ptrs: &[Ptr], fx: &mut Fixups) -> Result<(
 }
 
 struct Client {
-    file: DrmFile,
+    /// The client's i915 file, opened on its first ioctl that needs one:
+    /// device probing (libdrm, Mesa's loader) opens the node many times
+    /// just to ask VERSION/GETPARAM, and an i915 file costs ~40 ms.
+    file: Option<DrmFile>,
     maps: HashMap<u64, *mut u8>,
+    /// Per ioctl nr: (calls, errors, time in the driver); logged on close.
+    stats: HashMap<u32, (u32, u32, std::time::Duration)>,
+    opened: std::time::Instant,
+}
+
+impl Client {
+    fn file(&mut self) -> Result<&DrmFile> {
+        if self.file.is_none() {
+            self.file = Some(DrmFile::open("dri/renderD128").map_err(|e| errno(-e))?);
+        }
+        Ok(self.file.as_ref().unwrap())
+    }
+
+    fn log_stats(&self, id: usize) {
+        let mut v: Vec<_> = self.stats.iter().collect();
+        v.sort_by(|a, b| b.1 .2.cmp(&a.1 .2));
+        let calls: u32 = v.iter().map(|(_, s)| s.0).sum();
+        let busy: std::time::Duration = v.iter().map(|(_, s)| s.2).sum();
+        let top: Vec<String> = v
+            .iter()
+            .take(8)
+            .map(|(nr, (n, e, t))| format!("{nr:#04x}x{n}{} {:.1}ms", if *e > 0 { format!("({e}err)") } else { String::new() }, t.as_secs_f64() * 1e3))
+            .collect();
+        log::info!(
+            "i915d: render client {id} closed after {:.2}s: {calls} ioctls, {:.1}ms in the driver; {}",
+            self.opened.elapsed().as_secs_f64(),
+            busy.as_secs_f64() * 1e3,
+            top.join(", ")
+        );
+    }
 }
 
 pub struct RenderScheme {
@@ -156,13 +189,21 @@ pub struct RenderScheme {
     next: usize,
     /// O_PATH handles (stat, fpath): no i915 file behind them.
     paths: std::collections::HashSet<usize>,
+    /// Shared i915 file for read-only device queries (VERSION, GET_CAP,
+    /// GETPARAM) from clients that have not opened their own yet.
+    probe: Option<DrmFile>,
+}
+
+/// Device queries that need no per-client state.
+fn is_device_query(nr: u32) -> bool {
+    matches!(nr, 0x00 | 0x0c | 0x46)
 }
 
 const ROOT: usize = 0;
 
 impl RenderScheme {
     pub fn new() -> Self {
-        RenderScheme { clients: HashMap::new(), paths: std::collections::HashSet::new(), next: 1 }
+        RenderScheme { clients: HashMap::new(), paths: std::collections::HashSet::new(), probe: None, next: 1 }
     }
 }
 
@@ -184,15 +225,14 @@ impl SchemeSync for RenderScheme {
             self.paths.insert(id);
             return Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() });
         }
-        let file = DrmFile::open("dri/renderD128").map_err(|e| errno(-e))?;
         let id = self.next;
         self.next += 1;
-        self.clients.insert(id, Client { file, maps: HashMap::new() });
+        self.clients.insert(id, Client { file: None, maps: HashMap::new(), stats: HashMap::new(), opened: std::time::Instant::now() });
         Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
     }
 
     fn call(&mut self, id: usize, payload: &mut [u8], metadata: &[u64], _ctx: &CallerCtx) -> Result<usize> {
-        let client = self.clients.get(&id).ok_or(Error::new(EBADF))?;
+        let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
         let cmd = *metadata.first().ok_or(Error::new(EINVAL))? as u32;
         let nr = cmd & 0xff;
         if (cmd >> 8) & 0xff != u32::from(b'd') {
@@ -210,12 +250,22 @@ impl SchemeSync for RenderScheme {
             return Err(Error::new(EINVAL));
         }
         let mut fx = Fixups(Vec::new());
+        let t0 = std::time::Instant::now();
         let r = marshal(payload, 0, layout.ptrs, &mut fx).and_then(|()| {
-            client
-                .file
-                .ioctl_raw(cmd, payload.as_mut_ptr().cast())
-                .map_err(|e| errno(-e))
+            let file = if client.file.is_none() && is_device_query(nr) {
+                if self.probe.is_none() {
+                    self.probe = Some(DrmFile::open("dri/renderD128").map_err(|e| errno(-e))?);
+                }
+                self.probe.as_ref().unwrap()
+            } else {
+                client.file()?
+            };
+            file.ioctl_raw(cmd, payload.as_mut_ptr().cast()).map_err(|e| errno(-e))
         });
+        let st = client.stats.entry(nr).or_default();
+        st.0 += 1;
+        st.1 += u32::from(r.is_err());
+        st.2 += t0.elapsed();
         fx.restore(payload);
         r.map(|()| payload.len())
     }
@@ -225,15 +275,15 @@ impl SchemeSync for RenderScheme {
         if let Some(va) = client.maps.get(&offset) {
             return Ok(*va as usize);
         }
-        let va = client.file.mmap(offset, size).map_err(|e| errno(-e))?;
+        let va = client.file()?.mmap(offset, size).map_err(|e| errno(-e))?;
         client.maps.insert(offset, va);
         Ok(va as usize)
     }
 
     fn munmap(&mut self, id: usize, offset: u64, _size: usize, _flags: MunmapFlags, _ctx: &CallerCtx) -> Result<()> {
         let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
-        if let Some(va) = client.maps.remove(&offset) {
-            client.file.munmap(va);
+        if let (Some(va), Some(file)) = (client.maps.remove(&offset), client.file.as_ref()) {
+            file.munmap(va);
         }
         Ok(())
     }
@@ -263,7 +313,9 @@ impl SchemeSync for RenderScheme {
 
     fn on_close(&mut self, id: usize) {
         // Dropping the DrmFile closes the i915 file (and its mappings).
-        self.clients.remove(&id);
+        if let Some(c) = self.clients.remove(&id) {
+            c.log_stats(id);
+        }
         self.paths.remove(&id);
     }
 }
