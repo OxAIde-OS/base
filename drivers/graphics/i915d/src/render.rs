@@ -25,54 +25,12 @@ use scheme_utils::FpathWriter;
 
 pub const SCHEME: &str = "gpu.i915";
 
-const NR_VERSION: u32 = 0x00;
-const NR_GEM_CLOSE: u32 = 0x09;
-const NR_GET_CAP: u32 = 0x0c;
-const NR_GETPARAM: u32 = 0x46;
-const NR_GEM_BUSY: u32 = 0x57;
 const NR_GEM_CREATE: u32 = 0x5b;
 const NR_GEM_MMAP_OFFSET: u32 = 0x64;
 const NR_GEM_EXECBUFFER2: u32 = 0x69;
 const NR_GEM_WAIT: u32 = 0x6c;
 
-#[derive(Clone, Copy)]
-enum Count {
-    Fixed(usize),
-    U32At(usize),
-    U64At(usize),
-}
-
-/// A pointer field: where it is, how many elements of what size it points
-/// to, and the pointer fields inside each element. Must match relibc's
-/// table (src/header/sys_ioctl/redox/gpu.rs, gpu-render-ioctl.patch).
-struct Ptr {
-    at: usize,
-    count: Count,
-    elem: usize,
-    nested: &'static [Ptr],
-}
-
-const EXEC_OBJECT2: &[Ptr] = &[Ptr { at: 8, count: Count::U32At(4), elem: 32, nested: &[] }];
-
-const LAYOUTS: &[(u32, usize, &[Ptr])] = &[
-    (
-        NR_VERSION,
-        64,
-        &[
-            Ptr { at: 24, count: Count::U64At(16), elem: 1, nested: &[] },
-            Ptr { at: 40, count: Count::U64At(32), elem: 1, nested: &[] },
-            Ptr { at: 56, count: Count::U64At(48), elem: 1, nested: &[] },
-        ],
-    ),
-    (NR_GEM_CLOSE, 8, &[]),
-    (NR_GET_CAP, 16, &[]),
-    (NR_GETPARAM, 16, &[Ptr { at: 8, count: Count::Fixed(1), elem: 4, nested: &[] }]),
-    (NR_GEM_BUSY, 8, &[]),
-    (NR_GEM_CREATE, 16, &[]),
-    (NR_GEM_MMAP_OFFSET, 32, &[]),
-    (NR_GEM_EXECBUFFER2, 64, &[Ptr { at: 0, count: Count::U32At(8), elem: 56, nested: EXEC_OBJECT2 }]),
-    (NR_GEM_WAIT, 16, &[]),
-];
+use crate::gpu_layouts::{self, Count, Ptr, MAX_ARRAY, MAX_CHAIN};
 
 fn rd_u32(p: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(p[at..at + 4].try_into().unwrap())
@@ -84,6 +42,33 @@ fn wr_u64(p: &mut [u8], at: usize, v: u64) {
     p[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+/// A driver errno (FreeBSD numbering, through LinuxKPI) as the Linux/Redox
+/// number userspace checks: drmIoctl retries on EINTR/EAGAIN, Mesa waits
+/// look for ETIME.
+fn errno(bsd: i32) -> Error {
+    let linux = match bsd {
+        11 => 35,                    // EDEADLK
+        35 => 11,                    // EAGAIN
+        36 => 115,                   // EINPROGRESS
+        37 => 114,                   // EALREADY
+        45 => 95,                    // EOPNOTSUPP (and Linux ENOTSUPP)
+        55 => 105,                   // ENOBUFS
+        60 => 62,                    // ETIMEDOUT: LinuxKPI's ETIME, what i915 waits return
+        62 => 40,                    // ELOOP
+        63 => 36,                    // ENAMETOOLONG
+        64 => 112,                   // EHOSTDOWN
+        66 => 39,                    // ENOTEMPTY
+        70 => 116,                   // ESTALE
+        78 => 38,                    // ENOSYS
+        85 => 125,                   // ECANCELED
+        86 => 84,                    // EILSEQ
+        512..=516 => 4,              // ERESTART*: EINTR
+        e if e > 0 => e,
+        _ => 5,                      // EIO
+    };
+    Error::new(linux)
+}
+
 /// Pointer fields rewritten for one call: (field position, original offset).
 struct Fixups(Vec<(usize, u64)>);
 
@@ -93,6 +78,23 @@ impl Fixups {
             wr_u64(p, field, off);
         }
     }
+}
+
+/// Point the field at `field` (a payload offset) at `off..off + len` of the
+/// payload, after checking it fits.
+fn fix(p: &mut [u8], field: usize, off: u64, len: usize, fx: &mut Fixups) -> Result<usize> {
+    let off_us = usize::try_from(off).map_err(|_| Error::new(EINVAL))?;
+    if len > MAX_ARRAY {
+        return Err(Error::new(EINVAL));
+    }
+    let end = off_us.checked_add(len).ok_or(Error::new(EINVAL))?;
+    if off_us < 8 || end > p.len() {
+        return Err(Error::new(EINVAL));
+    }
+    let addr = p.as_ptr() as u64 + off;
+    wr_u64(p, field, addr);
+    fx.0.push((field, off));
+    Ok(off_us)
 }
 
 /// Turn the payload offsets in the pointer fields of the struct (or element)
@@ -108,15 +110,35 @@ fn marshal(p: &mut [u8], base: usize, ptrs: &[Ptr], fx: &mut Fixups) -> Result<(
             Count::Fixed(n) => n,
             Count::U32At(at) => rd_u32(p, base + at) as usize,
             Count::U64At(at) => usize::try_from(rd_u64(p, base + at)).map_err(|_| Error::new(EINVAL))?,
+            Count::Chain(exts) => {
+                // next_extension at 0, name at 8 of each node.
+                let (mut field, mut off) = (field, off);
+                for n in 0.. {
+                    if n == MAX_CHAIN {
+                        return Err(Error::new(EINVAL));
+                    }
+                    let hdr = fix(p, field, off, 16, fx)?;
+                    let name = rd_u32(p, hdr + 8);
+                    let ext = exts.iter().find(|e| e.name == name).ok_or(Error::new(EINVAL))?;
+                    if hdr + ext.size > p.len() {
+                        return Err(Error::new(EINVAL));
+                    }
+                    marshal(p, hdr, ext.nested, fx)?;
+                    let next = rd_u64(p, hdr);
+                    if next == 0 {
+                        break;
+                    }
+                    (field, off) = (hdr, next);
+                }
+                continue;
+            }
         };
-        let off_us = usize::try_from(off).map_err(|_| Error::new(EINVAL))?;
-        let end = ptr.elem.checked_mul(count).and_then(|n| n.checked_add(off_us)).ok_or(Error::new(EINVAL))?;
-        if off_us < 8 || end > p.len() {
-            return Err(Error::new(EINVAL));
+        // A zero count leaves the field alone: it may be an immediate.
+        if count == 0 {
+            continue;
         }
-        let addr = p.as_ptr() as u64 + off;
-        wr_u64(p, field, addr);
-        fx.0.push((field, off));
+        let len = ptr.elem.checked_mul(count).ok_or(Error::new(EINVAL))?;
+        let off_us = fix(p, field, off, len, fx)?;
         for i in 0..count {
             marshal(p, off_us + i * ptr.elem, ptr.nested, fx)?;
         }
@@ -162,7 +184,7 @@ impl SchemeSync for RenderScheme {
             self.paths.insert(id);
             return Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() });
         }
-        let file = DrmFile::open("dri/renderD128").map_err(|e| Error::new((-e).max(1)))?;
+        let file = DrmFile::open("dri/renderD128").map_err(|e| errno(-e))?;
         let id = self.next;
         self.next += 1;
         self.clients.insert(id, Client { file, maps: HashMap::new() });
@@ -176,20 +198,23 @@ impl SchemeSync for RenderScheme {
         if (cmd >> 8) & 0xff != u32::from(b'd') {
             return Err(Error::new(ENOTTY));
         }
-        let &(_, size, ptrs) = LAYOUTS.iter().find(|l| l.0 == nr).ok_or(Error::new(ENOTTY))?;
-        if ((cmd >> 16) & 0x3fff) as usize != size || payload.len() < size {
+        let size = ((cmd >> 16) & 0x3fff) as usize;
+        let layout = gpu_layouts::layout(nr as u8, size).ok_or(Error::new(ENOTTY))?;
+        if payload.len() < size {
             return Err(Error::new(EINVAL));
         }
-        // Extension chains are not marshalled yet.
-        if (nr == NR_GEM_MMAP_OFFSET && rd_u64(payload, 24) != 0) || (nr == NR_GEM_EXECBUFFER2 && rd_u64(payload, 32) != 0) {
+        if gpu_layouts::MUST_BE_ZERO.iter().any(|&(n, sz, at)| n as u32 == nr && sz == size && rd_u64(payload, at) != 0) {
+            return Err(Error::new(EINVAL));
+        }
+        if nr == NR_GEM_EXECBUFFER2 && rd_u64(payload, 40) & gpu_layouts::EXECBUF_UNSUPPORTED_FLAGS != 0 {
             return Err(Error::new(EINVAL));
         }
         let mut fx = Fixups(Vec::new());
-        let r = marshal(payload, 0, ptrs, &mut fx).and_then(|()| {
+        let r = marshal(payload, 0, layout.ptrs, &mut fx).and_then(|()| {
             client
                 .file
                 .ioctl_raw(cmd, payload.as_mut_ptr().cast())
-                .map_err(|e| Error::new((-e).max(1)))
+                .map_err(|e| errno(-e))
         });
         fx.restore(payload);
         r.map(|()| payload.len())
@@ -200,7 +225,7 @@ impl SchemeSync for RenderScheme {
         if let Some(va) = client.maps.get(&offset) {
             return Ok(*va as usize);
         }
-        let va = client.file.mmap(offset, size).map_err(|e| Error::new((-e).max(1)))?;
+        let va = client.file.mmap(offset, size).map_err(|e| errno(-e))?;
         client.maps.insert(offset, va);
         Ok(va as usize)
     }
@@ -266,7 +291,15 @@ pub fn spawn() {
         if let Err(e) = std::os::unix::fs::symlink(format!("/scheme/{SCHEME}/renderD128"), link) {
             log::warn!("i915d: {}: {e}", link.display());
         }
-        let _ = scheme_utils::Blocking::new(&socket, 16).process_requests_blocking(scheme);
+        // Not process_requests_blocking: a signal (LinuxKPI wakes threads
+        // with them) interrupts the read and that helper panics on EINTR.
+        let mut blocking = scheme_utils::Blocking::new(&socket, 16);
+        loop {
+            if let Err(e) = blocking.process_requests_nonblocking(&mut scheme) {
+                log::error!("i915d: render scheme: {e}");
+                return;
+            }
+        }
     });
 }
 
