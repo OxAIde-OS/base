@@ -20,7 +20,87 @@ fn parse_hex(s: &str) -> Option<u64> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
 }
 
+/// `pciprobe --ec-burst`: does the EC (ports 0x62/0x66) start raising SCIs
+/// after a Burst Enable/Disable pair? Linux's first EC command after a cold
+/// boot is BE_EC (0x82), and Linux finds the EC raising GPE 0x38 while
+/// Redox, which never sends it, finds it silent (EC byte 0x04 0x19, not 0x71).
+fn ec_burst_test() {
+    use common::io::{Io, Pio};
+    use std::time::{Duration, Instant};
+    common::init();
+    common::acquire_port_io_rights().expect("pciprobe: no I/O port rights");
+    let sc = Pio::<u8>::new(0x66);
+    let data = Pio::<u8>::new(0x62);
+    // GPE0 block at 0x1880 (FADT): status byte 7, bit 0 = GPE 0x38 (EC SCI).
+    let gpe_sts = Pio::<u8>::new(0x1887);
+    let wait = |mask: u8, want: u8, what: &str| -> bool {
+        let t0 = Instant::now();
+        while sc.read() & mask != want {
+            if t0.elapsed() > Duration::from_millis(500) {
+                println!("  timeout waiting for {what} (EC_SC {:#04x})", sc.read());
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        true
+    };
+    let ibf_clear = || wait(0x02, 0x00, "IBF clear");
+    let obf_set = || wait(0x01, 0x01, "OBF set");
+    let mut gpe = gpe_sts;
+    let mut rd_ec = |addr: u8| -> Option<u8> {
+        if !ibf_clear() {
+            return None;
+        }
+        Pio::<u8>::new(0x66).write(0x80);
+        if !ibf_clear() {
+            return None;
+        }
+        Pio::<u8>::new(0x62).write(addr);
+        if !obf_set() {
+            return None;
+        }
+        Some(data.read())
+    };
+    let report = |label: &str, rd: &mut dyn FnMut(u8) -> Option<u8>, gpe: &mut Pio<u8>| {
+        // Clear the EC's GPE status, do one read, see whether it latched again.
+        gpe.write(0x01);
+        let before = gpe.read();
+        let b04 = rd(0x04);
+        let b09 = rd(0x09);
+        let after = gpe.read();
+        println!(
+            "{label}: EC_SC {:#04x}, byte 0x04 {:02x?}, 0x09 {:02x?}; GPE0 byte 7 {:#04x} -> after reads {:#04x} ({})",
+            sc.read(),
+            b04,
+            b09,
+            before,
+            after,
+            if after & 1 != 0 { "EC raised its SCI" } else { "no SCI" }
+        );
+    };
+    report("before burst", &mut rd_ec, &mut gpe);
+    // Burst Enable: the EC answers 0x90 in the data port.
+    if ibf_clear() {
+        Pio::<u8>::new(0x66).write(0x82);
+        if obf_set() {
+            println!("BE_EC ack {:#04x} (0x90 expected), EC_SC {:#04x}", data.read(), sc.read());
+        }
+        // Burst Disable.
+        if ibf_clear() {
+            Pio::<u8>::new(0x66).write(0x83);
+            ibf_clear();
+            println!("BD_EC sent, EC_SC {:#04x}", sc.read());
+        }
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    report("after burst ", &mut rd_ec, &mut gpe);
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--ec-burst") {
+        ec_burst_test();
+        return;
+    }
     let mut args = std::env::args().skip(1);
     let first = std::env::args().nth(1);
     if first.as_deref() == Some("--inw") || first.as_deref() == Some("--outb") {
