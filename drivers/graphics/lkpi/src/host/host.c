@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -263,8 +264,29 @@ lkpi_host_sleep_ns(long long ns)
 	ts.tv_sec = ns / 1000000000LL;
 	ts.tv_nsec = ns % 1000000000LL;
 	block_enter(NULL, 3);	/* shows up in the dump: polling loops sleep here */
-	while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
-		;
+	{
+		unsigned long eintr = 0;
+
+		while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+			/*
+			 * A signal that stays pending turns this into a spin (one
+			 * candidate for the "nanosleep never returned" hang on the
+			 * SP3, A2). Say so once, with the pending set.
+			 */
+			if (++eintr == 10000) {
+				sigset_t pend;
+				char sigs[128] = "";
+				int n = 0;
+
+				sigpending(&pend);
+				for (int sig = 1; sig < 32 && n < (int)sizeof(sigs) - 4; sig++)
+					if (sigismember(&pend, sig))
+						n += snprintf(sigs + n, sizeof(sigs) - n, " %d", sig);
+				fprintf(stderr, "lkpi: nanosleep returned EINTR 10000 times in a row; pending:%s\n",
+				    sigs[0] ? sigs : " none");
+			}
+		}
+	}
 	block_leave();
 }
 
