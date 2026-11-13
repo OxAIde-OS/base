@@ -1750,6 +1750,25 @@ pub fn start_irq_reactor<const N: usize>(hci: &Arc<Xhci<N>>, irq_file: Option<In
     }));
 }
 
+/// Log every root port's PORTSC 15 s and 60 s after start: a device that
+/// powers up late (the SP3's Bluetooth controller on port 6 appears only
+/// after the Wi-Fi firmware loads) shows whether it connected at all.
+pub fn start_port_snapshots<const N: usize>(hci: &Arc<Xhci<N>>) {
+    let hci = Arc::clone(hci);
+    let _ = thread::Builder::new().name("xhcid-portsnap".into()).spawn(move || {
+        for secs in [15u64, 45] {
+            thread::sleep(std::time::Duration::from_secs(secs));
+            let ports = hci.ports.lock().unwrap();
+            let line: Vec<String> = ports
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("{}:{:08x}", i + 1, p.read()))
+                .collect();
+            info!("PORTSC snapshot: {}", line.join(" "));
+        }
+    });
+}
+
 pub fn start_device_enumerator<const N: usize>(hci: &Arc<Xhci<N>>) {
     let hci_clone = Arc::clone(&hci);
 

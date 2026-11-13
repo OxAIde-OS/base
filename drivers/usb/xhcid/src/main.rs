@@ -133,6 +133,7 @@ fn daemon_with_context_size<const N: usize>(
 
     xhci::start_irq_reactor(&hci, irq_file);
     xhci::start_device_enumerator(&hci);
+    xhci::start_port_snapshots(&hci);
 
     hci.poll();
 
