@@ -207,6 +207,12 @@ fn watch_lid(reg: usize) -> ! {
                 });
                 match r {
                     Ok(msg) => println!("backlight: {msg}"),
+                    // ENOLCK: a GPU driver (i915d) owns the device, and it
+                    // turns the backlight off on lid close itself.
+                    Err(err) if err.contains("os error 37") => {
+                        println!("backlight: the GPU's driver owns the backlight and handles the lid; exiting");
+                        std::process::exit(0);
+                    }
                     Err(err) => eprintln!("backlight: {err}"),
                 }
             }
