@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult, Socket};
-use syscall::error::{Error, Result, EBADF, EINVAL, ENOENT, ENOTTY};
+use syscall::error::{Error, Result, EBADF, EINVAL, ENODEV, ENOENT, ENOTTY};
 use syscall::flag::{MapFlags, MunmapFlags};
 use syscall::schemev2::NewFdFlags;
 
@@ -192,6 +192,9 @@ pub struct RenderScheme {
     /// Exported buffers and fences: handle -> the driver-created fd (a
     /// dma-buf, sync_file or syncobj fd in the LinuxKPI fd table).
     exports: HashMap<usize, Export>,
+    /// The scheme's own i915 file for mapping exported dma-bufs: each is
+    /// imported there once (PRIME_FD_TO_HANDLE) and mapped like any object.
+    mapper: Option<DrmFile>,
     /// Shared i915 file for read-only device queries (VERSION, GET_CAP,
     /// GETPARAM) from clients that have not opened their own yet.
     probe: Option<DrmFile>,
@@ -200,6 +203,10 @@ pub struct RenderScheme {
 struct Export {
     driver_fd: i32,
     what: &'static str,
+    /// For CPU mappings of a dma-buf: its GEM handle in the scheme's own
+    /// i915 file (`mapper`), and the mappings handed out, by offset.
+    gem: Option<u32>,
+    maps: HashMap<u64, *mut u8>,
 }
 
 const NR_PRIME_HANDLE_TO_FD: u32 = 0x2d;
@@ -231,7 +238,49 @@ const ROOT: usize = 0;
 
 impl RenderScheme {
     pub fn new() -> Self {
-        RenderScheme { clients: HashMap::new(), paths: std::collections::HashSet::new(), probe: None, exports: HashMap::new(), next: 1 }
+        RenderScheme { clients: HashMap::new(), paths: std::collections::HashSet::new(), probe: None, mapper: None, exports: HashMap::new(), next: 1 }
+    }
+}
+
+const GEM_CLOSE: u32 = 0x4008_6409;
+const PRIME_FD_TO_HANDLE: u32 = 0xc00c_642e;
+const I915_GEM_MMAP_OFFSET: u32 = 0xc020_6464;
+const I915_MMAP_OFFSET_WB: u64 = 2;
+
+impl RenderScheme {
+    /// mmap of an exported dma-buf fd: the same pages as the object's own
+    /// mappings (write-back), so a CPU writer and the GPU share memory.
+    fn map_export(&mut self, id: usize, offset: u64, size: usize) -> Result<usize> {
+        if self.mapper.is_none() {
+            self.mapper = Some(DrmFile::open("dri/renderD128").map_err(|e| errno(-e))?);
+        }
+        let file = self.mapper.as_ref().unwrap();
+        let e = self.exports.get_mut(&id).ok_or(Error::new(EBADF))?;
+        if e.what != "dmabuf" {
+            return Err(Error::new(ENODEV));
+        }
+        if let Some(va) = e.maps.get(&offset) {
+            return Ok(*va as usize);
+        }
+        let handle = match e.gem {
+            Some(h) => h,
+            None => {
+                let mut prime = [0u8; 12];
+                prime[8..12].copy_from_slice(&e.driver_fd.to_ne_bytes());
+                file.ioctl_raw(PRIME_FD_TO_HANDLE, prime.as_mut_ptr().cast()).map_err(|e| errno(-e))?;
+                let h = u32::from_ne_bytes(prime[..4].try_into().unwrap());
+                e.gem = Some(h);
+                h
+            }
+        };
+        let mut mo = [0u8; 32];
+        mo[..4].copy_from_slice(&handle.to_ne_bytes());
+        mo[16..24].copy_from_slice(&I915_MMAP_OFFSET_WB.to_ne_bytes());
+        file.ioctl_raw(I915_GEM_MMAP_OFFSET, mo.as_mut_ptr().cast()).map_err(|e| errno(-e))?;
+        let fake = u64::from_ne_bytes(mo[8..16].try_into().unwrap());
+        let va = file.mmap(fake + offset, size).map_err(|e| errno(-e))?;
+        e.maps.insert(offset, va);
+        Ok(va as usize)
     }
 }
 
@@ -333,7 +382,7 @@ impl SchemeSync for RenderScheme {
         let driver_fd = i32::from_ne_bytes(arg[8..12].try_into().unwrap());
         let id = self.next;
         self.next += 1;
-        self.exports.insert(id, Export { driver_fd, what });
+        self.exports.insert(id, Export { driver_fd, what, gem: None, maps: HashMap::new() });
         Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
     }
 
@@ -362,6 +411,9 @@ impl SchemeSync for RenderScheme {
     }
 
     fn mmap_prep(&mut self, id: usize, offset: u64, size: usize, _flags: MapFlags, _ctx: &CallerCtx) -> Result<usize> {
+        if self.exports.contains_key(&id) {
+            return self.map_export(id, offset, size);
+        }
         let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
         if let Some(va) = client.maps.get(&offset) {
             return Ok(*va as usize);
@@ -372,6 +424,12 @@ impl SchemeSync for RenderScheme {
     }
 
     fn munmap(&mut self, id: usize, offset: u64, _size: usize, _flags: MunmapFlags, _ctx: &CallerCtx) -> Result<()> {
+        if let Some(e) = self.exports.get_mut(&id) {
+            if let (Some(va), Some(file)) = (e.maps.remove(&offset), self.mapper.as_ref()) {
+                file.munmap(va);
+            }
+            return Ok(());
+        }
         let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
         if let (Some(va), Some(file)) = (client.maps.remove(&offset), client.file.as_ref()) {
             file.munmap(va);
@@ -413,6 +471,16 @@ impl SchemeSync for RenderScheme {
             c.log_stats(id);
         }
         if let Some(e) = self.exports.remove(&id) {
+            if let Some(file) = self.mapper.as_ref() {
+                for (_, va) in e.maps {
+                    file.munmap(va);
+                }
+                if let Some(h) = e.gem {
+                    let mut close = [0u8; 8];
+                    close[..4].copy_from_slice(&h.to_ne_bytes());
+                    let _ = file.ioctl_raw(GEM_CLOSE, close.as_mut_ptr().cast());
+                }
+            }
             crate::drm::close_driver_fd(e.driver_fd);
         }
         self.paths.remove(&id);
