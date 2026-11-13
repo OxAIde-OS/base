@@ -144,7 +144,6 @@ impl Ec {
     //    Subsequent Accesses - 50 microseconds each
     //    Total Burst Time - 1 millisecond
     //Accesses should be responded to within 50 microseconds.
-    #[allow(dead_code)]
     fn enable_burst(&self) -> bool {
         trace!("ec burst enable");
         self.wait_for_write_ready();
@@ -157,12 +156,27 @@ impl Ec {
         trace!("success: {}", res);
         res
     }
-    #[allow(dead_code)]
     fn disable_burst(&self) {
         trace!("ec burst disable");
         self.wait_for_write_ready();
         self.write_reg_sc(BD_EC);
         trace!("done");
+    }
+    /// Burst Enable then Burst Disable, once at startup. The Surface Pro 3's
+    /// EC stays silent after a cold boot (no SCIs, no _Qxx events: lid and
+    /// power button dead; EC byte 0x04 = 0x19) until the OS sends its first
+    /// Burst Enable. Linux does so with its first EC transaction (a
+    /// multi-byte field read), which is why the EC worked under Linux and
+    /// after warm reboots from it. Verified on the SP3: 0x19 -> 0x71 and EC
+    /// reads raise GPE 0x38 from then on. Harmless on other ECs.
+    pub fn wake(&self) -> bool {
+        // A stale byte in the data register would be taken for the ack.
+        if self.read_reg_sc().obf() {
+            let _ = self.read_reg_data();
+        }
+        let acked = self.enable_burst();
+        self.disable_burst();
+        acked
     }
     /// The EC has an event (SCI_EVT) waiting to be queried.
     pub(crate) fn sci_event_pending(&self) -> bool {
