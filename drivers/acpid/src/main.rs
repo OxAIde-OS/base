@@ -97,6 +97,13 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     acpi_context.enable_acpi_mode();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     ec_probe(&acpi_context, "after ACPI enable");
+    // Wake the EC the way Linux's first EC transaction does (see Ec::wake).
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if { use common::io::{Io, Pio}; Pio::<u8>::new(0x66).read() } != 0xFF {
+        let acked = ec::Ec::new().wake();
+        log::info!("EC burst handshake: {}", if acked { "acked" } else { "no ack" });
+        ec_probe(&acpi_context, "after EC burst handshake");
+    }
 
     let shutdown_pipe = kernel_acpi_handle
         .openat("kstop", libredox::flag::O_CLOEXEC, 0)
