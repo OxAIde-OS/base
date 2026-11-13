@@ -442,25 +442,125 @@ lkpi_host_virt_to_phys(const void *va)
 	return buf + ((uintptr_t)va & (HOST_PAGE - 1));
 }
 
+/*
+ * RAM for the backend lives in a holder: a second, empty address space
+ * owned by this process (dup(addrspace, "empty")). Every allocation is made
+ * in the holder at the same virtual address it gets here, and mapped here by
+ * borrowing it from the holder. Redox never lets a process map RAM by
+ * physical address, and a process can't borrow from its own address space,
+ * but it can borrow from the holder as often as it likes: that is how vmap()
+ * gives scattered pages a second, contiguous mapping (lkpi_host_remap).
+ */
+extern size_t redox_dup_v1(size_t fd, const uint8_t *buf, size_t len);
+extern size_t redox_cur_thrfd_v0(void);
+
+#define RX_PROT_WRITE		0x00020000UL
+#define RX_PROT_READ		0x00040000UL
+#define RX_MAP_PRIVATE		0x0002UL
+#define RX_MAP_FIXED_NOREPLACE	0x000CUL
+#define RX_ADDRSPACE_OP_MMAP	0UL
+#define RX_ADDRSPACE_OP_MUNMAP	1UL
+
+static int holder_fd = -1;
+static int zeroed_fd = -1;
+static pthread_once_t holder_once = PTHREAD_ONCE_INIT;
+
+/*
+ * The kernel locks the holder, then this address space, to borrow; and this
+ * address space, then the holder, to unmap a borrowed range. Two threads
+ * doing one each deadlock the kernel (it hung the SP3), so every holder
+ * operation and every unmap of holder-backed memory takes this mutex.
+ */
+static pthread_mutex_t holder_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+holder_open(void)
+{
+	size_t as, h;
+
+	zeroed_fd = open("/scheme/memory/zeroed@wb?phys_contiguous", O_RDONLY | O_CLOEXEC);
+	as = redox_dup_v1(redox_cur_thrfd_v0(), (const uint8_t *)"addrspace", 9);
+	if (REDOX_ERR(as))
+		return;
+	h = redox_dup_v1(as, (const uint8_t *)"empty", 5);
+	close((int)as);
+	if (!REDOX_ERR(h))
+		holder_fd = (int)h;
+}
+
+static int
+holder_ready(void)
+{
+	pthread_once(&holder_once, holder_open);
+	return holder_fd >= 0 && zeroed_fd >= 0;
+}
+
+/* Physically contiguous, zeroed RAM at [va, va + size) in the holder. */
+static int
+holder_alloc(void *va, unsigned long size)
+{
+	uint64_t op[6] = {
+		RX_ADDRSPACE_OP_MMAP, (uint64_t)zeroed_fd, 0, (uint64_t)(uintptr_t)va, size,
+		RX_PROT_READ | RX_PROT_WRITE | RX_MAP_PRIVATE | RX_MAP_FIXED_NOREPLACE,
+	};
+	ssize_t r;
+
+	pthread_mutex_lock(&holder_mtx);
+	r = write(holder_fd, op, sizeof(op));
+	pthread_mutex_unlock(&holder_mtx);
+	return r == (ssize_t)(uintptr_t)va ? 0 : -1;
+}
+
+static void
+holder_free(void *va, unsigned long size)
+{
+	uint64_t op[3] = { RX_ADDRSPACE_OP_MUNMAP, (uint64_t)(uintptr_t)va, size };
+
+	pthread_mutex_lock(&holder_mtx);
+	(void)write(holder_fd, op, sizeof(op));
+	pthread_mutex_unlock(&holder_mtx);
+}
+
+/* Map the holder's [hva, hva + size) here at dst, replacing what is there. */
+static int
+holder_map(void *dst, const void *hva, unsigned long size)
+{
+	void *p;
+
+	pthread_mutex_lock(&holder_mtx);
+	p = mmap(dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, holder_fd,
+	    (off_t)(uintptr_t)hva);
+	pthread_mutex_unlock(&holder_mtx);
+	return p == dst ? 0 : -1;
+}
+
+/* munmap of a range that may hold borrowed (holder-backed) pages. */
+static void
+local_unmap(void *va, unsigned long size)
+{
+	pthread_mutex_lock(&holder_mtx);
+	munmap(va, size);
+	pthread_mutex_unlock(&holder_mtx);
+}
+
 void *
 lkpi_host_dma_alloc(unsigned long size, unsigned long long *phys)
 {
 	void *va;
-	int fd;
 
 	size = (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
-	if (size == 0)
+	if (size == 0 || !holder_ready())
 		return NULL;
-	fd = open("/scheme/memory/zeroed@wb?phys_contiguous", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	va = lkpi_host_reserve(size);
+	if (va == NULL)
 		return NULL;
-	va = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
-	close(fd);
-	if (va == MAP_FAILED)
-		return NULL;
-	*phys = lkpi_host_virt_to_phys(va);
-	if (*phys == ~0ULL) {
+	if (holder_alloc(va, size) != 0) {
 		munmap(va, size);
+		return NULL;
+	}
+	if (holder_map(va, va, size) != 0 || (*phys = lkpi_host_virt_to_phys(va)) == ~0ULL) {
+		local_unmap(va, size);
+		holder_free(va, size);
 		return NULL;
 	}
 	return va;
@@ -469,8 +569,19 @@ lkpi_host_dma_alloc(unsigned long size, unsigned long long *phys)
 void
 lkpi_host_dma_free(void *va, unsigned long size)
 {
-	if (va != NULL)
-		munmap(va, (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1));
+	if (va == NULL)
+		return;
+	size = (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
+	local_unmap(va, size);
+	holder_free(va, size);
+}
+
+int
+lkpi_host_remap(void *dst, const void *src, unsigned long size)
+{
+	if (!holder_ready())
+		return -1;
+	return holder_map(dst, src, (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1));
 }
 
 void *
@@ -486,30 +597,31 @@ lkpi_host_reserve(unsigned long size)
 unsigned long long
 lkpi_host_map_zeroed_fixed(void *va, unsigned long size)
 {
-	void *p;
-	int fd;
+	unsigned long long pa;
 
-	fd = open("/scheme/memory/zeroed@wb?phys_contiguous", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	if (!holder_ready() || holder_alloc(va, size) != 0)
 		return ~0ULL;
-	p = mmap(va, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
-	close(fd);
-	if (p != va)
+	if (holder_map(va, va, size) != 0 || (pa = lkpi_host_virt_to_phys(va)) == ~0ULL) {
+		lkpi_host_release_fixed(va, size);
 		return ~0ULL;
-	return lkpi_host_virt_to_phys(va);
+	}
+	return pa;
 }
 
 void
 lkpi_host_release_fixed(void *va, unsigned long size)
 {
 	/* Back to inaccessible, but still reserved: nothing else may land here. */
+	pthread_mutex_lock(&holder_mtx);
 	(void)mmap(va, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	pthread_mutex_unlock(&holder_mtx);
+	holder_free(va, size);
 }
 
 void
 lkpi_host_unreserve(void *va, unsigned long size)
 {
-	munmap(va, (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1));
+	local_unmap(va, (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1));
 }
 
 void *

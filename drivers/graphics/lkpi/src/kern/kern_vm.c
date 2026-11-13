@@ -786,14 +786,16 @@ pmap_unmapdev(void *va, vm_size_t size)
 
 /*
  * vmap of pages that already sit back to back in our address space (all
- * pages of a shmem object, or one contiguous chunk) returns that range;
- * a contiguous device range is physmapped. Anything else would need a
- * second mapping of RAM, which Redox doesn't give a driver.
+ * pages of a shmem object, or one contiguous chunk) returns that range; a
+ * contiguous device range is physmapped. Scattered RAM pages get a second
+ * mapping: a fresh reservation with each run of pages mapped into it from
+ * the host's holder address space (lkpi_host_remap).
  */
+enum vmap_kind { VMAP_EXISTING, VMAP_PHYSMAP, VMAP_REMAP };
 struct vmap_rec {
 	void *va;
 	vm_size_t size;
-	bool physmapped;
+	enum vmap_kind kind;
 	struct vmap_rec *next;
 };
 static struct mtx vmap_mtx;
@@ -801,7 +803,7 @@ MTX_SYSINIT(lkpi_vmap, &vmap_mtx, "lkpi vmap", MTX_DEF);
 static struct vmap_rec *vmap_list;
 
 static void *
-vmap_record(void *va, vm_size_t size, bool physmapped)
+vmap_record(void *va, vm_size_t size, enum vmap_kind kind)
 {
 	struct vmap_rec *r;
 
@@ -810,7 +812,7 @@ vmap_record(void *va, vm_size_t size, bool physmapped)
 	r = lkpi_bsd_malloc(sizeof(*r), M_WAITOK);
 	r->va = va;
 	r->size = size;
-	r->physmapped = physmapped;
+	r->kind = kind;
 	mtx_lock(&vmap_mtx);
 	r->next = vmap_list;
 	vmap_list = r;
@@ -830,6 +832,35 @@ pages_virt_contiguous(struct page **pages, unsigned int count)
 	return (true);
 }
 
+/* A new contiguous mapping of scattered RAM pages. */
+static void *
+vmap_remap(struct page **pages, unsigned int count)
+{
+	unsigned int i, run;
+	char *va;
+
+	for (i = 0; i < count; i++)
+		if (pages[i]->lkpi_virt == NULL) {
+			printf("lkpi: vmap: page %u of %u has no mapping\n", i, count);
+			return (NULL);
+		}
+	va = lkpi_host_reserve(ptoa(count));
+	if (va == NULL)
+		return (NULL);
+	for (i = 0; i < count; i += run) {
+		for (run = 1; i + run < count &&
+		    (char *)pages[i + run]->lkpi_virt == (char *)pages[i]->lkpi_virt + ptoa(run); run++)
+			;
+		if (lkpi_host_remap(va + ptoa(i), pages[i]->lkpi_virt, ptoa(run)) != 0) {
+			printf("lkpi: vmap: remapping %u pages failed\n", run);
+			lkpi_host_unreserve(va, ptoa(count));
+			return (NULL);
+		}
+	}
+	return (vmap_record(va, ptoa(count), VMAP_REMAP));
+}
+
+
 void *
 vmap(struct page **pages, unsigned int count, unsigned long flags, int prot)
 {
@@ -838,9 +869,8 @@ vmap(struct page **pages, unsigned int count, unsigned long flags, int prot)
 	if (count == 0)
 		return (NULL);
 	if (pages_virt_contiguous(pages, count))
-		return (vmap_record(pages[0]->lkpi_virt, ptoa(count), false));
-	printf("lkpi: vmap of %u scattered pages is not supported\n", count);
-	return (NULL);
+		return (vmap_record(pages[0]->lkpi_virt, ptoa(count), VMAP_EXISTING));
+	return (vmap_remap(pages, count));
 }
 
 void *
@@ -852,19 +882,30 @@ linuxkpi_vmap_pfn(unsigned long *pfns, unsigned int count, int prot)
 	if (count == 0)
 		return (NULL);
 	if ((m = PHYS_TO_VM_PAGE(ptoa(pfns[0]))) != NULL) {
-		for (i = 0; i < count; i++) {
-			vm_page_t mi = PHYS_TO_VM_PAGE(ptoa(pfns[i]));
+		struct page **pages;
+		void *va;
+		bool contiguous = true;
 
-			if (mi == NULL || (char *)mi->lkpi_virt != (char *)m->lkpi_virt + ptoa(i))
+		pages = lkpi_bsd_malloc(sizeof(*pages) * count, M_WAITOK);
+		for (i = 0; i < count; i++) {
+			pages[i] = PHYS_TO_VM_PAGE(ptoa(pfns[i]));
+			if (pages[i] == NULL) {
+				lkpi_bsd_free(pages);
 				goto unsupported;
+			}
+			if ((char *)pages[i]->lkpi_virt != (char *)m->lkpi_virt + ptoa(i))
+				contiguous = false;
 		}
-		return (vmap_record(m->lkpi_virt, ptoa(count), false));
+		va = contiguous ? vmap_record(m->lkpi_virt, ptoa(count), VMAP_EXISTING) :
+		    vmap_remap(pages, count);
+		lkpi_bsd_free(pages);
+		return (va);
 	}
 	for (i = 1; i < count; i++)
 		if (pfns[i] != pfns[0] + i)
 			goto unsupported;
 	return (vmap_record(lkpi_host_physmap(ptoa(pfns[0]), ptoa(count),
-	    memattr_type(pgprot2cachemode(prot))), ptoa(count), true));
+	    memattr_type(pgprot2cachemode(prot))), ptoa(count), VMAP_PHYSMAP));
 unsupported:
 	printf("lkpi: vmap_pfn of %u scattered pfns is not supported\n", count);
 	return (NULL);
@@ -886,8 +927,10 @@ vunmap(void *addr)
 	mtx_unlock(&vmap_mtx);
 	if (r == NULL)
 		return;
-	if (r->physmapped)
+	if (r->kind == VMAP_PHYSMAP)
 		lkpi_host_physunmap(r->va, r->size);
+	else if (r->kind == VMAP_REMAP)
+		lkpi_host_unreserve(r->va, r->size);
 	lkpi_bsd_free(r);
 }
 

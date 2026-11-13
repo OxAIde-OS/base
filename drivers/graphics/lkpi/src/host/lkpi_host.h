@@ -104,6 +104,8 @@ void *lkpi_host_reserve(unsigned long size);
 unsigned long long lkpi_host_map_zeroed_fixed(void *va, unsigned long size);
 void lkpi_host_release_fixed(void *va, unsigned long size);
 void lkpi_host_unreserve(void *va, unsigned long size);
+/* Map RAM mapped at src (holder-backed) a second time at dst, inside a reservation. */
+int lkpi_host_remap(void *dst, const void *src, unsigned long size);
 
 /* Whole file into a lkpi_host_alloc() buffer (free with lkpi_host_free), or NULL. */
 void *lkpi_host_read_file(const char *path, unsigned long *size);

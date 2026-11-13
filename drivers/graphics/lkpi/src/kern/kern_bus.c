@@ -842,6 +842,17 @@ lkpi_intel_stolen_probe(device_t dev)
 	gms = gen8plus ? (gmch >> 8) & 0xff : (gmch >> 3) & 0x1f;
 	intel_graphics_stolen_base = bdsm & 0xfff00000u;
 	intel_graphics_stolen_size = (vm_paddr_t)gms * 32 * 1024 * 1024;
+	/*
+	 * i915_init() (module load, before any function is added) copied the
+	 * then-empty values into intel_graphics_stolen_res, a Linux struct
+	 * resource { start, end, ... }; refresh it.
+	 */
+	{
+		extern struct { uint64_t start, end; } intel_graphics_stolen_res;
+
+		intel_graphics_stolen_res.start = intel_graphics_stolen_base;
+		intel_graphics_stolen_res.end = intel_graphics_stolen_base + intel_graphics_stolen_size - 1;
+	}
 	printf("lkpi: Intel stolen memory %#jx, %ju MiB\n", (uintmax_t)intel_graphics_stolen_base,
 	    (uintmax_t)(intel_graphics_stolen_size >> 20));
 }
@@ -1229,9 +1240,25 @@ struct resource *
 pci_reserve_map(device_t dev, device_t child, int type, int rid, rman_res_t start, rman_res_t end,
     rman_res_t count, u_int num, u_int flags)
 {
+	device_t fn = pci_function_of(child);
+	struct pci_devinfo *d;
+	struct resource_list_entry *rle;
+	struct resource *r;
+
 	(void)dev;
 	(void)num;
-	return bus_alloc_resource(child, type, &rid, start, end, count, flags & ~RF_ACTIVE);
+	if (fn == NULL || (d = dinfo_of(fn)) == NULL)
+		return NULL;
+	rle = resource_list_find(&d->resources, type, rid);
+	if (rle != NULL && rle->res != NULL)
+		return rle->res;
+	r = bus_alloc_resource(child, type, &rid, start, end, count, flags & ~RF_ACTIVE);
+	if (r == NULL)
+		return NULL;
+	/* As FreeBSD's PCI bus: the reserved BAR shows up in the resource list. */
+	rle = resource_list_add(&d->resources, type, rid, r->start, r->end, r->count);
+	rle->res = r;
+	return r;
 }
 
 /* ---- MSI and interrupt handlers ----
