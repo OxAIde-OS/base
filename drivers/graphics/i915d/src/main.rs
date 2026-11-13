@@ -74,6 +74,8 @@ fn run_pci(handle: PciFunctionHandle) -> ! {
     let func = handle.config().func;
     log::info!("i915d: {}", func.display());
     let host = pci::PciHost::new(handle);
+    // The host lives for the whole process (leaked), as the guard requires.
+    pci::install_crash_guard(unsafe { &*(host as *const pci::PciHost) });
     let cfg = host.config_header();
     init();
     let addr = func.addr;

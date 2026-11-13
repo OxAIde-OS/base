@@ -1179,6 +1179,7 @@ dependencies = [
  "daemon",
  "driver-graphics",
  "drm-sys",
+ "libc",
  "libredox 0.2.0",
  "log",
  "pcid",

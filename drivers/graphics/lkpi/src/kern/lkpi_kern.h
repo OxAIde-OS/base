@@ -27,6 +27,7 @@ device_t lkpi_pci_add_function(const uint8_t *cfg, uint32_t domain, uint8_t bus,
 void *lkpi_contig_alloc(u_long size, vm_paddr_t low, vm_paddr_t high, u_long align, vm_paddr_t boundary,
     vm_paddr_t *pa);
 void lkpi_contig_free(void *va);
+bool lkpi_contig_owned(const void *p, size_t *usable);
 
 /* kern_misc.c */
 void lkpi_intel_stolen_probe(device_t dev);

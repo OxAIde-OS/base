@@ -44,6 +44,7 @@ int lkpi_host_ncpus(void);
 void lkpi_host_write(const char *s, unsigned long len);
 void lkpi_host_random(void *buf, unsigned long len);
 const char *lkpi_host_getenv(const char *name);
+unsigned long lkpi_host_total_pages(void);
 void lkpi_host_abort(void) __attribute__((noreturn));
 
 /*
