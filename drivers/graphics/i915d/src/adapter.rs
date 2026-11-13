@@ -306,7 +306,14 @@ impl GraphicsAdapter for DrmAdapter {
 
     fn probe_connector(&mut self, objects: &mut KmsObjects<Self>, id: KmsObjectId) -> syscall::Result<()> {
         let drm_id = objects.get_connector(id)?.lock().unwrap().driver_data.drm_id;
+        let t0 = std::time::Instant::now();
         let (gc, modes, _) = self.connector(drm_id).map_err(err)?;
+        log::info!(
+            "i915d: probe connector {drm_id}: status {}, {} modes, {:?}",
+            gc.connection,
+            modes.len(),
+            t0.elapsed()
+        );
         let mut c = objects.get_connector(id)?.lock().unwrap();
         c.connection = match gc.connection {
             1 => KmsConnectorStatus::Connected,

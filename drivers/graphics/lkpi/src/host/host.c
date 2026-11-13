@@ -138,7 +138,7 @@ dump_watchdog(void *arg)
 
 			if (how == 0)
 				continue;
-			fprintf(stderr, "lkpi-dump: t%lu %s mon %p for %lld ms:", bi->tid, how == 1 ? "lock" : "wait",
+			fprintf(stderr, "lkpi-dump: t%lu %s mon %p for %lld ms:", bi->tid, how == 1 ? "lock" : how == 2 ? "wait" : how == 3 ? "sleep" : how == 4 ? "pci-config" : "holder-mtx",
 			    bi->mon, (now - bi->since) / 1000000);
 			for (i = 0; i < BT_DEPTH && bi->bt[i] != NULL; i++)
 				fprintf(stderr, " %p", bi->bt[i]);
@@ -247,10 +247,25 @@ lkpi_host_sleep_ns(long long ns)
 
 	if (ns <= 0)
 		return;
+	/*
+	 * Short sleeps (usleep_range and friends in polling loops) yield until
+	 * the deadline instead of calling nanosleep: on the SP3 a 10 us
+	 * nanosleep once never returned (a lost kernel wakeup; see
+	 * SP3-GPU-HANDOFF.md), hanging a connector probe and the whole display.
+	 */
+	if (ns < 2000000) {
+		long long end = lkpi_host_monotonic_ns() + ns;
+
+		while (lkpi_host_monotonic_ns() < end)
+			sched_yield();
+		return;
+	}
 	ts.tv_sec = ns / 1000000000LL;
 	ts.tv_nsec = ns % 1000000000LL;
+	block_enter(NULL, 3);	/* shows up in the dump: polling loops sleep here */
 	while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
 		;
+	block_leave();
 }
 
 void
@@ -487,7 +502,10 @@ lkpi_host_pci_read(void *p, int reg, int width)
 
 	if (h == NULL || h->read == NULL)
 		return width == 1 ? 0xffu : width == 2 ? 0xffffu : 0xffffffffu;
-	return h->read(h, reg, width);
+	block_enter(h, 4);
+	unsigned int v = h->read(h, reg, width);
+	block_leave();
+	return v;
 }
 
 void
@@ -495,8 +513,11 @@ lkpi_host_pci_write(void *p, int reg, unsigned int val, int width)
 {
 	struct lkpi_host_pci *h = p;
 
-	if (h != NULL && h->write != NULL)
+	if (h != NULL && h->write != NULL) {
+		block_enter(h, 4);
 		h->write(h, reg, val, width);
+		block_leave();
+	}
 }
 
 int
@@ -605,6 +626,16 @@ static pthread_once_t holder_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t holder_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static void
+holder_lock(void)
+{
+	if (pthread_mutex_trylock(&holder_mtx) == 0)
+		return;
+	block_enter(&holder_mtx, 5);
+	pthread_mutex_lock(&holder_mtx);
+	block_leave();
+}
+
+static void
 holder_open(void)
 {
 	size_t as, h;
@@ -636,7 +667,7 @@ holder_alloc(void *va, unsigned long size)
 	};
 	ssize_t r;
 
-	pthread_mutex_lock(&holder_mtx);
+	holder_lock();
 	r = write(holder_fd, op, sizeof(op));
 	pthread_mutex_unlock(&holder_mtx);
 	if (r != (ssize_t)(uintptr_t)va) {
@@ -652,7 +683,7 @@ holder_free(void *va, unsigned long size)
 {
 	uint64_t op[3] = { RX_ADDRSPACE_OP_MUNMAP, (uint64_t)(uintptr_t)va, size };
 
-	pthread_mutex_lock(&holder_mtx);
+	holder_lock();
 	(void)write(holder_fd, op, sizeof(op));
 	pthread_mutex_unlock(&holder_mtx);
 }
@@ -663,7 +694,7 @@ holder_map(void *dst, const void *hva, unsigned long size)
 {
 	void *p;
 
-	pthread_mutex_lock(&holder_mtx);
+	holder_lock();
 	p = mmap(dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, holder_fd,
 	    (off_t)(uintptr_t)hva);
 	pthread_mutex_unlock(&holder_mtx);
@@ -679,7 +710,7 @@ holder_map(void *dst, const void *hva, unsigned long size)
 static void
 local_unmap(void *va, unsigned long size)
 {
-	pthread_mutex_lock(&holder_mtx);
+	holder_lock();
 	munmap(va, size);
 	pthread_mutex_unlock(&holder_mtx);
 }
@@ -753,7 +784,7 @@ void
 lkpi_host_release_fixed(void *va, unsigned long size)
 {
 	/* Back to inaccessible, but still reserved: nothing else may land here. */
-	pthread_mutex_lock(&holder_mtx);
+	holder_lock();
 	(void)mmap(va, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	pthread_mutex_unlock(&holder_mtx);
 	holder_free(va, size);

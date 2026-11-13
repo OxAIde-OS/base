@@ -95,7 +95,10 @@ fn run_pci(handle: PciFunctionHandle) -> ! {
         )
     };
     log::info!("i915d: attach took {:?}; device nodes: {:?}", t0.elapsed(), device_nodes());
-    serve(&format!("display.i915.{}", func.name()), func.name())
+    // The PID keeps the name unique: a scheme stays registered after its
+    // daemon dies while clients still hold handles to it, and a restarted
+    // i915d could not register the same name ("File exists").
+    serve(&format!("display.i915.{}.{}", func.name(), std::process::id()), func.name())
 }
 
 fn run_fake() -> ! {
@@ -137,12 +140,17 @@ fn serve(scheme_name: &str, unique: String) -> ! {
         .expect("i915d: subscribing to the scheme");
     log::info!("i915d: serving {scheme_name}");
     scheme.tick().expect("i915d: scheme");
-    for event in event_queue {
-        match event.expect("i915d: event queue").user_data {
+    loop {
+        let event = match event_queue.next_event() {
+            Ok(e) => e,
+            // A signal (e.g. a child or timer) interrupted the wait.
+            Err(e) if e.errno() == syscall::EINTR => continue,
+            Err(e) => panic!("i915d: event queue: {e}"),
+        };
+        match event.user_data {
             Source::Scheme => scheme.tick().expect("i915d: scheme"),
         }
     }
-    std::process::exit(0);
 }
 
 fn main() {
