@@ -334,7 +334,10 @@ impl GraphicsAdapter for DrmAdapter {
     }
 
     fn dumb_buffer_config(&self) -> Option<DumbBufferConfig> {
-        Some(DumbBufferConfig { preferred_depth: 24, prefer_shadow: false })
+        // Clients compose off screen and copy finished rows in before DIRTYFB (as
+        // Linux i915 asks): drawing straight into the scanout buffer let the panel
+        // show half-composited frames (background through windows in strips).
+        Some(DumbBufferConfig { preferred_depth: 24, prefer_shadow: true })
     }
 
     fn cursor_size(&self) -> Option<(u64, u64)> {
