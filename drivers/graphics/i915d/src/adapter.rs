@@ -59,6 +59,42 @@ impl KmsPlaneDriver for Plane {
     type State = ();
 }
 
+/// A dumb buffer's CPU mapping, shared by the buffer and its framebuffers.
+#[derive(Debug)]
+pub struct Mapping {
+    drm: Arc<DrmFile>,
+    ptr: *mut u8,
+    size: usize,
+}
+
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    /// Write the CPU cache lines of [offset, offset + len) back to memory.
+    ///
+    /// i915 scans out of RAM without snooping the CPU caches and expects
+    /// dumb buffers to be mapped write-combining; ours are write-back (Redox
+    /// gives no uncached mapping of RAM), so clients' drawing sits in the
+    /// cache and only reached the panel as lines got evicted.
+    fn flush(&self, offset: usize, len: usize) {
+        let end = (offset + len).min(self.size);
+        let mut a = (self.ptr as usize + offset.min(end)) & !63;
+        let stop = self.ptr as usize + end;
+        while a < stop {
+            unsafe { core::arch::x86_64::_mm_clflush(a as *const u8) };
+            a += 64;
+        }
+        unsafe { core::arch::x86_64::_mm_mfence() };
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        self.drm.munmap(self.ptr);
+    }
+}
+
 #[derive(Debug)]
 pub struct DumbBuffer {
     drm: Arc<DrmFile>,
@@ -67,7 +103,7 @@ pub struct DumbBuffer {
     height: u32,
     pitch: u32,
     size: usize,
-    map: *mut u8,
+    map: Arc<Mapping>,
 }
 
 unsafe impl Send for DumbBuffer {}
@@ -81,7 +117,6 @@ impl Buffer for DumbBuffer {
 
 impl Drop for DumbBuffer {
     fn drop(&mut self) {
-        self.drm.munmap(self.map);
         let mut dd = drm_mode_destroy_dumb { handle: self.handle };
         if let Err(e) = self.drm.ioctl(nr::MODE_DESTROY_DUMB, &mut dd) {
             log::warn!("i915d: DESTROY_DUMB {}: {e}", self.handle);
@@ -93,6 +128,8 @@ impl Drop for DumbBuffer {
 pub struct DrmFb {
     drm: Arc<DrmFile>,
     fb_id: u32,
+    map: Arc<Mapping>,
+    pitch: u32,
 }
 
 impl Framebuffer for DrmFb {}
@@ -347,14 +384,14 @@ impl GraphicsAdapter for DrmAdapter {
                 height,
                 pitch,
                 size: cd.size as usize,
-                map,
+                map: Arc::new(Mapping { drm: self.drm.clone(), ptr: map, size: cd.size as usize }),
             },
             pitch,
         )
     }
 
     fn map_dumb_buffer(&mut self, buffer: &Self::Buffer) -> *mut u8 {
-        buffer.map
+        buffer.map.ptr
     }
 
     fn create_framebuffer(&mut self, buffer: &Self::Buffer) -> Self::Framebuffer {
@@ -368,7 +405,7 @@ impl GraphicsAdapter for DrmAdapter {
             handle: buffer.handle,
         };
         self.drm.ioctl(nr::MODE_ADDFB, &mut fb).expect("i915d: ADDFB");
-        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id }
+        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, map: buffer.map.clone(), pitch: buffer.pitch }
     }
 
     fn set_crtc(
@@ -405,6 +442,18 @@ impl GraphicsAdapter for DrmAdapter {
         let fb = new_plane_state.fb.as_ref().map(|fb| (fb.driver_data.fb_id, fb.width, fb.height));
         let (mode, conns) = self.want.get(&crtc).map_or((None, Vec::new()), |w| (w.mode, w.connectors.clone()));
         let before = self.hw.get(&crtc).cloned();
+        if let Some(f) = new_plane_state.fb.as_ref() {
+            let (map, pitch) = (&f.driver_data.map, f.driver_data.pitch as usize);
+            let same = before.as_ref().is_some_and(|b| b.fb_id == f.driver_data.fb_id);
+            match damage {
+                // Only the damaged rows of the framebuffer already on screen.
+                Some(d) if same => {
+                    let d = d.clip(f.width, f.height);
+                    map.flush(d.y as usize * pitch, d.height as usize * pitch);
+                }
+                _ => map.flush(0, f.height as usize * pitch),
+            }
+        }
         self.program(crtc, fb.map_or(0, |f| f.0), mode, conns)?;
         // Same fb still on screen: tell the driver what changed.
         if let (Some((fb_id, w, h)), Some(before)) = (fb, before) {
