@@ -208,6 +208,12 @@ impl DrmAdapter {
         if self.hw.get(&crtc) == Some(&next) {
             return Ok(());
         }
+        if mode.is_none() && !self.hw.contains_key(&crtc) {
+            // Never programmed by us: whatever the firmware set up (the boot
+            // framebuffer vesad draws into) stays on screen until there is
+            // something to replace it with, instead of going dark.
+            return Ok(());
+        }
         let mut sc: drm_mode_crtc = unsafe { std::mem::zeroed() };
         sc.crtc_id = crtc;
         if let Some(m) = mode {

@@ -49,6 +49,35 @@ static t_void *g_adapter;
 /* 0 = init pending, 1 = done, -1 = failed */
 static volatile int g_init_state;
 
+/*
+ * The configured SSID must never reach a log (MLAN prints it in several
+ * messages, e.g. "SSID not found in scan list: ssid=..."). Every line goes
+ * through redact() first, which replaces it with "<ssid>".
+ */
+static t_u8 g_ssid[MLAN_MAX_SSID_LENGTH];
+static t_u32 g_ssid_len;
+
+static void redact(char *buf, size_t size)
+{
+	size_t n = strlen(buf);
+
+	if (g_ssid_len == 0)
+		return;
+	for (size_t i = 0; i + g_ssid_len <= n; i++) {
+		if (memcmp(buf + i, g_ssid, g_ssid_len) != 0)
+			continue;
+		static const char tag[] = "<ssid>";
+		size_t tl = sizeof(tag) - 1, rest = n - i - g_ssid_len;
+		if (i + tl + rest + 1 > size)
+			rest = size - 1 - i - tl;
+		memmove(buf + i + tl, buf + i + g_ssid_len, rest);
+		memcpy(buf + i, tag, tl);
+		n = i + tl + rest;
+		buf[n] = 0;
+		i += tl - 1;
+	}
+}
+
 static void logf_(const char *fmt, ...)
 {
 	char buf[512];
@@ -56,6 +85,7 @@ static void logf_(const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
+	redact(buf, sizeof(buf));
 	rs_log(buf);
 }
 
@@ -534,6 +564,7 @@ static t_void moal_print(t_void *pmoal, t_u32 level, char *fmt, ...)
 	va_end(ap);
 	while (n > 0 && n < (int)sizeof(buf) && buf[n - 1] == '\n')
 		buf[--n] = 0;
+	redact(buf, sizeof(buf));
 	rs_log(buf);
 }
 
@@ -805,19 +836,16 @@ int redox_mlan_scan(void)
 	}
 	BSSDescriptor_t *t = (BSSDescriptor_t *)scan.param.scan_resp.pscan_table;
 	t_u32 n = scan.param.scan_resp.num_in_scan_table;
+	/* No SSIDs in the log (neither ours nor the neighbours'). */
 	for (t_u32 i = 0; i < n && !g_scan_quiet; i++) {
-		char ssid[33];
 		t_u32 len = t[i].ssid.ssid_len > 32 ? 32 : t[i].ssid.ssid_len;
-		memcpy(ssid, t[i].ssid.ssid, len);
-		ssid[len] = 0;
-		for (t_u32 j = 0; j < len; j++)
-			if (ssid[j] < 0x20 || ssid[j] > 0x7e)
-				ssid[j] = '?';
+		int target = g_ssid_len != 0 && len == g_ssid_len &&
+			     memcmp(t[i].ssid.ssid, g_ssid, len) == 0;
 		t_u8 *m = t[i].mac_address;
-		logf_("BSS %02x:%02x:%02x:%02x:%02x:%02x ch %3u rssi -%d %s%s \"%s\"",
+		logf_("BSS %02x:%02x:%02x:%02x:%02x:%02x ch %3u rssi -%d %s%sssid len %u%s",
 		      m[0], m[1], m[2], m[3], m[4], m[5], t[i].channel,
 		      (int)t[i].rssi, t[i].prsn_ie ? "RSN " : "",
-		      t[i].pwpa_ie ? "WPA " : "", ssid);
+		      t[i].pwpa_ie ? "WPA " : "", len, target ? " (target)" : "");
 	}
 	return (int)n;
 }
@@ -911,6 +939,8 @@ int redox_mlan_connect(const t_u8 *ssid, t_u32 ssid_len, const t_u8 pmk[32])
 
 	if (ssid_len == 0 || ssid_len > MLAN_MAX_SSID_LENGTH)
 		return -1;
+	memcpy(g_ssid, ssid, ssid_len);	/* for redact() */
+	g_ssid_len = ssid_len;
 	g_link_state = 0;
 
 	memset(&sec, 0, sizeof(sec));
