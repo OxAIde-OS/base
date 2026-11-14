@@ -52,6 +52,7 @@ pub mod nr {
     pub const MODE_CREATE_DUMB: u32 = 0xb2;
     pub const MODE_MAP_DUMB: u32 = 0xb3;
     pub const MODE_DESTROY_DUMB: u32 = 0xb4;
+    pub const MODE_CURSOR2: u32 = 0xbb;
 }
 
 #[derive(Debug)]

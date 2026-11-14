@@ -19,7 +19,7 @@ use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
 use driver_graphics::kms::plane::{KmsPlane, KmsPlaneDriver, KmsPlaneState};
 use driver_graphics::{Buffer, Damage, DumbBufferConfig, Framebuffer, GraphicsAdapter};
 use drm_sys::{
-    drm_clip_rect, drm_mode_card_res, drm_mode_create_dumb, drm_mode_crtc, drm_mode_destroy_dumb,
+    drm_clip_rect, drm_mode_card_res, drm_mode_create_dumb, drm_mode_crtc, drm_mode_cursor2, drm_mode_destroy_dumb,
     drm_mode_fb_cmd, drm_mode_fb_dirty_cmd, drm_mode_get_connector, drm_mode_get_encoder,
     drm_mode_map_dumb, drm_mode_modeinfo,
 };
@@ -53,6 +53,9 @@ impl KmsCrtcDriver for Crtc {
 #[derive(Debug)]
 pub struct Plane {
     crtc_drm_id: u32,
+    /// The CRTC's hardware cursor (64x64 ARGB), driven with MODE_CURSOR2:
+    /// moving the pointer only moves the plane, the desktop is not redrawn.
+    cursor: bool,
 }
 
 impl KmsPlaneDriver for Plane {
@@ -128,6 +131,8 @@ impl Drop for DumbBuffer {
 pub struct DrmFb {
     drm: Arc<DrmFile>,
     fb_id: u32,
+    /// The buffer's GEM handle (a cursor image is set by handle).
+    handle: u32,
     map: Arc<Mapping>,
     pitch: u32,
 }
@@ -235,6 +240,43 @@ impl DrmAdapter {
         self.drm.ioctl(nr::MODE_GETENCODER, &mut ge).map_or(0, |()| ge.possible_crtcs)
     }
 
+    /// The hardware cursor: a new image (damage None) is flushed to RAM
+    /// and set with its hotspot; otherwise only the position changes.
+    fn set_cursor_plane(
+        &mut self,
+        crtc: u32,
+        plane: &KmsPlane<Self>,
+        state: KmsPlaneState<Self>,
+        damage: Option<Damage>,
+    ) -> syscall::Result<()> {
+        const DRM_MODE_CURSOR_BO: u32 = 1;
+        const DRM_MODE_CURSOR_MOVE: u32 = 2;
+        let mut c: drm_mode_cursor2 = unsafe { std::mem::zeroed() };
+        c.crtc_id = crtc;
+        c.x = state.crtc_rect.x;
+        c.y = state.crtc_rect.y;
+        c.flags = DRM_MODE_CURSOR_MOVE;
+        if damage.is_none() || state.fb.is_none() {
+            c.flags |= DRM_MODE_CURSOR_BO;
+            if let Some(fb) = state.fb.as_ref() {
+                fb.driver_data.map.flush(0, fb.height as usize * fb.driver_data.pitch as usize);
+                c.handle = fb.driver_data.handle;
+                c.width = fb.width;
+                c.height = fb.height;
+                if let Some((hx, hy)) = state.hotspot {
+                    c.hot_x = hx;
+                    c.hot_y = hy;
+                }
+            }
+        }
+        if let Err(e) = self.drm.ioctl(nr::MODE_CURSOR2, &mut c) {
+            log::warn!("i915d: CURSOR2 on CRTC {crtc}: {e}");
+            return Err(err(e));
+        }
+        *plane.state.lock().unwrap() = state;
+        Ok(())
+    }
+
     fn program(&mut self, crtc: u32, fb_id: u32, want_mode: Option<drm_mode_modeinfo>, connectors: Vec<u32>) -> syscall::Result<()> {
         let mode = if fb_id == 0 { None } else { want_mode };
         let next = CrtcHw {
@@ -303,7 +345,13 @@ impl GraphicsAdapter for DrmAdapter {
         };
         let mut kms_crtcs = Vec::new();
         for &c in &crtcs {
-            let (id, _primary) = objects.add_crtc(Crtc { drm_id: c }, (), Plane { crtc_drm_id: c }, (), None);
+            let (id, _primary) = objects.add_crtc(
+                Crtc { drm_id: c },
+                (),
+                Plane { crtc_drm_id: c, cursor: false },
+                (),
+                Some((Plane { crtc_drm_id: c, cursor: true }, ())),
+            );
             kms_crtcs.push(id);
         }
         for &c in &conns {
@@ -341,7 +389,7 @@ impl GraphicsAdapter for DrmAdapter {
     }
 
     fn cursor_size(&self) -> Option<(u64, u64)> {
-        None
+        Some((64, 64))
     }
 
     fn probe_connector(&mut self, objects: &mut KmsObjects<Self>, id: KmsObjectId) -> syscall::Result<()> {
@@ -450,7 +498,7 @@ impl GraphicsAdapter for DrmAdapter {
         };
         self.drm.ioctl(nr::MODE_ADDFB, &mut fb).expect("i915d: ADDFB");
         log::info!("i915d: fb {} = buffer handle {} ({width}x{height}, pitch {pitch})", fb.fb_id, buffer.handle);
-        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, map: buffer.map.clone(), pitch }
+        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, handle: buffer.handle, map: buffer.map.clone(), pitch }
     }
 
     fn set_crtc(
@@ -484,6 +532,9 @@ impl GraphicsAdapter for DrmAdapter {
         damage: Option<Damage>,
     ) -> syscall::Result<()> {
         let crtc = plane.driver_data.crtc_drm_id;
+        if plane.driver_data.cursor {
+            return self.set_cursor_plane(crtc, plane, new_plane_state, damage);
+        }
         let fb = new_plane_state.fb.as_ref().map(|fb| (fb.driver_data.fb_id, fb.width, fb.height));
         let (mode, conns) = self.want.get(&crtc).map_or((None, Vec::new()), |w| (w.mode, w.connectors.clone()));
         let before = self.hw.get(&crtc).cloned();
