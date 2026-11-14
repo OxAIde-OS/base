@@ -240,10 +240,12 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
                 } => match kind {
                     PortTransferStatusKind::Success => None,
                     PortTransferStatusKind::ShortPacket => {
-                        println!(
-                            "received short packet (len {}) when transferring data",
-                            bytes_transferred
-                        );
+                        if verbose() {
+                            println!(
+                                "received short packet (len {}) when transferring data",
+                                bytes_transferred
+                            );
+                        }
                         NonZeroU32::new(bytes_transferred)
                     }
                     PortTransferStatusKind::Stalled => {
@@ -266,10 +268,12 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
                 } => match kind {
                     PortTransferStatusKind::Success => None,
                     PortTransferStatusKind::ShortPacket => {
-                        println!(
-                            "received short packet (len {}) when transferring data",
-                            bytes_transferred
-                        );
+                        if verbose() {
+                            println!(
+                                "received short packet (len {}) when transferring data",
+                                bytes_transferred
+                            );
+                        }
                         NonZeroU32::new(bytes_transferred)
                     }
                     PortTransferStatusKind::Stalled => {
@@ -295,7 +299,9 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
         let residue = early_residue.or(NonZeroU32::new(csw.data_residue));
 
         if csw.status == CswStatus::Failed as u8 {
-            println!("CSW indicated failure (CSW {:?}, CBW {:?})", csw, cbw);
+            if verbose() {
+                println!("CSW indicated failure (CSW {:?}, CBW {:?})", csw, cbw);
+            }
         }
 
         if !csw.is_valid() || csw.tag != cbw.tag {
@@ -360,4 +366,12 @@ pub fn get_max_lun(handle: &XhciClientHandle, if_num: u16) -> Result<u8, XhciCli
         DeviceReqData::In(buffer),
     )?;
     Ok(lun)
+}
+
+/// Short packets and failed CSWs are normal SCSI flow (the caller reads the
+/// sense data); print them only with USBSCSID_DEBUG set. An empty card
+/// reader is polled every 2 s, which used to log two lines each time.
+fn verbose() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("USBSCSID_DEBUG").is_some())
 }

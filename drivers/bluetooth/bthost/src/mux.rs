@@ -264,7 +264,7 @@ impl Mux {
                 let c = if ev.len() >= 4 { st.client_of(le16(&ev, 2)) } else { Client::Classic };
                 st.deliver(c, Packet::Event(ev));
             }
-            ev::VENDOR => log::debug!("bthost: vendor event ({} bytes)", ev.len()),
+            ev::VENDOR => log::debug!("bthost: vendor event {:02x?}", &ev[..ev.len().min(24)]),
             ev::HARDWARE_ERROR => {
                 log::error!("bthost: controller hardware error {:#04x}", ev.get(2).copied().unwrap_or(0));
                 st.deliver(Client::Classic, Packet::Event(ev));
