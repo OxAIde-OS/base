@@ -118,6 +118,26 @@ pub trait GraphicsAdapter: Sized + Debug {
 
     fn create_framebuffer(&mut self, buffer: &Self::Buffer) -> Self::Framebuffer;
 
+    /// A framebuffer with the client's geometry (ADDFB/ADDFB2). Buffers
+    /// imported with `import_buffer` have no geometry of their own.
+    fn create_framebuffer_with(
+        &mut self,
+        buffer: &Self::Buffer,
+        _width: u32,
+        _height: u32,
+        _pitch: u32,
+    ) -> Self::Framebuffer {
+        self.create_framebuffer(buffer)
+    }
+
+    /// PRIME_FD_TO_HANDLE for a buffer from another scheme (e.g. a dma-buf
+    /// from the driver's render node): `fd` was sent to this scheme and is
+    /// now the driver's to keep or close. Not supported by default.
+    fn import_buffer(&mut self, fd: usize) -> syscall::Result<Self::Buffer> {
+        let _ = libredox::call::close(fd);
+        Err(Error::new(syscall::EOPNOTSUPP))
+    }
+
     fn set_crtc(
         &mut self,
         objects: &KmsObjects<Self>,
@@ -170,6 +190,7 @@ impl<T: GraphicsAdapter> GraphicsScheme<T> {
             scheme_name.clone(),
             GraphicsSchemeData {
                 adapter,
+                socket: std::ptr::null(),
                 disable_graphical_debug,
                 objects,
                 active_vt: 0,
@@ -192,10 +213,12 @@ impl<T: GraphicsAdapter> GraphicsScheme<T> {
 
         let display_handle = DisplayHandle::new(&scheme_name, control_cap, early).unwrap();
 
+        let handler = Blocking::new(Box::new(socket), 16);
+        inner.scheme_data_mut().socket = handler.socket() as *const Socket;
         Self {
             inner,
             _inputd_handle: display_handle,
-            handler: Blocking::new(Box::new(socket), 16),
+            handler,
         }
     }
 
@@ -301,6 +324,9 @@ resource_scheme! {
 
 struct GraphicsSchemeData<T: GraphicsAdapter> {
     adapter: T,
+    /// The scheme's socket (boxed in the request handler), for obtaining
+    /// fds sent with requests.
+    socket: *const Socket,
 
     disable_graphical_debug: Option<File>,
     objects: KmsObjects<T>,
