@@ -1502,8 +1502,10 @@ impl<const N: usize> Xhci<N> {
         let stream_id = 1u16;
 
         let mut bytes_left = dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0);
-        // Leave room for the link TRB and one transfer still in flight.
-        if div_round_up(bytes_left, max_transfer_size as usize) > ENDPOINT_RING_TRBS / 2 {
+        let mut trb_addr: u64 = buffer;
+        // Leave room for the link TRB and one transfer still in flight
+        // (+1: splitting at 64 KiB boundaries can add a TRB).
+        if div_round_up(bytes_left, max_transfer_size as usize) + 1 > ENDPOINT_RING_TRBS / 2 {
             return Err(Error::new(EINVAL));
         }
 
@@ -1516,10 +1518,19 @@ impl<const N: usize> Xhci<N> {
                 stream_id,
                 "CUSTOM_TRANSFER",
                 |trb, cycle| {
-                    let len = cmp::min(bytes_left, max_transfer_size as usize) as u32;
+                    // Each TRB covers the next piece of the buffer and may
+                    // not cross a 64 KiB boundary (xHCI 4.11.7.1). Every TRB
+                    // used to point at the start of the buffer, so transfers
+                    // over 64 KiB read into / wrote from its first 64 KiB.
+                    let len = if idt {
+                        bytes_left as u32
+                    } else {
+                        let to_boundary = 0x1_0000 - (trb_addr & 0xFFFF) as usize;
+                        cmp::min(bytes_left, cmp::min(max_transfer_size as usize, to_boundary)) as u32
+                    };
 
                     // set the interrupt on completion (IOC) flag for the last trb.
-                    let ioc = bytes_left <= max_transfer_size as usize;
+                    let ioc = bytes_left <= len as usize;
                     let chain = !ioc;
 
                     // TD Size: packets still to come after this TRB, 0 on the
@@ -1536,7 +1547,7 @@ impl<const N: usize> Xhci<N> {
                     let isp = true;
                     let bei = false;
                     trb.normal(
-                        buffer,
+                        trb_addr,
                         len,
                         cycle,
                         estimated_td_size,
@@ -1550,6 +1561,9 @@ impl<const N: usize> Xhci<N> {
                     );
 
                     bytes_left -= len as usize;
+                    if !idt {
+                        trb_addr += u64::from(len);
+                    }
 
                     if bytes_left != 0 {
                         ControlFlow::Continue
