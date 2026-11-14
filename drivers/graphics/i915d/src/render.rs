@@ -551,6 +551,13 @@ mod client {
         p[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
     }
 
+    pub fn create_pub(fd: &libredox::Fd, size: u64) -> std::result::Result<u32, String> {
+        create(fd, size)
+    }
+    pub fn map_pub(fd: &libredox::Fd, raw: i32, handle: u32) -> std::result::Result<*mut u32, String> {
+        map(fd, raw, handle)
+    }
+
     fn create(fd: &libredox::Fd, size: u64) -> std::result::Result<u32, String> {
         let mut p = [0u8; 16];
         put(&mut p, 0, size, 8);
@@ -650,4 +657,80 @@ pub fn client_test(gen8_plus: bool) -> ! {
             std::process::exit(1)
         }
     }
+}
+
+// ---- `i915d --relay-test`: can a scheme hand out pages it mapped from
+// the render node? (A compositor serving window buffers that live in GPU
+// memory to unmodified apps.) ----
+
+struct Relay(usize);
+
+impl SchemeSync for Relay {
+    fn scheme_root(&mut self) -> Result<usize> {
+        Ok(0)
+    }
+    fn openat(&mut self, _dirfd: usize, _path: &str, _flags: usize, _fcntl: u32, _ctx: &CallerCtx) -> Result<OpenResult> {
+        Ok(OpenResult::ThisScheme { number: 1, flags: NewFdFlags::empty() })
+    }
+    fn mmap_prep(&mut self, _id: usize, offset: u64, size: usize, _flags: MapFlags, _ctx: &CallerCtx) -> Result<usize> {
+        if offset + size as u64 > 4096 {
+            return Err(Error::new(EINVAL));
+        }
+        Ok(self.0 + offset as usize)
+    }
+}
+
+pub fn relay_test() -> ! {
+    let fail = |m: String| -> ! {
+        println!("relay-test: FAIL, {m}");
+        std::process::exit(1)
+    };
+    let path = format!("/scheme/{SCHEME}/renderD128");
+    let fd = libredox::Fd::open(&path, libredox::flag::O_RDWR, 0).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    let raw = fd.raw() as i32;
+    let bo = client::create_pub(&fd, 4096).unwrap_or_else(|e| fail(e));
+    let p = client::map_pub(&fd, raw, bo).unwrap_or_else(|e| fail(e));
+    unsafe {
+        p.write_volatile(0x1111_2222);
+        p.add(1).write_volatile(0);
+    }
+    let socket = Socket::create().unwrap_or_else(|e| fail(format!("socket: {e}")));
+    let mut relay = Relay(p as usize);
+    redox_scheme::scheme::register_sync_scheme(&socket, "relaytest", &mut relay).unwrap_or_else(|e| fail(format!("register: {e}")));
+    std::thread::spawn(move || {
+        let mut b = scheme_utils::Blocking::new(&socket, 4);
+        loop {
+            if b.process_requests_nonblocking(&mut relay).is_err() {
+                return;
+            }
+        }
+    });
+    let exe = std::env::current_exe().unwrap_or_else(|e| fail(format!("current_exe: {e}")));
+    let status = std::process::Command::new(exe).arg("--relay-child").status().unwrap_or_else(|e| fail(format!("child: {e}")));
+    let got = unsafe { p.add(1).read_volatile() };
+    if status.success() && got == 0x3333_4444 {
+        println!("relay-test: PASS, a child mapped render-node pages through another scheme and wrote {got:#x} into the GPU buffer");
+        std::process::exit(0)
+    }
+    fail(format!("child {status}, GPU buffer word 1 = {got:#x}"))
+}
+
+pub fn relay_child() -> ! {
+    let fd = match libredox::Fd::open("/scheme/relaytest/w", libredox::flag::O_RDWR, 0) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("relay-test child: open: {e}");
+            std::process::exit(1)
+        }
+    };
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.raw() as i32, 0) };
+    if p == libc::MAP_FAILED {
+        println!("relay-test child: mmap: {}", std::io::Error::last_os_error());
+        std::process::exit(1)
+    }
+    let p = p as *mut u32;
+    let first = unsafe { p.read_volatile() };
+    println!("relay-test child: mapped through the relay, word 0 = {first:#x} (expect 0x11112222)");
+    unsafe { p.add(1).write_volatile(0x3333_4444) };
+    std::process::exit(if first == 0x1111_2222 { 0 } else { 1 })
 }
