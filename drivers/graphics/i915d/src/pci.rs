@@ -248,7 +248,36 @@ pub fn quiesce_device() {
     }
 }
 
-extern "C" fn guard_signal(sig: libc::c_int) {
+/// Write "label 0x<hex>" to stderr without allocating (signal context).
+fn write_hex(label: &[u8], v: u64) {
+    let mut buf = [0u8; 64];
+    let mut n = 0;
+    for &b in label.iter().take(40) {
+        buf[n] = b;
+        n += 1;
+    }
+    buf[n..n + 3].copy_from_slice(b" 0x");
+    n += 3;
+    for i in (0..16).rev() {
+        buf[n] = b"0123456789abcdef"[((v >> (i * 4)) & 0xf) as usize];
+        n += 1;
+    }
+    buf[n] = b'\n';
+    unsafe { libc::write(2, buf.as_ptr().cast(), n + 1) };
+}
+
+extern "C" fn guard_signal(sig: libc::c_int, _info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+    // Where it died: rip from relibc's ucontext (uc_mcontext at 64, rip at
+    // 848 within it), and this function's runtime address so the offset
+    // into the binary can be worked out (nm i915d | grep guard_signal).
+    write_hex(b"i915d: fatal signal", sig as u64);
+    if !uc.is_null() {
+        let rip = unsafe { (uc as *const u8).add(64 + 848).cast::<u64>().read_unaligned() };
+        let rsp = unsafe { (uc as *const u8).add(64 + 856).cast::<u64>().read_unaligned() };
+        write_hex(b"i915d: fault rip", rip);
+        write_hex(b"i915d: fault rsp", rsp);
+    }
+    write_hex(b"i915d: guard_signal at", guard_signal as usize as u64);
     quiesce_device();
     // SA_RESETHAND restored the default action: die of the same signal.
     unsafe { libc::raise(sig) };
@@ -265,7 +294,7 @@ pub fn install_crash_guard(host: &'static PciHost) {
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = guard_signal as *const () as usize;
-            sa.sa_flags = libc::SA_RESETHAND;
+            sa.sa_flags = libc::SA_RESETHAND | libc::SA_SIGINFO;
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
