@@ -273,6 +273,25 @@ fn scan(scheme: &str, port: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The first Report ID (item 0x85) in a HID report descriptor.
+fn first_report_id(map: &[u8]) -> Option<u8> {
+    let mut i = 0;
+    while i < map.len() {
+        let prefix = map[i];
+        if prefix == 0xfe {
+            // Long item: size in the next byte.
+            i += 3 + *map.get(i + 1)? as usize;
+            continue;
+        }
+        let size = [0, 1, 2, 4][(prefix & 3) as usize];
+        if prefix & 0xfc == 0x84 && size == 1 {
+            return map.get(i + 1).copied();
+        }
+        i += 1 + size;
+    }
+    None
+}
+
 fn main() {
     common::setup_logging("bluetooth", "usb", "btusbd", common::output_level(), common::file_level());
     let args: Vec<String> = std::env::args().collect();
@@ -300,6 +319,51 @@ fn main() {
                 info.hci_version, info.manufacturer
             );
             bthost::le::scan(mux, secs, want)
+        });
+        if let Err(e) = r {
+            eprintln!("btusbd: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    if args.len() >= 5 && args[1] == "--le-hid" {
+        let random = args.iter().any(|a| a == "random");
+        let secs = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(20);
+        let r = bthost::hci::BdAddr::parse(&args[4]).ok_or("bad address".to_string()).and_then(|addr| {
+            let mux = open(&args[2], &args[3]).and_then(transport::start)?;
+            mux.init("Redox")?;
+            let mut n = 0usize;
+            let mut hid: Option<hidinput::HidInput> = None;
+            let mut report_id: Option<u8> = None;
+            let mut display = if args.iter().any(|a| a == "input") {
+                Some(inputd::ProducerHandle::new().map_err(|e| format!("inputd: {e}"))?)
+            } else {
+                None
+            };
+            bthost::le::hid(mux, addr, random, secs, &mut |e| match e {
+                bthost::le::HidEvent::ReportMap(m) => {
+                    println!("report map: {m:02x?}");
+                    report_id = first_report_id(m);
+                    match hidinput::HidInput::new(m) {
+                        Ok(h) => hid = Some(h),
+                        Err(e) => eprintln!("btusbd: {e}"),
+                    }
+                }
+                bthost::le::HidEvent::Input(r) => {
+                    n += 1;
+                    if n <= 5 || n % 50 == 0 {
+                        println!("input report #{n}: {r:02x?}");
+                    }
+                    // GATT reports carry no report ID; the map's (single)
+                    // input report ID goes in front.
+                    let mut buf = Vec::with_capacity(r.len() + 1);
+                    buf.extend(report_id);
+                    buf.extend_from_slice(r);
+                    if let (Some(h), Some(d)) = (hid.as_mut(), display.as_mut()) {
+                        h.handle_report(&buf, d, &mut |_| {});
+                    }
+                }
+            })
         });
         if let Err(e) = r {
             eprintln!("btusbd: {e}");

@@ -9,6 +9,8 @@ log.workspace = true
 common = { path = "../../common" }
 xhcid = { path = "../../usb/xhcid" }
 bthost = { path = "../bthost" }
+hidinput = { path = "../../input/hidinput" }
+inputd = { path = "../../inputd" }
 
 [lints]
 workspace = true
