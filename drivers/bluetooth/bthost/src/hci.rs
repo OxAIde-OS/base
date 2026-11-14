@@ -162,7 +162,12 @@ pub fn command_complete(opcode: u16, status: u8, ret: &[u8]) -> Vec<u8> {
 /// ACL packet: handle (12 bits) + packet boundary flag (2 bits) + broadcast flag.
 pub fn acl(handle: u16, first: bool, data: &[u8]) -> Vec<u8> {
     // PB: 0b10 first automatically-flushable packet, 0b01 continuation.
-    let pb: u16 = if first { 0b10 } else { 0b01 };
+    // BTUSBD_PB0: first fragment as PB=00 (non-flushable start), as Linux sends.
+    let pb: u16 = if first {
+        if std::env::var_os("BTUSBD_PB0").is_some() { 0b00 } else { 0b10 }
+    } else {
+        0b01
+    };
     let hf = (handle & 0x0fff) | (pb << 12);
     let mut p = Vec::with_capacity(4 + data.len());
     p.extend_from_slice(&hf.to_le_bytes());
