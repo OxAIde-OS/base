@@ -1,0 +1,13 @@
+[package]
+name = "netlogd"
+description = "Forward the system log to a remote host over UDP"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc.workspace = true
+libredox.workspace = true
+redox_syscall.workspace = true
+
+[lints]
+workspace = true
