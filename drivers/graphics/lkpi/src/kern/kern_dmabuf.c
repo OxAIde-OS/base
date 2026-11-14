@@ -163,6 +163,20 @@ dma_buf_get(int fd)
 	return (db);
 }
 
+/* The size of the dma-buf behind a driver fd, or a negative errno. */
+long
+lkpi_dmabuf_size(int fd)
+{
+	struct dma_buf *db = dma_buf_get(fd);
+	long size;
+
+	if (IS_ERR(db))
+		return (PTR_ERR(db));
+	size = (long)db->size;
+	dma_buf_put(db);
+	return (size);
+}
+
 void
 get_dma_buf(struct dma_buf *db)
 {

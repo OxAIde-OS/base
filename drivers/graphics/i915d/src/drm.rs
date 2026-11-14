@@ -22,6 +22,13 @@ extern "C" {
     ) -> c_int;
     fn lkpi_dev_munmap(f: *mut LkpiDevFile, va: *mut c_void) -> c_int;
     fn lkpi_fd_close(fd: c_int) -> c_int;
+    fn lkpi_dmabuf_size(fd: c_int) -> c_long;
+}
+
+/// The size of the dma-buf behind a driver fd.
+pub fn dmabuf_size(fd: i32) -> Result<usize, Errno> {
+    let r = unsafe { lkpi_dmabuf_size(fd) };
+    if r < 0 { Err(r as Errno) } else { Ok(r as usize) }
 }
 
 /// Close a driver-created fd (dma-buf, sync_file, syncobj).

@@ -196,6 +196,29 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
         Ok(unsafe { ptr.add(offset as usize) } as usize)
     }
 
+    /// PRIME_FD_TO_HANDLE with a buffer fd from another scheme (relibc
+    /// sends the fd when both are not ours): the adapter imports it.
+    fn on_sendfd(
+        &mut self,
+        scheme_data: &mut Self::SchemeData,
+        req: &redox_scheme::SendFdRequest,
+    ) -> Result<usize> {
+        use redox_ioctl::drm as ipc;
+        if req.arg() != ipc::PRIME_FD_TO_HANDLE || req.num_fds() != 1 || scheme_data.socket.is_null() {
+            return Err(Error::new(EINVAL));
+        }
+        let mut fd = usize::MAX;
+        // SAFETY: the socket lives in the scheme's request handler for as
+        // long as the scheme serves requests.
+        let socket = unsafe { &*scheme_data.socket };
+        req.obtain_fd(socket, syscall::FobtainFdFlags::empty(), std::slice::from_mut(&mut fd))?;
+        let buffer = scheme_data.adapter.import_buffer(fd)?;
+        // FIXME reuse the id if this client already imported the buffer
+        self.next_buffer_id += 1;
+        self.buffers.insert(self.next_buffer_id, std::sync::Arc::new(buffer));
+        Ok(self.next_buffer_id as usize)
+    }
+
     fn on_close(self, scheme_data: &mut Self::SchemeData) {
         for &fb_id in self.fbs.keys() {
             disable_planes_with_fb(

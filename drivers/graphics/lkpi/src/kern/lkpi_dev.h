@@ -58,6 +58,9 @@ int lkpi_dev_munmap(struct lkpi_dev_file *f, void *va);
 /* Close a driver-created fd (dma-buf, sync_file, syncobj); -EBADF if none. */
 int lkpi_fd_close(int fd);
 
+/* The size of the dma-buf behind a driver fd, or a negative errno. */
+long lkpi_dmabuf_size(int fd);
+
 /*
  * Current readiness (LKPI_POLL*). Also arms the notify hook: the next wakeup
  * on the queue the driver polls calls notify(cookie) once; poll again to

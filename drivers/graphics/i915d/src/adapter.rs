@@ -398,17 +398,51 @@ impl GraphicsAdapter for DrmAdapter {
     }
 
     fn create_framebuffer(&mut self, buffer: &Self::Buffer) -> Self::Framebuffer {
+        self.create_framebuffer_with(buffer, buffer.width, buffer.height, buffer.pitch)
+    }
+
+    /// A dma-buf from i915d's render node (gpu.i915), sent here by a
+    /// display client: import it into the KMS file so it can be scanned out.
+    fn import_buffer(&mut self, fd: usize) -> syscall::Result<Self::Buffer> {
+        let fd = libredox::Fd::new(fd);
+        let driver_fd = fd
+            .call_rw(&mut [], syscall::CallFlags::empty(), &[crate::render::DMABUF_DRIVER_FD])
+            .map_err(|e| Error::new(e.errno()))? as i32;
+        let size = crate::drm::dmabuf_size(driver_fd).map_err(|e| Error::new((-e).max(1)))?;
+        // struct drm_prime_handle { handle, flags, fd }
+        let mut prime = [0u32; 3];
+        prime[2] = driver_fd as u32;
+        self.drm.ioctl(0x2e, &mut prime).map_err(|e| Error::new((-e).max(1)))?;
+        let handle = prime[0];
+        let mut md: drm_mode_map_dumb = unsafe { std::mem::zeroed() };
+        md.handle = handle;
+        self.drm.ioctl(nr::MODE_MAP_DUMB, &mut md).map_err(|e| Error::new((-e).max(1)))?;
+        let map = self.drm.mmap(md.offset, size).map_err(|e| Error::new((-e).max(1)))?;
+        log::info!("i915d: imported a dma-buf for scanout: handle {handle}, {size} bytes");
+        // Dropping `fd` closes the export; the handle keeps the object.
+        Ok(DumbBuffer {
+            drm: self.drm.clone(),
+            handle,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            size,
+            map: Arc::new(Mapping { drm: self.drm.clone(), ptr: map, size }),
+        })
+    }
+
+    fn create_framebuffer_with(&mut self, buffer: &Self::Buffer, width: u32, height: u32, pitch: u32) -> Self::Framebuffer {
         let mut fb = drm_mode_fb_cmd {
             fb_id: 0,
-            width: buffer.width,
-            height: buffer.height,
-            pitch: buffer.pitch,
+            width,
+            height,
+            pitch,
             bpp: 32,
             depth: 24,
             handle: buffer.handle,
         };
         self.drm.ioctl(nr::MODE_ADDFB, &mut fb).expect("i915d: ADDFB");
-        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, map: buffer.map.clone(), pitch: buffer.pitch }
+        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, map: buffer.map.clone(), pitch }
     }
 
     fn set_crtc(

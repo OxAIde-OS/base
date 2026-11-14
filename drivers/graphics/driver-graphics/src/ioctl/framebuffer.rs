@@ -56,7 +56,7 @@ pub(super) fn mode_add_fb<T: GraphicsAdapter>(
 
     // FIXME enforce driver reported framebuffer size requirements
 
-    let driver_data = adapter.create_framebuffer(buffer);
+    let driver_data = adapter.create_framebuffer_with(buffer, data.width(), data.height(), data.pitch());
     let fb = objects.add_framebuffer(KmsFramebuffer {
         width: data.width(),
         height: data.height(),
@@ -147,7 +147,7 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
 
     // FIXME enforce driver reported framebuffer size requirements
 
-    let driver_data = adapter.create_framebuffer(buffer);
+    let driver_data = adapter.create_framebuffer_with(buffer, data.width(), data.height(), data.pitches()[0]);
     let fb = objects.add_framebuffer(KmsFramebuffer {
         width: data.width(),
         height: data.height(),

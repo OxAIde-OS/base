@@ -209,6 +209,9 @@ struct Export {
     maps: HashMap<u64, *mut u8>,
 }
 
+/// Scheme call on an exported dma-buf: its driver fd (i915d-internal).
+pub const DMABUF_DRIVER_FD: u64 = u64::from_be_bytes(*b"RXDMABUF");
+
 const NR_PRIME_HANDLE_TO_FD: u32 = 0x2d;
 const NR_PRIME_FD_TO_HANDLE: u32 = 0x2e;
 const NR_SYNCOBJ_HANDLE_TO_FD: u32 = 0xc1;
@@ -308,7 +311,15 @@ impl SchemeSync for RenderScheme {
         Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
     }
 
-    fn call(&mut self, id: usize, payload: &mut [u8], metadata: &[u64], _ctx: &CallerCtx) -> Result<usize> {
+    fn call(&mut self, id: usize, payload: &mut [u8], metadata: &[u64], ctx: &CallerCtx) -> Result<usize> {
+        if let Some(e) = self.exports.get(&id) {
+            // i915d's display side, handed a dma-buf fd by a client, asks
+            // which driver fd it stands for. Only meaningful in-process.
+            if metadata.first() == Some(&DMABUF_DRIVER_FD) && ctx.pid == std::process::id() as usize && e.what == "dmabuf" {
+                return Ok(e.driver_fd as usize);
+            }
+            return Err(Error::new(EINVAL));
+        }
         let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
         let cmd = *metadata.first().ok_or(Error::new(EINVAL))? as u32;
         let nr = cmd & 0xff;
