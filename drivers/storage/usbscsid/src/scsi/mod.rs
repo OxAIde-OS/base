@@ -58,6 +58,8 @@ impl Scsi {
         let version = this.res_standard_inquiry_data().version();
         println!("Inquiry version: {}", version);
 
+        this.wait_ready(protocol)?;
+
         let (block_size, block_count) = {
             let (_, blkdescs, mode_page_iter) = this.get_mode_sense10(protocol)?;
 
@@ -81,6 +83,44 @@ impl Scsi {
         this.block_count = block_count;
 
         Ok(this)
+    }
+    /// Poll TEST UNIT READY until the medium is ready, the way Linux polls
+    /// removable media: card readers (the SP3's Realtek 0bda:0307) refresh
+    /// card detection on TEST UNIT READY, not on other commands. Waits
+    /// indefinitely in an empty reader; handles UNIT ATTENTION (card
+    /// changed) and "becoming ready".
+    pub fn wait_ready(&mut self, protocol: &mut dyn Protocol) -> Result<()> {
+        let mut said_empty = false;
+        let mut tries = 0u32;
+        loop {
+            self.command_buffer = [0u8; 16]; // TEST UNIT READY: opcode 0, 6 bytes
+            let status = protocol.send_command(&self.command_buffer[..6], DeviceReqData::NoData)?;
+            if !matches!(status, SendCommandStatus { kind: SendCommandStatusKind::Failed, .. }) {
+                if said_empty {
+                    eprintln!("usbscsid: medium inserted");
+                }
+                return Ok(());
+            }
+            self.get_ff_sense(protocol, 252)?;
+            let sense = *self.res_ff_sense_data();
+            let (key, asc) = (sense.b & 0x0F, sense.add_sense_code);
+            tries += 1;
+            match (key, asc) {
+                (2, 0x3A) => {
+                    if !said_empty {
+                        eprintln!("usbscsid: no medium present (empty card reader?), waiting for a card");
+                        said_empty = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                (6, _) => {}
+                (2, _) if tries < 40 => std::thread::sleep(std::time::Duration::from_millis(250)),
+                _ => {
+                    eprintln!("usbscsid: TEST UNIT READY: sense key {key:#x} asc {asc:#x}, continuing");
+                    return Ok(());
+                }
+            }
+        }
     }
     pub fn get_inquiry_alloc_len(&mut self, protocol: &mut dyn Protocol) -> Result<u16> {
         self.get_standard_inquiry_data(protocol, MIN_INQUIRY_ALLOC_LEN)?;
