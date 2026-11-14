@@ -414,10 +414,17 @@ impl GraphicsAdapter for DrmAdapter {
         prime[2] = driver_fd as u32;
         self.drm.ioctl(0x2e, &mut prime).map_err(|e| Error::new((-e).max(1)))?;
         let handle = prime[0];
-        let mut md: drm_mode_map_dumb = unsafe { std::mem::zeroed() };
-        md.handle = handle;
-        self.drm.ioctl(nr::MODE_MAP_DUMB, &mut md).map_err(|e| Error::new((-e).max(1)))?;
-        let map = self.drm.mmap(md.offset, size).map_err(|e| Error::new((-e).max(1)))?;
+        // Map the object's own pages write-back (I915_GEM_MMAP_OFFSET, WB),
+        // not through MAP_DUMB: the flush before scanout (Mapping::flush,
+        // clflush) must reach the lines the GPU wrote, which sit in the
+        // shared LLC that the display engine does not snoop. Through the
+        // dumb mapping it missed them and GPU-rendered frames showed black.
+        // struct drm_i915_gem_mmap_offset { u32 handle, pad; u64 offset, flags, extensions; }
+        let mut mo = [0u64; 4];
+        mo[0] = u64::from(handle);
+        mo[2] = 2; // I915_MMAP_OFFSET_WB
+        self.drm.ioctl(0x64, &mut mo).map_err(|e| Error::new((-e).max(1)))?;
+        let map = self.drm.mmap(mo[1], size).map_err(|e| Error::new((-e).max(1)))?;
         log::info!("i915d: imported a dma-buf for scanout: handle {handle}, {size} bytes");
         // Dropping `fd` closes the export; the handle keeps the object.
         Ok(DumbBuffer {
