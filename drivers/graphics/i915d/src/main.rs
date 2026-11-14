@@ -170,6 +170,12 @@ fn serve(scheme_name: &str, unique: String) -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--relay-test") {
+        render::relay_test();
+    }
+    if args.iter().any(|a| a == "--relay-child") {
+        render::relay_child();
+    }
     if args.iter().any(|a| a == "--render-test") {
         render::client_test(!args.iter().any(|a| a == "--gen7"));
     }
