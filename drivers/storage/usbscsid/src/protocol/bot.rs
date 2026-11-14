@@ -88,6 +88,10 @@ pub struct BulkOnlyTransport<'a> {
     bulk_out: XhciEndpHandle,
     bulk_in_num: u8,
     bulk_out_num: u8,
+    /// USB endpoint addresses (CLEAR_FEATURE takes these, not xhcid's
+    /// endpoint indices).
+    bulk_in_addr: u8,
+    bulk_out_addr: u8,
     max_lun: u8,
     current_tag: u32,
     interface_num: u8,
@@ -122,16 +126,13 @@ impl<'a> BulkOnlyTransport<'a> {
             bulk_out: handle.open_endpoint(bulk_out_num)?,
             bulk_in_num,
             bulk_out_num,
+            bulk_in_addr: endpoints[bulk_in_num as usize - 1].address,
+            bulk_out_addr: endpoints[bulk_out_num as usize - 1].address,
             handle,
             max_lun,
             current_tag: 0,
             interface_num: if_desc.number,
         };
-        // A previous instance may have died mid-command (killed, or a
-        // panic): start from a clean Bulk-Only state (BOT 5.3.4).
-        if let Err(err) = this.reset_recovery_force() {
-            eprintln!("usbscsid: initial reset recovery failed: {err:?}");
-        }
         Ok(this)
     }
     fn clear_stall_in(&mut self) -> Result<(), XhciClientHandleError> {
@@ -139,7 +140,7 @@ impl<'a> BulkOnlyTransport<'a> {
             self.bulk_in.reset(false)?;
             self.handle.clear_feature(
                 PortReqRecipient::Endpoint,
-                u16::from(self.bulk_in_num),
+                u16::from(self.bulk_in_addr),
                 FEATURE_ENDPOINT_HALT,
             )?;
         }
@@ -150,7 +151,7 @@ impl<'a> BulkOnlyTransport<'a> {
             self.bulk_out.reset(false)?;
             self.handle.clear_feature(
                 PortReqRecipient::Endpoint,
-                u16::from(self.bulk_out_num),
+                u16::from(self.bulk_out_addr),
                 FEATURE_ENDPOINT_HALT,
             )?;
         }
@@ -172,7 +173,7 @@ impl<'a> BulkOnlyTransport<'a> {
     /// report a halt the device still has).
     fn reset_recovery_force(&mut self) -> Result<(), ProtocolError> {
         bulk_only_mass_storage_reset(self.handle, self.interface_num.into())?;
-        for (ep, num) in [(&mut self.bulk_in, self.bulk_in_num), (&mut self.bulk_out, self.bulk_out_num)] {
+        for (ep, num) in [(&mut self.bulk_in, self.bulk_in_addr), (&mut self.bulk_out, self.bulk_out_addr)] {
             if ep.status()? == EndpointStatus::Halted {
                 ep.reset(false)?;
             }
@@ -260,7 +261,7 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
                 eprintln!("usbscsid: data-in failed ({err}), clearing halt");
                 self.bulk_in.reset(false).ok();
                 self.handle
-                    .clear_feature(PortReqRecipient::Endpoint, u16::from(self.bulk_in_num), FEATURE_ENDPOINT_HALT)
+                    .clear_feature(PortReqRecipient::Endpoint, u16::from(self.bulk_in_addr), FEATURE_ENDPOINT_HALT)
                     .ok();
                 Ok::<_, XhciClientHandleError>(PortTransferStatus { kind: PortTransferStatusKind::ShortPacket, bytes_transferred: 0 })
             })? {
@@ -295,7 +296,7 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
                 eprintln!("usbscsid: data-out failed ({err}), clearing halt");
                 self.bulk_out.reset(false).ok();
                 self.handle
-                    .clear_feature(PortReqRecipient::Endpoint, u16::from(self.bulk_out_num), FEATURE_ENDPOINT_HALT)
+                    .clear_feature(PortReqRecipient::Endpoint, u16::from(self.bulk_out_addr), FEATURE_ENDPOINT_HALT)
                     .ok();
                 Ok::<_, XhciClientHandleError>(PortTransferStatus { kind: PortTransferStatusKind::ShortPacket, bytes_transferred: 0 })
             })? {
