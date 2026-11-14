@@ -132,7 +132,7 @@ fn open(scheme: &str, port: &str) -> Result<Hci, String> {
     let bulk_in = bulk(true).ok_or("no bulk IN endpoint")?;
     let bulk_out = bulk(false).ok_or("no bulk OUT endpoint")?;
     log::info!(
-        "btusbd: {} {} ({:04x}:{:04x}), interface {}, event endpoint {}",
+        "btusbd: {} {} ({:04x}:{:04x}), interface {}, endpoints: event {}, bulk in {bulk_in}, bulk out {bulk_out}",
         desc.manufacturer_str.as_deref().unwrap_or("?"),
         desc.product_str.as_deref().unwrap_or("?"),
         desc.vendor,
@@ -293,7 +293,8 @@ fn first_report_id(map: &[u8]) -> Option<u8> {
 }
 
 fn main() {
-    common::setup_logging("bluetooth", "usb", "btusbd", common::output_level(), common::file_level());
+    let level = if std::env::var_os("BTUSBD_DEBUG").is_some() { log::LevelFilter::Debug } else { common::output_level() };
+    common::setup_logging("bluetooth", "usb", "btusbd", level, level);
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 4 && args[1] == "--probe" {
         if let Err(e) = probe(&args[2], &args[3]) {

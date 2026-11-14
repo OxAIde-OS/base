@@ -1234,6 +1234,7 @@ impl<const N: usize> Xhci<N> {
                     EndpointState {
                         transfer: super::RingOrStreams::Streams(array),
                         driver_if_state: EndpIfState::Init,
+                        flush_pending: false,
                     },
                 );
 
@@ -1252,6 +1253,7 @@ impl<const N: usize> Xhci<N> {
                     EndpointState {
                         transfer: super::RingOrStreams::Ring(ring),
                         driver_if_state: EndpIfState::Init,
+                        flush_pending: false,
                     },
                 );
                 ring_ptr
@@ -2176,6 +2178,7 @@ impl<const N: usize> Xhci<N> {
                         ep_state.driver_if_state
                     );
                     ep_state.driver_if_state = EndpIfState::Init;
+                    ep_state.flush_pending = true;
                 }
                 drop(port_state);
 
@@ -2739,6 +2742,34 @@ impl<const N: usize> Xhci<N> {
     pub fn slot(&self, port_num: PortId) -> Result<u8> {
         Ok(self.port_states.get(&port_num).ok_or(Error::new(EIO))?.slot)
     }
+    /// Drop every TRB still queued on an endpoint (left by a client that
+    /// died mid-transfer): Stop Endpoint, then move the dequeue pointer to
+    /// the ring's enqueue position.
+    async fn flush_endpoint(&self, port_num: PortId, endp_num: EndpNum) -> Result<()> {
+        let (slot, dci) = {
+            let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
+            let endp_desc = port_state.get_endp_desc(endp_num).ok_or(Error::new(EBADFD))?;
+            (port_state.slot, endp_desc.xhci_dci())
+        };
+        let (event_trb, command_trb) = self
+            .execute_command(|trb, cycle| trb.stop_endpoint(slot, dci, false, cycle))
+            .await;
+        if let Err(err) = handle_event_trb("STOP_ENDPOINT", &event_trb, &command_trb) {
+            // Context state error: it was already stopped.
+            log::debug!("stop endpoint: {err}");
+        }
+        let deque = {
+            let mut port_state = self.port_states.get_mut(&port_num).ok_or(Error::new(EBADFD))?;
+            let ep = port_state.endpoint_states.get_mut(&endp_num).ok_or(Error::new(EBADFD))?;
+            match &mut ep.transfer {
+                super::RingOrStreams::Ring(ring) => ring.register(),
+                super::RingOrStreams::Streams(_) => return Err(Error::new(EOPNOTSUPP)),
+            }
+        };
+        self.set_tr_deque_ptr(port_num, endp_num, deque).await?;
+        log::info!("port {port_num} endpoint {endp_num:?}: stale transfers dropped");
+        Ok(())
+    }
     pub async fn set_tr_deque_ptr(
         &self,
         port_num: PortId,
@@ -2776,6 +2807,16 @@ impl<const N: usize> Xhci<N> {
         endp_num: EndpNum,
         buf: &[u8],
     ) -> Result<usize> {
+        let flush = {
+            let mut port_state = self.port_states.get_mut(&port_num).ok_or(Error::new(EBADF))?;
+            let ep = port_state.endpoint_states.get_mut(&endp_num).ok_or(Error::new(EBADF))?;
+            std::mem::take(&mut ep.flush_pending)
+        };
+        if flush {
+            if let Err(err) = self.flush_endpoint(port_num, endp_num).await {
+                log::warn!("port {port_num} endpoint {endp_num:?}: flushing stale transfers failed: {err}");
+            }
+        }
         let mut port_state = self
             .port_states
             .get_mut(&port_num)

@@ -292,9 +292,20 @@ impl Mux {
         let rx = self.mux_rx.lock().unwrap();
         while rx.try_recv().is_ok() {}
         self.send_command(Client::Mux, hci::command(opcode, params));
-        let ev = rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| format!("HCI command {opcode:#06x}: no answer"))?;
+        let ev = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(ev) => ev,
+            Err(_) => {
+                // Forget the command and give the credit back, so a retry
+                // can go out.
+                let mut st = self.state.lock().unwrap();
+                if let Some(i) = st.inflight.iter().position(|(o, c)| *o == opcode && *c == Client::Mux) {
+                    st.inflight.remove(i);
+                }
+                st.credits = st.credits.max(1);
+                self.pump(&mut st);
+                return Err(format!("HCI command {opcode:#06x}: no answer"));
+            }
+        };
         let status = if ev[0] == ev::COMMAND_COMPLETE { ev.get(5) } else { ev.get(2) }.copied().unwrap_or(0xff);
         if status != 0 {
             return Err(format!("HCI command {opcode:#06x}: {} ({status:#04x})", hci::status_name(status)));
@@ -304,7 +315,17 @@ impl Mux {
 
     /// Controller-wide setup, done once before either host starts.
     pub fn init(&self, local_name: &str) -> Result<ControllerInfo, String> {
-        self.call(op::RESET, &[])?;
+        // The first event can be lost when a previous client left a stale
+        // transfer on the event endpoint; reset again in that case.
+        let mut reset = self.call(op::RESET, &[]);
+        for _ in 0..2 {
+            if reset.is_ok() {
+                break;
+            }
+            log::warn!("bthost: {}; resetting again", reset.as_ref().unwrap_err());
+            reset = self.call(op::RESET, &[]);
+        }
+        reset?;
         let mut info = ControllerInfo::default();
         let v = self.call(op::READ_LOCAL_VERSION, &[])?;
         if v.len() >= 6 {
