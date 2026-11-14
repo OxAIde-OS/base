@@ -455,12 +455,25 @@ impl SchemeSync for RenderScheme {
             stat.st_mode = syscall::flag::MODE_DIR | 0o755;
         } else if self.clients.contains_key(&id) || self.paths.contains(&id) {
             stat.st_mode = syscall::flag::MODE_CHR | 0o666;
-        } else if self.exports.contains_key(&id) {
+        } else if let Some(e) = self.exports.get(&id) {
             stat.st_mode = syscall::flag::MODE_FILE | 0o600;
+            if e.what == "dmabuf" {
+                stat.st_size = crate::drm::dmabuf_size(e.driver_fd).unwrap_or(0) as u64;
+            }
         } else {
             return Err(Error::new(EBADF));
         }
         Ok(())
+    }
+
+    /// lseek(SEEK_END) on a dma-buf fd gives its size, as on Linux; Mesa
+    /// sizes imported buffers this way (iris left them at 0 bytes of GPU
+    /// address space, and rendering into one overwrote its neighbours).
+    fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
+        match self.exports.get(&id) {
+            Some(e) if e.what == "dmabuf" => crate::drm::dmabuf_size(e.driver_fd).map(|s| s as u64).map_err(|e| errno(-e)),
+            _ => Err(Error::new(syscall::error::ESPIPE)),
+        }
     }
 
     // relibc routes an fd's DRM ioctls here when its path is /scheme/gpu.*.
