@@ -212,16 +212,51 @@ int main(int argc, char **argv) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glViewport(0, 0, sw, sh);
 
+    /* GPUCOMP_ORDER=late: like Orbital, put the screen buffer on the display
+     * first, then render frames into it, each followed by DIRTYFB. */
+    uint32_t late_fb = 0;
+    if (show && getenv("GPUCOMP_ORDER") && strcmp(getenv("GPUCOMP_ORDER"), "late") == 0) {
+        uint32_t h = 0;
+        if (drmPrimeFDToHandle(disp, scr.fd, &h) || drmModeAddFB(disp, sw, sh, 24, 32, scr.pitch, h, &late_fb) ||
+            drmModeSetCrtc(disp, crtc_id, late_fb, 0, 0, &conn_id, 1, &mode)) {
+            printf("gpucomp: late scanout: %s\n", strerror(errno));
+            return 1;
+        }
+        printf("gpucomp: late order: screen buffer on the display before rendering (fb %u)\n", late_fb);
+    }
     double t0 = now_ms();
     int frames = 100;
     for (int i = 0; i < frames; i++) {
-        glClearColor(0.25f, 0.25f, 0.25f, 1.0f); /* grey desktop */
+        /* GPUCOMP_BG=r,g,b (0-255): desktop colour, to tell test runs apart. */
+        float bg[3] = { 0.25f, 0.25f, 0.25f };
+        if (getenv("GPUCOMP_BG")) {
+            int r = 64, g = 64, b = 64;
+            sscanf(getenv("GPUCOMP_BG"), "%d,%d,%d", &r, &g, &b);
+            bg[0] = r / 255.0f; bg[1] = g / 255.0f; bg[2] = b / 255.0f;
+        }
+        glClearColor(bg[0], bg[1], bg[2], 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         if (!m_clear_only)
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glFinish();
+        if (late_fb) {
+            if (getenv("GPUCOMP_CLFLUSH")) {
+                for (size_t off = 0; off < (size_t)scr.pitch * sh; off += 64)
+                    __builtin_ia32_clflush((char *)scr.px + off);
+                __builtin_ia32_mfence();
+            }
+            drmModeClip clip = { 0, 0, (uint16_t)sw, (uint16_t)sh };
+            drmModeDirtyFB(disp, late_fb, &clip, 1);
+        }
     }
     double per = (now_ms() - t0) / frames;
+    if (late_fb) {
+        printf("gpucomp: late order: %d frames rendered and dirtied%s; holding\n", frames,
+               getenv("GPUCOMP_CLFLUSH") ? " (with clflush)" : "");
+        sleep(getenv("SHOW_SECS") ? atoi(getenv("SHOW_SECS")) : 5);
+        drmModeRmFB(disp, late_fb);
+        return 0;
+    }
     printf("gpucomp: mode %s: %d frames done, glGetError %#x\n", modearg, frames, glGetError());
     if (m_tex_only) {
         uint32_t px[4] = { 0 };

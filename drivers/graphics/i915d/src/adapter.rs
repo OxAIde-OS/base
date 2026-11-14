@@ -449,6 +449,7 @@ impl GraphicsAdapter for DrmAdapter {
             handle: buffer.handle,
         };
         self.drm.ioctl(nr::MODE_ADDFB, &mut fb).expect("i915d: ADDFB");
+        log::info!("i915d: fb {} = buffer handle {} ({width}x{height}, pitch {pitch})", fb.fb_id, buffer.handle);
         DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, map: buffer.map.clone(), pitch }
     }
 
