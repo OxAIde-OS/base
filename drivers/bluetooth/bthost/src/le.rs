@@ -221,7 +221,7 @@ pub enum HidEvent<'a> {
 
 /// Connect to an LE HID device (HID over GATT), pair (Just Works), read its
 /// report map and stream input reports to `sink` for `secs` seconds
-/// (0 = until disconnected).
+/// (0 = until disconnected). Standalone: runs its own TrouBLE stack.
 pub fn hid(mux: Arc<Mux>, addr: crate::hci::BdAddr, random: bool, secs: u64, sink: &mut dyn FnMut(HidEvent)) -> Result<(), String> {
     let controller: LeController = ExternalController::new(LeTransport::new(mux));
     let mut resources: HostResources<DefaultPacketPool, 2, 4> = HostResources::new();
@@ -229,107 +229,192 @@ pub fn hid(mux: Arc<Mux>, addr: crate::hci::BdAddr, random: bool, secs: u64, sin
         .set_io_capabilities(IoCapabilities::NoInputNoOutput)
         .build();
     let mut runner = stack.runner();
+    futures::executor::block_on(async {
+        match select(runner.run(), hid_session(&stack, addr, random, secs, sink)).await {
+            Either::First(r) => r.map_err(|e| format!("LE host stopped: {e:?}")),
+            Either::Second(r) => r,
+        }
+    })
+}
+
+pub type LeStack<'a> = Stack<'a, LeController, DefaultPacketPool>;
+pub type Resources = HostResources<DefaultPacketPool, 4, 8>;
+
+pub fn new_controller(mux: Arc<Mux>) -> LeController {
+    ExternalController::new(LeTransport::new(mux))
+}
+
+/// The daemon's LE stack: central role, Just Works pairing.
+pub fn build_stack<'a>(controller: LeController, resources: &'a mut Resources) -> LeStack<'a> {
+    trouble_host::new(controller, resources).set_io_capabilities(IoCapabilities::NoInputNoOutput).build()
+}
+
+/// One LE HID session on a running stack (its runner polled elsewhere).
+pub async fn hid_session(
+    stack: &LeStack<'_>,
+    addr: crate::hci::BdAddr,
+    random: bool,
+    secs: u64,
+    sink: &mut dyn FnMut(HidEvent),
+) -> Result<(), String> {
     let mut central = stack.central();
     let target = Address {
         kind: if random { AddrKind::RANDOM } else { AddrKind::PUBLIC },
         addr: BdAddr::new(addr.0),
     };
     let sink = std::cell::RefCell::new(sink);
+    let config = ConnectConfig {
+        scan_config: ScanConfig { filter_accept_list: &[target], ..Default::default() },
+        connect_params: Default::default(),
+    };
+    let conn = embassy_time::with_timeout(Duration::from_secs(30), central.connect(&config))
+        .await
+        .map_err(|_| "LE connect: device not found within 30 s".to_string())?
+        .map_err(|e| format!("LE connect: {e:?}"))?;
+    log::info!("bthost: LE connected to {addr}");
+    conn.request_security().map_err(|e| format!("request security: {e:?}"))?;
+    loop {
+        match embassy_time::with_timeout(Duration::from_secs(30), conn.next()).await {
+            Err(_) => return Err("pairing timed out".to_string()),
+            Ok(ConnectionEvent::PairingComplete { security_level, bond }) => {
+                println!(
+                    "bthost: paired ({security_level:?}){}",
+                    if bond.is_some() { ", bonded" } else { "" }
+                );
+                break;
+            }
+            Ok(ConnectionEvent::Encrypted { security_level, .. }) => {
+                println!("bthost: link encrypted ({security_level:?})");
+                break;
+            }
+            Ok(ConnectionEvent::PairingFailed(e)) => return Err(format!("pairing failed: {e:?}")),
+            Ok(ConnectionEvent::Disconnected { reason }) => return Err(format!("disconnected: {reason:?}")),
+            Ok(ConnectionEvent::PassKeyConfirm(_)) | Ok(ConnectionEvent::PassKeyDisplay(_)) => {
+                return Err("device wants passkey confirmation; not supported yet".to_string())
+            }
+            Ok(_) => {}
+        }
+    }
 
-    futures::executor::block_on(async {
-        let work = async {
-            let config = ConnectConfig {
-                scan_config: ScanConfig { filter_accept_list: &[target], ..Default::default() },
-                connect_params: Default::default(),
-            };
-            let conn = embassy_time::with_timeout(Duration::from_secs(30), central.connect(&config))
+    let client = GattClient::<LeController, DefaultPacketPool, 10>::new(&stack, &conn)
+        .await
+        .map_err(|e| format!("GATT: {e:?}"))?;
+    let gatt = async {
+        let services = client
+            .services_by_uuid(&Uuid::new_short(UUID_HID_SERVICE))
+            .await
+            .map_err(|e| format!("service discovery: {e:?}"))?;
+        let service = services.first().ok_or("no HID service")?;
+        let chars: heapless::Vec<Characteristic<[u8]>, 16> =
+            client.characteristics(service).await.map_err(|e| format!("characteristics: {e:?}"))?;
+        println!("bthost: HID service with {} characteristics", chars.len());
+        // Report Protocol mode (1), in case the device booted in boot mode.
+        if let Some(pm) = chars.iter().find(|c| c.uuid == Uuid::new_short(UUID_PROTOCOL_MODE)) {
+            let _ = client.write_characteristic_without_response(pm, &[1]).await;
+        }
+        if let Some(map) = chars.iter().find(|c| c.uuid == Uuid::new_short(UUID_REPORT_MAP)) {
+            let mut buf = [0u8; 512];
+            let n = client
+                .read_handle_blob(map.handle, 0, &mut buf)
                 .await
-                .map_err(|_| "LE connect: device not found within 30 s".to_string())?
-                .map_err(|e| format!("LE connect: {e:?}"))?;
-            println!("bthost: LE connected to {}", addr.full());
-
-            conn.request_security().map_err(|e| format!("request security: {e:?}"))?;
+                .map_err(|e| format!("read report map: {e:?}"))?;
+            println!("bthost: report map {n} bytes");
+            (sink.borrow_mut())(HidEvent::ReportMap(&buf[..n]));
+        }
+        let mut listeners = Vec::new();
+        for c in chars.iter().filter(|c| c.uuid == Uuid::new_short(UUID_REPORT) && c.cccd_handle.is_some()) {
+            match client.subscribe(c, false).await {
+                Ok(l) => listeners.push(l),
+                Err(e) => log::warn!("bthost: subscribing to report {:#06x}: {e:?}", c.handle),
+            }
+        }
+        println!("bthost: listening on {} input report(s)", listeners.len());
+        let mut listener = listeners.into_iter().next().ok_or("no input report characteristic")?;
+        let stream = async {
             loop {
-                match embassy_time::with_timeout(Duration::from_secs(30), conn.next()).await {
-                    Err(_) => return Err("pairing timed out".to_string()),
-                    Ok(ConnectionEvent::PairingComplete { security_level, bond }) => {
-                        println!(
-                            "bthost: paired ({security_level:?}){}",
-                            if bond.is_some() { ", bonded" } else { "" }
-                        );
-                        break;
-                    }
-                    Ok(ConnectionEvent::Encrypted { security_level, .. }) => {
-                        println!("bthost: link encrypted ({security_level:?})");
-                        break;
-                    }
-                    Ok(ConnectionEvent::PairingFailed(e)) => return Err(format!("pairing failed: {e:?}")),
-                    Ok(ConnectionEvent::Disconnected { reason }) => return Err(format!("disconnected: {reason:?}")),
-                    Ok(ConnectionEvent::PassKeyConfirm(_)) | Ok(ConnectionEvent::PassKeyDisplay(_)) => {
-                        return Err("device wants passkey confirmation; not supported yet".to_string())
-                    }
-                    Ok(_) => {}
+                let n = listener.next().await;
+                (sink.borrow_mut())(HidEvent::Input(n.as_ref()));
+            }
+        };
+        let gone = async {
+            loop {
+                if let ConnectionEvent::Disconnected { reason } = conn.next().await {
+                    log::info!("bthost: LE HID {addr} disconnected: {reason:?}");
+                    break;
                 }
             }
-
-            let client = GattClient::<LeController, DefaultPacketPool, 10>::new(&stack, &conn)
-                .await
-                .map_err(|e| format!("GATT: {e:?}"))?;
-            let gatt = async {
-                let services = client
-                    .services_by_uuid(&Uuid::new_short(UUID_HID_SERVICE))
-                    .await
-                    .map_err(|e| format!("service discovery: {e:?}"))?;
-                let service = services.first().ok_or("no HID service")?;
-                let chars: heapless::Vec<Characteristic<[u8]>, 16> =
-                    client.characteristics(service).await.map_err(|e| format!("characteristics: {e:?}"))?;
-                println!("bthost: HID service with {} characteristics", chars.len());
-                // Report Protocol mode (1), in case the device booted in boot mode.
-                if let Some(pm) = chars.iter().find(|c| c.uuid == Uuid::new_short(UUID_PROTOCOL_MODE)) {
-                    let _ = client.write_characteristic_without_response(pm, &[1]).await;
-                }
-                if let Some(map) = chars.iter().find(|c| c.uuid == Uuid::new_short(UUID_REPORT_MAP)) {
-                    let mut buf = [0u8; 512];
-                    let n = client
-                        .read_handle_blob(map.handle, 0, &mut buf)
-                        .await
-                        .map_err(|e| format!("read report map: {e:?}"))?;
-                    println!("bthost: report map {n} bytes");
-                    (sink.borrow_mut())(HidEvent::ReportMap(&buf[..n]));
-                }
-                let mut listeners = Vec::new();
-                for c in chars.iter().filter(|c| c.uuid == Uuid::new_short(UUID_REPORT) && c.cccd_handle.is_some()) {
-                    match client.subscribe(c, false).await {
-                        Ok(l) => listeners.push(l),
-                        Err(e) => log::warn!("bthost: subscribing to report {:#06x}: {e:?}", c.handle),
-                    }
-                }
-                println!("bthost: listening on {} input report(s)", listeners.len());
-                let mut listener = listeners.into_iter().next().ok_or("no input report characteristic")?;
-                let stream = async {
-                    loop {
-                        let n = listener.next().await;
-                        (sink.borrow_mut())(HidEvent::Input(n.as_ref()));
-                    }
-                };
-                if secs == 0 {
-                    stream.await
-                } else {
-                    let _ = embassy_time::with_timeout(Duration::from_secs(secs), stream).await;
-                }
-                Ok::<(), String>(())
-            };
-            let r = match select(client.task(), gatt).await {
-                Either::First(r) => r.map_err(|e| format!("GATT client stopped: {e:?}")),
-                Either::Second(r) => r,
-            };
-            conn.disconnect();
-            Timer::after(Duration::from_millis(200)).await;
-            r
         };
-        match select(runner.run(), work).await {
-            Either::First(r) => r.map_err(|e| format!("LE host stopped: {e:?}")),
-            Either::Second(r) => r,
+        let live = select(stream, gone);
+        if secs == 0 {
+            live.await;
+        } else {
+            let _ = embassy_time::with_timeout(Duration::from_secs(secs), live).await;
         }
-    })
+        Ok::<(), String>(())
+    };
+    let r = match select(client.task(), gatt).await {
+        Either::First(r) => r.map_err(|e| format!("GATT client stopped: {e:?}")),
+        Either::Second(r) => r,
+    };
+    conn.disconnect();
+    Timer::after(Duration::from_millis(200)).await;
+    r
+}
+
+/// Advertising reports collected while a scan is active (daemon use: the
+/// runner is started with this as its event handler).
+#[derive(Default)]
+pub struct ScanCollector {
+    found: std::cell::RefCell<Option<std::collections::BTreeMap<[u8; 6], LeFound>>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LeFound {
+    pub addr: crate::hci::BdAddr,
+    pub random: bool,
+    pub rssi: i8,
+    pub name: Option<String>,
+}
+
+impl EventHandler for ScanCollector {
+    fn on_adv_reports(&self, reports: LeAdvReportsIter) {
+        if let Some(m) = self.found.borrow_mut().as_mut() {
+            for r in reports.flatten() {
+                let addr = r.addr.into_inner();
+                let e = m.entry(addr).or_insert_with(|| LeFound {
+                    addr: crate::hci::BdAddr(addr),
+                    random: r.addr_kind.into_inner() != 0,
+                    rssi: r.rssi,
+                    name: None,
+                });
+                e.rssi = r.rssi;
+                if let Some(n) = adv_name(r.data) {
+                    e.name = Some(n);
+                }
+            }
+        }
+    }
+}
+
+/// Scan for `secs` seconds on a running stack whose runner uses `collector`.
+pub async fn scan_with(stack: &LeStack<'_>, collector: &ScanCollector, secs: u64) -> Result<Vec<LeFound>, String> {
+    let mut central = stack.central();
+    let mut scanner = Scanner::new(&mut central);
+    *collector.found.borrow_mut() = Some(Default::default());
+    let config = ScanConfig {
+        active: true,
+        interval: Duration::from_millis(60),
+        window: Duration::from_millis(30),
+        ..Default::default()
+    };
+    let r = match scanner.scan(&config).await {
+        Ok(session) => {
+            Timer::after(Duration::from_secs(secs)).await;
+            session.stop().await;
+            Ok(())
+        }
+        Err(e) => Err(format!("LE scan: {e:?}")),
+    };
+    let found = collector.found.borrow_mut().take().unwrap_or_default();
+    r.map(|_| found.into_values().collect())
 }

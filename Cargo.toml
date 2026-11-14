@@ -30,6 +30,7 @@ members = [
     "drivers/pciprobe",
     "drivers/graphics/backlight",
     "drivers/power/battery",
+    "drivers/bluetooth/btctl",
     "drivers/bluetooth/bthost",
     "drivers/bluetooth/btusbd",
     "drivers/input/i2chidd",

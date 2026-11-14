@@ -11,6 +11,10 @@ xhcid = { path = "../../usb/xhcid" }
 bthost = { path = "../bthost" }
 hidinput = { path = "../../input/hidinput" }
 inputd = { path = "../../inputd" }
+futures.workspace = true
+redox-scheme.workspace = true
+redox_syscall.workspace = true
+scheme-utils = { path = "../../../scheme-utils" }
 
 [lints]
 workspace = true

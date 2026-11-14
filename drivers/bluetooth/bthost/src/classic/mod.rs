@@ -7,6 +7,7 @@
 //! capability requests, L2CAP signalling) and wakes whatever awaits the
 //! rest (command completions, connection events, channel data).
 
+pub mod hid;
 pub mod l2cap;
 pub mod sdp;
 
@@ -92,7 +93,7 @@ pub struct Host {
     st: RefCell<State>,
     credits: Cell<u16>,
     acl_len: usize,
-    pub(crate) keys: RefCell<KeyStore>,
+    pub keys: RefCell<KeyStore>,
     /// Let devices we have no key for pair (Just Works) when they connect.
     pub pairable: Cell<bool>,
     /// Test hook: when set, raw incoming ACL packets go here instead of L2CAP.
@@ -463,6 +464,15 @@ impl Host {
         }
         let name = &e[9..];
         Ok(String::from_utf8_lossy(name.split(|&b| b == 0).next().unwrap_or(&[])).into_owned())
+    }
+
+    pub fn addr_of(&self, handle: u16) -> Option<BdAddr> {
+        self.st.borrow().conns.get(&handle).map(|c| c.addr)
+    }
+
+    /// Open ACL links: (handle, address, encrypted).
+    pub fn connections(&self) -> Vec<(u16, BdAddr, bool)> {
+        self.st.borrow().conns.iter().map(|(h, c)| (*h, c.addr, c.encrypted)).collect()
     }
 
     pub fn handle_of(&self, addr: &BdAddr) -> Option<u16> {
