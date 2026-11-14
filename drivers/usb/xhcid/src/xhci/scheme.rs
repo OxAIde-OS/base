@@ -790,7 +790,8 @@ impl<const N: usize> Xhci<N> {
                 trb.set_tr_deque_ptr(
                     deque_ptr_and_cycle,
                     cycle,
-                    StreamContextType::PrimaryRing,
+                    // No streams on EP0: SCT must be 0 (xHCI 6.4.3.9).
+                    StreamContextType::SecondaryRing,
                     0,
                     EP0_DCI,
                     slot,
@@ -1510,6 +1511,15 @@ impl<const N: usize> Xhci<N> {
                     // set the interrupt on completion (IOC) flag for the last trb.
                     let ioc = bytes_left <= max_transfer_size as usize;
                     let chain = !ioc;
+
+                    // TD Size: packets still to come after this TRB, 0 on the
+                    // last TRB of the TD (xHCI 4.11.2.4). It used to be 16
+                    // for every TRB.
+                    let remaining = bytes_left - len as usize;
+                    let estimated_td_size = cmp::min(
+                        div_round_up(remaining, usize::from(max_packet_size).max(1)),
+                        0x1F,
+                    ) as u8;
 
                     let interrupter = 0;
                     let ent = false;
@@ -2777,12 +2787,23 @@ impl<const N: usize> Xhci<N> {
         deque_ptr_and_cycle: u64,
     ) -> Result<()> {
         // Copy what we need and drop the port_states guard before awaiting.
-        let (slot, endp_xhci_dci) = {
+        let (slot, endp_xhci_dci, has_streams) = {
             let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
             let endp_desc = port_state
                 .get_endp_desc(endp_num)
                 .ok_or(Error::new(EBADFD))?;
-            (port_state.slot, endp_desc.xhci_dci())
+            let has_streams = matches!(
+                port_state.endpoint_states.get(&endp_num).map(|e| &e.transfer),
+                Some(super::RingOrStreams::Streams(_))
+            );
+            (port_state.slot, endp_desc.xhci_dci(), has_streams)
+        };
+        // Without streams, SCT and Stream ID must be 0 (xHCI 6.4.3.9);
+        // SCT=1 here made the command fail with a TRB Error.
+        let (sct, stream_id) = if has_streams {
+            (StreamContextType::PrimaryRing, 1)
+        } else {
+            (StreamContextType::SecondaryRing, 0)
         };
 
         let (event_trb, command_trb) = self
@@ -2790,8 +2811,8 @@ impl<const N: usize> Xhci<N> {
                 trb.set_tr_deque_ptr(
                     deque_ptr_and_cycle,
                     cycle,
-                    StreamContextType::PrimaryRing,
-                    1,
+                    sct,
+                    stream_id,
                     endp_xhci_dci,
                     slot,
                 )
