@@ -33,6 +33,10 @@ pub(crate) struct DrmHandle<T: GraphicsAdapter> {
     pub(crate) supports_redox_hotplug_events: bool,
     pub(crate) fbs: BTreeMap<KmsObjectId, KmsRcObjectRef<KmsFramebuffer<T>>>,
     pub(crate) next_buffer_id: u32,
+    /// Handle of the buffer last imported by sendfd (PRIME_FD_TO_HANDLE from
+    /// another scheme). The kernel answers a sendfd call with the number of
+    /// fds sent, not the scheme's reply, so the client asks for it after.
+    pub(crate) last_import: Option<u32>,
     pub(crate) buffers: HashMap<u32, Arc<T::Buffer>>,
     events: VecDeque<Box<[u8]>>,
     requested_events: EventFlags,
@@ -50,6 +54,7 @@ impl<T: GraphicsAdapter> DrmHandle<T> {
             supports_redox_hotplug_events: false,
             fbs: BTreeMap::new(),
             next_buffer_id: 0,
+            last_import: None,
             buffers: HashMap::new(),
             events: VecDeque::new(),
             requested_events: EventFlags::empty(),
@@ -216,6 +221,7 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
         // FIXME reuse the id if this client already imported the buffer
         self.next_buffer_id += 1;
         self.buffers.insert(self.next_buffer_id, std::sync::Arc::new(buffer));
+        self.last_import = Some(self.next_buffer_id);
         Ok(self.next_buffer_id as usize)
     }
 

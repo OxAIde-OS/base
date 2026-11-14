@@ -27,6 +27,12 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
     payload: &mut [u8],
 ) -> syscall::Result<usize> {
     match cmd {
+        // After a sendfd import (see DrmHandle::last_import): its handle.
+        ipc::PRIME_FD_TO_HANDLE => handle
+            .last_import
+            .take()
+            .map(|h| h as usize)
+            .ok_or(Error::new(EINVAL)),
         ipc::VERSION => ipc::DrmVersion::with(payload, |data| driver_info::version(adapter, data)),
         ipc::GET_UNIQUE => {
             ipc::DrmUnique::with(payload, |data| driver_info::get_unique(handle, data))
