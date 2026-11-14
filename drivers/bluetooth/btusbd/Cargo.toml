@@ -8,6 +8,7 @@ edition = "2021"
 log.workspace = true
 common = { path = "../../common" }
 xhcid = { path = "../../usb/xhcid" }
+bthost = { path = "../bthost" }
 
 [lints]
 workspace = true

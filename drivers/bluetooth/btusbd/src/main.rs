@@ -13,6 +13,8 @@
 //! (1286:204B) that appears on xHCI port 6 once mrvl8897d has loaded the
 //! combined Wi-Fi/Bluetooth firmware.
 
+mod transport;
+
 use std::str::FromStr;
 
 use xhcid_interface::{
@@ -37,10 +39,12 @@ const EV_LE_META: u8 = 0x3e;
 const EV_COMMAND_COMPLETE: u8 = 0x0e;
 const EV_COMMAND_STATUS: u8 = 0x0f;
 
-struct Hci {
+pub struct Hci {
     handle: XhciClientHandle,
     events: XhciEndpHandle,
     interface: u16,
+    bulk_in: u8,
+    bulk_out: u8,
 }
 
 impl Hci {
@@ -118,6 +122,15 @@ fn open(scheme: &str, port: &str) -> Result<Hci, String> {
         .position(|e| e.address & 0x80 != 0 && e.attributes & 3 == 3)
         .ok_or("no interrupt IN endpoint")? as u8
         + 1;
+    let bulk = |dir_in: bool| {
+        iface
+            .endpoints
+            .iter()
+            .position(|e| (e.address & 0x80 != 0) == dir_in && e.attributes & 3 == 2)
+            .map(|i| i as u8 + 1)
+    };
+    let bulk_in = bulk(true).ok_or("no bulk IN endpoint")?;
+    let bulk_out = bulk(false).ok_or("no bulk OUT endpoint")?;
     log::info!(
         "btusbd: {} {} ({:04x}:{:04x}), interface {}, event endpoint {}",
         desc.manufacturer_str.as_deref().unwrap_or("?"),
@@ -136,7 +149,7 @@ fn open(scheme: &str, port: &str) -> Result<Hci, String> {
         })
         .map_err(|e| format!("configure: {e}"))?;
     let events = handle.open_endpoint(event_ep).map_err(|e| format!("event endpoint: {e}"))?;
-    Ok(Hci { handle, events, interface: iface.number.into() })
+    Ok(Hci { handle, events, interface: iface.number.into(), bulk_in, bulk_out })
 }
 
 fn probe(scheme: &str, port: &str) -> Result<(), String> {
@@ -277,6 +290,24 @@ fn main() {
         }
         return;
     }
+    if args.len() >= 4 && args[1] == "--le-scan" {
+        let secs = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(8);
+        let want = args.get(5).cloned();
+        let r = open(&args[2], &args[3]).and_then(transport::start).and_then(|mux| {
+            let info = mux.init("Redox")?;
+            println!(
+                "btusbd: controller ready: HCI version {}, manufacturer {}",
+                info.hci_version, info.manufacturer
+            );
+            bthost::le::scan(mux, secs, want)
+        });
+        if let Err(e) = r {
+            eprintln!("btusbd: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     eprintln!("usage: btusbd --probe|--scan SCHEME PORT");
+    eprintln!("       btusbd --le-scan SCHEME PORT [SECS] [NAME]");
     std::process::exit(2);
 }
