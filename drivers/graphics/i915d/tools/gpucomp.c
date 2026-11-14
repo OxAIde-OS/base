@@ -85,6 +85,9 @@ int main(int argc, char **argv) {
     }
     int m_clear_only = strcmp(modearg, "clear") == 0 || strcmp(modearg, "export") == 0, m_tex_only = strcmp(modearg, "tex") == 0;
     int m_export = strcmp(modearg, "export") == 0;
+    /* --mode cpu: no GL; the CPU fills the screen buffer with colour bars,
+     * which then goes through the same import and scanout path. */
+    int m_cpu = strcmp(modearg, "cpu") == 0;
     const char *display = argc > 1 ? argv[1] : NULL;
     int show = argc > 2 && strcmp(argv[2], "--show") == 0;
     uint32_t sw = 1024, sh = 768, crtc_id = 0, conn_id = 0;
@@ -92,7 +95,8 @@ int main(int argc, char **argv) {
     int disp = -1;
     if (display) {
         char path[256];
-        snprintf(path, sizeof path, "%s/9", display);
+        /* SHOW_VT: the VT to draw on (only the active VT reaches the panel). */
+        snprintf(path, sizeof path, "%s/%s", display, getenv("SHOW_VT") ? getenv("SHOW_VT") : "9");
         disp = open(path, O_RDWR);
         if (disp < 0) { printf("gpucomp: %s: %s\n", path, strerror(errno)); return 1; }
         if (show) {
@@ -120,6 +124,26 @@ int main(int argc, char **argv) {
     for (uint32_t y = 0; y < win.h; y++)
         for (uint32_t x = 0; x < win.w; x++)
             win.px[y * win.w + x] = (y < 128 ? 0xff000000u : 0x80000000u) | (x << 16) | (y << 8) | 0x40;
+
+    if (m_cpu) {
+        static const uint32_t bars[8] = { 0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00,
+                                          0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000 };
+        for (uint32_t y = 0; y < sh; y++)
+            for (uint32_t x = 0; x < sw; x++) scr.px[y * sw + x] = bars[x * 8 / sw];
+        printf("gpucomp: cpu mode: screen buffer filled with colour bars by the CPU\n");
+        if (show) {
+            uint32_t h = 0, fb = 0;
+            if (drmPrimeFDToHandle(disp, scr.fd, &h) || drmModeAddFB(disp, sw, sh, 24, 32, scr.pitch, h, &fb) ||
+                drmModeSetCrtc(disp, crtc_id, fb, 0, 0, &conn_id, 1, &mode)) {
+                printf("gpucomp: scanout: %s\n", strerror(errno));
+                return 1;
+            }
+            printf("gpucomp: colour bars on screen (fb %u, crtc %u)\n", fb, crtc_id);
+            sleep(getenv("SHOW_SECS") ? atoi(getenv("SHOW_SECS")) : 5);
+            drmModeRmFB(disp, fb);
+        }
+        return 0;
+    }
 
     PFNEGLGETPLATFORMDISPLAYEXTPROC getdpy = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
     EGLDisplay dpy = getdpy(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
@@ -224,6 +248,15 @@ int main(int argc, char **argv) {
     printf("gpucomp: desktop pixel %#010x (grey 0xff404040), window pixel %#010x (the app wrote %#010x)\n", bg, opaque, want);
     int pass = (bg & 0xffffff) == 0x404040 && opaque == want;
 
+    if (show && pass && getenv("GPUCOMP_CLFLUSH")) {
+        /* Push the GPU's writes out of the shared cache to RAM, through this
+         * process's mapping of the buffer's real pages: the display engine
+         * reads RAM and does not snoop the cache. */
+        for (size_t off = 0; off < (size_t)scr.pitch * sh; off += 64)
+            __builtin_ia32_clflush((char *)scr.px + off);
+        __builtin_ia32_mfence();
+        printf("gpucomp: flushed the screen buffer from the CPU caches\n");
+    }
     if (show && pass) {
         uint32_t h = 0, fb = 0;
         if (drmPrimeFDToHandle(disp, scr.fd, &h) || drmModeAddFB(disp, sw, sh, 24, 32, scr.pitch, h, &fb) ||
@@ -231,8 +264,8 @@ int main(int argc, char **argv) {
             printf("gpucomp: scanout: %s\n", strerror(errno));
             pass = 0;
         } else {
-            printf("gpucomp: on screen for 5 s (grey desktop, gradient window at 100,100)\n");
-            sleep(5);
+            printf("gpucomp: on screen (grey desktop, gradient window at 100,100)\n");
+            sleep(getenv("SHOW_SECS") ? atoi(getenv("SHOW_SECS")) : 5);
             drmModeRmFB(disp, fb);
         }
     }

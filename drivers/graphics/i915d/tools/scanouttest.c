@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -36,7 +37,8 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: scanouttest /scheme/display.i915.<...> [--show]\n"); return 2; }
     int show = argc > 2 && strcmp(argv[2], "--show") == 0;
     char path[256];
-    snprintf(path, sizeof path, "%s/9", argv[1]);
+    /* SHOW_VT: the VT to draw on (only the active VT reaches the panel). */
+        snprintf(path, sizeof path, "%s/%s", argv[1], getenv("SHOW_VT") ? getenv("SHOW_VT") : "9");
     int disp = open(path, O_RDWR);
     if (disp < 0) { printf("scanouttest: %s: %s\n", path, strerror(errno)); return 1; }
 
@@ -107,8 +109,8 @@ int main(int argc, char **argv) {
             printf("scanouttest: SETCRTC: %s\n", strerror(errno));
             pass = 0;
         } else {
-            printf("scanouttest: scanning out the render buffer on crtc %u for 5 s (colour bars)\n", crtc_id);
-            sleep(5);
+            printf("scanouttest: scanning out the render buffer on crtc %u (colour bars)\n", crtc_id);
+            sleep(getenv("SHOW_SECS") ? atoi(getenv("SHOW_SECS")) : 5);
         }
     }
     drmModeRmFB(disp, fb);
