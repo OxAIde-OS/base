@@ -111,6 +111,14 @@ fn open(scheme: &str, port: &str) -> Result<Hci, String> {
     let handle = XhciClientHandle::new(scheme.to_string(), port).map_err(|e| format!("opening {scheme} port {port}: {e}"))?;
     let desc = handle.get_standard_descs().map_err(|e| format!("descriptors: {e}"))?;
     let conf = desc.config_descs.first().ok_or("no configuration")?;
+    for i in &conf.interface_descs {
+        for e in &i.endpoints {
+            log::debug!(
+                "btusbd: if {} alt {} class {:02x}/{:02x}/{:02x}: ep {:#04x} attr {:#04x} maxpkt {} interval {}",
+                i.number, i.alternate_setting, i.class, i.sub_class, i.protocol, e.address, e.attributes, e.max_packet_size, e.interval
+            );
+        }
+    }
     let iface = conf
         .interface_descs
         .iter()
