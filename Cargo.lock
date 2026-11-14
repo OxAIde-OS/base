@@ -410,6 +410,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "btctl"
+version = "0.1.0"
+
+[[package]]
 name = "bthost"
 version = "0.1.0"
 dependencies = [
@@ -435,9 +439,13 @@ version = "0.1.0"
 dependencies = [
  "bthost",
  "common",
+ "futures",
  "hidinput",
  "inputd",
  "log",
+ "redox-scheme",
+ "redox_syscall 0.9.5",
+ "scheme-utils",
  "xhcid",
 ]
 

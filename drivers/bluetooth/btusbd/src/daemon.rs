@@ -1,0 +1,409 @@
+//! btusbd as a daemon: the whole host stack on one thread, controlled
+//! through /scheme/bluetooth/ctl (write a command, read the answer; the
+//! `btctl` tool does both).
+//!
+//! The host thread polls one set of futures: the TrouBLE runner, the
+//! classic dispatcher, each control command, and each HID session. A long
+//! command (pairing) therefore never stalls a connected gamepad.
+//!
+//! Commands:
+//!   status                      controller, links, bonded devices
+//!   scan [SECS]                 classic inquiry: address, class, name
+//!   le-scan [SECS]              LE scan: address, type, name
+//!   scan-count / le-scan-count  counts and best RSSI only (for logs)
+//!   pair ADDR                   classic: connect, pair, and if it is a HID
+//!                               device, start the HID session
+//!   connect ADDR                classic HID reconnect of a bonded device
+//!   le-connect ADDR [random]    LE HID (HID over GATT)
+//!   disconnect ADDR | forget ADDR | list | discoverable on|off
+
+use std::collections::HashMap;
+use std::fs;
+use std::rc::Rc;
+use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
+
+use bthost::classic::{hid, l2cap, Channel, Host};
+use bthost::hci::BdAddr;
+use bthost::keys::{KeyStore, DIR, LINK_KEYS};
+use bthost::le::{self, HidEvent, LeStack, ScanCollector};
+use bthost::Mux;
+use futures::channel::mpsc;
+use futures::future::LocalBoxFuture;
+use futures::stream::FuturesUnordered;
+use futures::StreamExt;
+
+pub struct Request {
+    pub cmd: String,
+    pub reply: std_mpsc::Sender<String>,
+}
+
+const HID_DIR: &str = "/etc/bluetooth/hid";
+
+fn desc_path(addr: &BdAddr) -> String {
+    format!("{HID_DIR}/{}", addr.full().replace(':', ""))
+}
+
+fn load_desc(addr: &BdAddr) -> Option<Vec<u8>> {
+    fs::read(desc_path(addr)).ok().filter(|d| !d.is_empty())
+}
+
+fn save_desc(addr: &BdAddr, d: &[u8]) {
+    let _ = fs::create_dir_all(HID_DIR);
+    if let Err(e) = fs::write(desc_path(addr), d) {
+        log::warn!("btusbd: saving HID descriptor: {e}");
+    }
+}
+
+struct Ctx<'a, 'b> {
+    host: Rc<Host>,
+    stack: &'a LeStack<'b>,
+    scan: &'a ScanCollector,
+}
+
+/// Run the host stack; never returns unless the controller goes away.
+pub fn run(mux: Arc<Mux>, requests: mpsc::UnboundedReceiver<Request>) {
+    let _ = fs::create_dir_all(DIR);
+    let (host, dispatcher) = Host::new(mux.clone(), KeyStore::load(LINK_KEYS));
+    let controller = bthost::le::new_controller(mux);
+    let mut resources: bthost::le::Resources = bthost::le::Resources::new();
+    let stack = bthost::le::build_stack(controller, &mut resources);
+    let mut runner = stack.runner();
+    let collector = ScanCollector::default();
+    let ctx = Ctx { host: host.clone(), stack: &stack, scan: &collector };
+
+    futures::executor::block_on(async {
+        let main = async {
+            if let Err(e) = host.set_scan(true, false).await {
+                log::warn!("btusbd: page scan: {e}");
+            }
+            let mut incoming_ctrl = host.listen(l2cap::PSM_HID_CONTROL).fuse();
+            let mut incoming_intr = host.listen(l2cap::PSM_HID_INTERRUPT).fuse();
+            let mut requests = requests.fuse();
+            let mut tasks: FuturesUnordered<LocalBoxFuture<'_, ()>> = FuturesUnordered::new();
+            let mut pending_ctrl: HashMap<u16, Channel> = HashMap::new();
+            log::info!("btusbd: Bluetooth host ready");
+            loop {
+                futures::select! {
+                    req = requests.select_next_some() => tasks.push(Box::pin(command(&ctx, req))),
+                    ch = incoming_ctrl.select_next_some() => {
+                        pending_ctrl.insert(ch.handle, ch);
+                    }
+                    intr = incoming_intr.select_next_some() => {
+                        match pending_ctrl.remove(&intr.handle) {
+                            Some(ctrl) => tasks.push(Box::pin(incoming_hid(&ctx, ctrl, intr))),
+                            None => log::warn!("btusbd: HID interrupt channel without control channel"),
+                        }
+                    }
+                    () = tasks.select_next_some() => {}
+                    complete => break,
+                }
+            }
+        };
+        futures::future::select(Box::pin(dispatcher), futures::future::select(Box::pin(runner.run_with_handler(&collector)), Box::pin(main))).await;
+    });
+    log::error!("btusbd: host stack stopped");
+}
+
+async fn command(ctx: &Ctx<'_, '_>, req: Request) {
+    let words: Vec<&str> = req.cmd.split_whitespace().collect();
+    let reply = req.reply;
+    let addr = || words.get(1).and_then(|a| BdAddr::parse(a)).ok_or_else(|| "give an address (AA:BB:CC:DD:EE:FF)".to_string());
+    let secs = |d: u64| words.get(1).and_then(|s| s.parse().ok()).unwrap_or(d).clamp(1, 60);
+    let host = &ctx.host;
+    let result: Result<String, String> = match words.first().copied().unwrap_or("") {
+        "status" => {
+            let links = host.connections();
+            let bonded = host.keys.borrow().bonded().count();
+            Ok(format!("links: {}\nbonded (classic): {bonded}\n", links.len())
+                + &links.iter().map(|(h, a, e)| format!("  {} handle {h:#05x}{}\n", a.full(), if *e { " encrypted" } else { "" })).collect::<String>())
+        }
+        "list" => Ok(host
+            .keys
+            .borrow()
+            .bonded()
+            .map(|(a, k)| format!("{} {}{}\n", a.full(), k.name, if load_desc(a).is_some() { " [HID]" } else { "" }))
+            .collect()),
+        "scan" | "scan-count" => match host.inquiry(secs(10)).await {
+            Err(e) => Err(e.to_string()),
+            Ok(found) if words[0] == "scan-count" => Ok(format!(
+                "{} device(s), strongest {:?} dBm\n",
+                found.len(),
+                found.iter().filter_map(|f| f.rssi).max()
+            )),
+            Ok(found) => {
+                let mut out = String::new();
+                for f in found {
+                    let name = match f.name.clone() {
+                        Some(n) => n,
+                        None => host.remote_name(f.addr, f.page_scan_mode, f.clock_offset).await.unwrap_or_default(),
+                    };
+                    out += &format!("{} class {:06x} rssi {:?} {name:?}\n", f.addr.full(), f.class, f.rssi);
+                }
+                Ok(out)
+            }
+        },
+        "le-scan" | "le-scan-count" => match le::scan_with(ctx.stack, ctx.scan, secs(8)).await {
+            Err(e) => Err(e),
+            Ok(found) if words[0] == "le-scan-count" => Ok(format!(
+                "{} advertiser(s), strongest {:?} dBm\n",
+                found.len(),
+                found.iter().map(|f| f.rssi).max()
+            )),
+            Ok(found) => Ok(found
+                .iter()
+                .map(|f| format!("{} {} rssi {} {:?}\n", f.addr.full(), if f.random { "random" } else { "public" }, f.rssi, f.name.as_deref().unwrap_or("")))
+                .collect()),
+        },
+        "discoverable" => {
+            let on = words.get(1) == Some(&"on");
+            host.set_scan(true, on).await.map(|_| format!("discoverable {}\n", if on { "on" } else { "off" })).map_err(|e| e.to_string())
+        }
+        "forget" => addr().map(|a| {
+            let _ = fs::remove_file(desc_path(&a));
+            if host.forget(&a) { "forgotten\n".into() } else { "no key for that device\n".into() }
+        }),
+        "disconnect" => match addr() {
+            Err(e) => Err(e),
+            Ok(a) => match host.handle_of(&a) {
+                Some(h) => host.disconnect(h).await.map(|_| "disconnected\n".into()).map_err(|e| e.to_string()),
+                None => Err("not connected".into()),
+            },
+        },
+        "pair" | "connect" => match addr() {
+            Err(e) => Err(e),
+            Ok(a) => {
+                // Replies itself, then keeps running the HID session.
+                classic_hid(ctx, a, words[0] == "pair", reply).await;
+                return;
+            }
+        },
+        "le-connect" => match addr() {
+            Err(e) => Err(e),
+            Ok(a) => {
+                le_hid(ctx, a, words.get(2) == Some(&"random"), reply).await;
+                return;
+            }
+        },
+        "" => Err("empty command".into()),
+        other => Err(format!("unknown command {other:?}")),
+    };
+    let _ = reply.send(match result {
+        Ok(s) => s,
+        Err(e) => format!("error: {e}\n"),
+    });
+}
+
+/// Outgoing classic connection: pair if asked, find the HID descriptor,
+/// open the HID channels and run the session.
+async fn classic_hid(ctx: &Ctx<'_, '_>, addr: BdAddr, pair: bool, reply: std_mpsc::Sender<String>) {
+    let host = &ctx.host;
+    let setup = async {
+        if !pair && host.keys.borrow().get(&addr).is_none() {
+            return Err("not bonded; use pair".to_string());
+        }
+        let h = host.connect(addr).await.map_err(|e| e.to_string())?;
+        if let Err(e) = host.secure(h).await {
+            let _ = host.disconnect(h).await;
+            return Err(e.to_string());
+        }
+        let desc = match load_desc(&addr) {
+            Some(d) => d,
+            None => match hid::descriptor(host, h).await {
+                Ok(d) => {
+                    save_desc(&addr, &d);
+                    d
+                }
+                Err(e) => {
+                    let _ = host.disconnect(h).await;
+                    return Err(format!("paired; not a HID device ({e})"));
+                }
+            },
+        };
+        let (ctrl, intr) = hid::connect(host, h).await.map_err(|e| e.to_string())?;
+        Ok(Some((desc, ctrl, intr)))
+    };
+    match setup.await {
+        Err(e) if e.starts_with("paired;") => {
+            let _ = reply.send(format!("{e}\n"));
+        }
+        Err(e) => {
+            let _ = reply.send(format!("error: {e}\n"));
+        }
+        Ok(None) => {
+            let _ = reply.send("paired\n".into());
+        }
+        Ok(Some((desc, ctrl, intr))) => {
+            let _ = reply.send(format!("connected: HID, report descriptor {} bytes\n", desc.len()));
+            hid_session(addr, &desc, ctrl, intr).await;
+        }
+    }
+}
+
+/// A bonded HID device reconnected to us (it opened both channels).
+async fn incoming_hid(ctx: &Ctx<'_, '_>, ctrl: Channel, intr: Channel) {
+    let Some(addr) = ctx.host.addr_of(intr.handle) else { return };
+    match load_desc(&addr) {
+        Some(desc) => {
+            log::info!("btusbd: HID device {addr} reconnected");
+            hid_session(addr, &desc, ctrl, intr).await;
+        }
+        None => {
+            log::warn!("btusbd: {addr} opened HID channels but has no stored descriptor");
+            intr.close().await;
+            ctrl.close().await;
+        }
+    }
+}
+
+async fn hid_session(addr: BdAddr, desc: &[u8], ctrl: Channel, mut intr: Channel) {
+    let mut input = match hidinput::HidInput::new(desc) {
+        Ok(i) => i,
+        Err(e) => {
+            log::error!("btusbd: {addr}: {e}");
+            return;
+        }
+    };
+    let mut display = match inputd::ProducerHandle::new() {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!("btusbd: inputd: {e}");
+            return;
+        }
+    };
+    log::info!("btusbd: HID session with {addr} running");
+    let mut reports = 0u64;
+    while let Some(m) = intr.recv().await {
+        if m.first() == Some(&hid::DATA_INPUT) && m.len() > 1 {
+            reports += 1;
+            input.handle_report(&m[1..], &mut display, &mut |_| {});
+        }
+    }
+    log::info!("btusbd: HID session with {addr} ended after {reports} reports");
+    drop(ctrl);
+}
+
+async fn le_hid(ctx: &Ctx<'_, '_>, addr: BdAddr, random: bool, reply: std_mpsc::Sender<String>) {
+    let mut input: Option<hidinput::HidInput> = None;
+    let mut report_id = None;
+    let mut display = inputd::ProducerHandle::new().ok();
+    let mut reply = Some(reply);
+    let r = le::hid_session(ctx.stack, addr, random, 0, &mut |e| match e {
+        HidEvent::ReportMap(m) => {
+            report_id = crate::first_report_id(m);
+            match hidinput::HidInput::new(m) {
+                Ok(h) => input = Some(h),
+                Err(e) => log::error!("btusbd: {addr}: {e}"),
+            }
+            if let Some(r) = reply.take() {
+                let _ = r.send(format!("connected: LE HID, report map {} bytes\n", m.len()));
+            }
+        }
+        HidEvent::Input(r) => {
+            let mut buf = Vec::with_capacity(r.len() + 1);
+            buf.extend(report_id);
+            buf.extend_from_slice(r);
+            if let (Some(h), Some(d)) = (input.as_mut(), display.as_mut()) {
+                h.handle_report(&buf, d, &mut |_| {});
+            }
+        }
+    })
+    .await;
+    if let Some(rp) = reply.take() {
+        let _ = rp.send(match &r {
+            Ok(()) => "disconnected\n".into(),
+            Err(e) => format!("error: {e}\n"),
+        });
+    }
+    if let Err(e) = r {
+        log::info!("btusbd: LE HID {addr}: {e}");
+    }
+}
+
+// ------------------------------------------------------------------ scheme
+
+pub mod scheme {
+    use super::Request;
+    use futures::channel::mpsc::UnboundedSender;
+    use redox_scheme::scheme::SchemeSync;
+    use redox_scheme::{CallerCtx, OpenResult};
+    use scheme_utils::{FpathWriter, HandleMap};
+    use std::sync::mpsc;
+    use syscall::error::*;
+    use syscall::schemev2::NewFdFlags;
+    use syscall::MODE_CHR;
+
+    pub struct BtScheme {
+        pub tx: UnboundedSender<Request>,
+        pub handles: HandleMap<Vec<u8>>,
+    }
+
+    const ROOT: usize = usize::MAX;
+
+    impl SchemeSync for BtScheme {
+        fn scheme_root(&mut self) -> Result<usize> {
+            Ok(ROOT)
+        }
+
+        fn openat(&mut self, dirfd: usize, path: &str, _flags: usize, _fcntl: u32, _ctx: &CallerCtx) -> Result<OpenResult> {
+            if dirfd != ROOT {
+                return Err(Error::new(EACCES));
+            }
+            if !matches!(path.trim_matches('/'), "ctl" | "") {
+                return Err(Error::new(ENOENT));
+            }
+            let id = self.handles.insert(Vec::new());
+            Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
+        }
+
+        fn write(&mut self, id: usize, buf: &[u8], _off: u64, _flags: u32, _ctx: &CallerCtx) -> Result<usize> {
+            self.handles.get(id)?;
+            let cmd = String::from_utf8_lossy(buf).trim().to_string();
+            let (reply, rx) = mpsc::channel();
+            self.tx.unbounded_send(Request { cmd, reply }).map_err(|_| Error::new(EIO))?;
+            let answer = rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or_else(|_| "error: no answer\n".into());
+            *self.handles.get_mut(id)? = answer.into_bytes();
+            Ok(buf.len())
+        }
+
+        fn read(&mut self, id: usize, buf: &mut [u8], off: u64, _flags: u32, _ctx: &CallerCtx) -> Result<usize> {
+            let data = self.handles.get(id)?;
+            let off = (off as usize).min(data.len());
+            let n = buf.len().min(data.len() - off);
+            buf[..n].copy_from_slice(&data[off..off + n]);
+            Ok(n)
+        }
+
+        fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
+            Ok(self.handles.get(id)?.len() as u64)
+        }
+
+        fn fpath(&mut self, _id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+            FpathWriter::with(buf, "bluetooth", |w| {
+                w.push_str("ctl");
+                Ok(())
+            })
+        }
+
+        fn fstat(&mut self, id: usize, stat: &mut syscall::Stat, _ctx: &CallerCtx) -> Result<()> {
+            stat.st_mode = 0o600 | MODE_CHR;
+            stat.st_size = self.handles.get(id).map(|d| d.len() as u64).unwrap_or(0);
+            Ok(())
+        }
+
+        fn on_close(&mut self, id: usize) {
+            self.handles.remove(id);
+        }
+    }
+}
+
+pub fn serve(tx: mpsc::UnboundedSender<Request>) -> ! {
+    use redox_scheme::scheme::register_sync_scheme;
+    use redox_scheme::Socket;
+    use scheme_utils::Blocking;
+    let socket = Socket::create().expect("btusbd: scheme socket");
+    let mut scheme = scheme::BtScheme { tx, handles: scheme_utils::HandleMap::new() };
+    register_sync_scheme(&socket, "bluetooth", &mut scheme).expect("btusbd: registering the bluetooth scheme");
+    let handler = Blocking::new(&socket, 16);
+    handler.process_requests_blocking(scheme).expect("btusbd: scheme loop");
+}

@@ -50,3 +50,13 @@ ids = { 0x0b95 = [
     0x0072, # Sitecom LN-032
 ] }
 command = ["axged", "$SCHEME", "$PORT", "$IF_NUM"]
+
+# Bluetooth HCI over USB (Wireless Controller / RF / Bluetooth). btusbd runs
+# the host stack and serves /scheme/bluetooth; it only starts the stack when
+# /etc/bluetooth/autostart exists (opt-in while the stack is young).
+[[drivers]]
+name = "Bluetooth HCI"
+class = 224 # Wireless controller
+subclass = 1 # RF controller
+protocol = 1 # Bluetooth programming interface
+command = ["btusbd", "$SCHEME", "$PORT", "$IF_NUM"]

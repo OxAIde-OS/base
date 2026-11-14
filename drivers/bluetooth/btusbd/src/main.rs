@@ -13,6 +13,7 @@
 //! (1286:204B) that appears on xHCI port 6 once mrvl8897d has loaded the
 //! combined Wi-Fi/Bluetooth firmware.
 
+mod daemon;
 mod transport;
 
 use std::str::FromStr;
@@ -383,7 +384,43 @@ fn main() {
         }
         std::process::exit(0);
     }
+    if args.len() >= 3 && !args[1].starts_with("--") {
+        // Spawned by xhcid: btusbd SCHEME PORT [IF_NUM]. Opt-in while the
+        // stack is young: /etc/bluetooth/autostart, or run it by hand.
+        if args.len() >= 4 && std::env::var_os("BTUSBD_FORCE").is_none() && !std::path::Path::new("/etc/bluetooth/autostart").exists() {
+            log::info!("btusbd: /etc/bluetooth/autostart missing; not starting the Bluetooth host");
+            return;
+        }
+        let mux = match open(&args[1], &args[2]).and_then(transport::start) {
+            Ok(m) => m,
+            Err(e) => {
+                log::error!("btusbd: {e}");
+                std::process::exit(1);
+            }
+        };
+        match mux.init("Redox") {
+            Ok(info) => log::info!(
+                "btusbd: controller ready (HCI version {}, manufacturer {})",
+                info.hci_version,
+                info.manufacturer
+            ),
+            Err(e) => {
+                log::error!("btusbd: controller init: {e}");
+                std::process::exit(1);
+            }
+        }
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        std::thread::Builder::new()
+            .name("bt-host".into())
+            .spawn(move || {
+                daemon::run(mux, rx);
+                std::process::exit(1);
+            })
+            .expect("host thread");
+        daemon::serve(tx);
+    }
     eprintln!("usage: btusbd --probe|--scan SCHEME PORT");
+    eprintln!("       btusbd SCHEME PORT [IF_NUM]   (daemon; /scheme/bluetooth/ctl)");
     eprintln!("       btusbd --classic SCHEME PORT inquiry|sdp|pair|forget|listen ...");
     eprintln!("       btusbd --le-scan SCHEME PORT [SECS] [NAME]");
     std::process::exit(2);
