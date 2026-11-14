@@ -422,6 +422,7 @@ dependencies = [
  "embassy-time-queue-utils",
  "embedded-io",
  "futures",
+ "heapless 0.9.3",
  "log",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
@@ -434,6 +435,8 @@ version = "0.1.0"
 dependencies = [
  "bthost",
  "common",
+ "hidinput",
+ "inputd",
  "log",
  "xhcid",
 ]
