@@ -67,7 +67,7 @@ struct State {
     handles: HashMap<u16, Client>,
     buffers: Buffers,
     mux: Option<mpsc::Sender<Vec<u8>>>,
-    classic: Option<mpsc::Sender<Packet>>,
+    classic: Option<Box<dyn Fn(Packet) + Send>>,
     /// H4-framed (indicator byte first) packets for TrouBLE.
     le: Option<futures::channel::mpsc::UnboundedSender<Vec<u8>>>,
 }
@@ -114,8 +114,8 @@ impl Mux {
         })
     }
 
-    pub fn set_classic(&self, tx: mpsc::Sender<Packet>) {
-        self.state.lock().unwrap().classic = Some(tx);
+    pub fn set_classic(&self, sink: Box<dyn Fn(Packet) + Send>) {
+        self.state.lock().unwrap().classic = Some(sink);
     }
 
     pub fn set_le(&self, tx: futures::channel::mpsc::UnboundedSender<Vec<u8>>) {
@@ -374,8 +374,8 @@ impl State {
                 }
             }
             Client::Classic => {
-                if let Some(tx) = &self.classic {
-                    let _ = tx.send(p);
+                if let Some(sink) = &self.classic {
+                    sink(p);
                 }
             }
             Client::Le => {

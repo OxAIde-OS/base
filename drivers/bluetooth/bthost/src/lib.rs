@@ -9,9 +9,12 @@
 //!
 //! Transport independent: btusbd provides the USB transport.
 
+pub mod classic;
 pub mod hci;
+pub mod keys;
 pub mod le;
 pub mod mux;
 mod time;
+pub mod tool;
 
 pub use mux::{HciTransport, Mux};

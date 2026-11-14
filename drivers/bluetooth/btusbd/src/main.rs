@@ -307,7 +307,19 @@ fn main() {
         }
         std::process::exit(0);
     }
+    if args.len() >= 4 && args[1] == "--classic" {
+        let r = open(&args[2], &args[3]).and_then(transport::start).and_then(|mux| {
+            mux.init("Redox")?;
+            bthost::tool::classic(mux, &args[4..])
+        });
+        if let Err(e) = r {
+            eprintln!("btusbd: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     eprintln!("usage: btusbd --probe|--scan SCHEME PORT");
+    eprintln!("       btusbd --classic SCHEME PORT inquiry|sdp|pair|forget|listen ...");
     eprintln!("       btusbd --le-scan SCHEME PORT [SECS] [NAME]");
     std::process::exit(2);
 }
