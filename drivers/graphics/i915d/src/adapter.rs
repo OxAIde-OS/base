@@ -303,6 +303,14 @@ impl DrmAdapter {
             sc.mode_valid = 1;
         }
         self.drm.ioctl(nr::MODE_SETCRTC, &mut sc).map_err(err)?;
+        // A page flip (same mode and connectors, another framebuffer) is the
+        // per-frame case under GPU compositing: debug only.
+        let flip = self.hw.get(&crtc).is_some_and(|h| h.mode == next.mode && h.connectors == next.connectors);
+        if flip {
+            log::debug!("i915d: CRTC {crtc}: flip to fb {}", next.fb_id);
+            self.hw.insert(crtc, next);
+            return Ok(());
+        }
         match mode {
             Some(m) => log::info!(
                 "i915d: CRTC {crtc}: fb {} on {:?}, {}x{}@{}",
