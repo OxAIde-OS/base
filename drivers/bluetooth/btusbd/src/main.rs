@@ -152,8 +152,9 @@ fn open(scheme: &str, port: &str) -> Result<Hci, String> {
     handle
         .configure_endpoints(&ConfigureEndpointsReq {
             config_desc: conf.configuration_value,
-            interface_desc: Some(iface.number),
-            alternate_setting: Some(0),
+            // BTUSBD_NOSETIF: skip SET_INTERFACE (Linux never sends it here).
+            interface_desc: if std::env::var_os("BTUSBD_NOSETIF").is_some() { None } else { Some(iface.number) },
+            alternate_setting: if std::env::var_os("BTUSBD_NOSETIF").is_some() { None } else { Some(0) },
             hub_ports: None,
         })
         .map_err(|e| format!("configure: {e}"))?;
