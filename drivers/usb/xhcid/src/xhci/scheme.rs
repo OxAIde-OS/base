@@ -981,10 +981,13 @@ impl<const N: usize> Xhci<N> {
             // bInterval has values 1-16, ranging from 1 ms to 32,768 ms.
             endp_desc.interval - 1 + MILLISEC_PERIODS
         } else if (speed_id.is_fullspeed()
+            || speed_id.is_highspeed()
             || endp_desc.is_superspeed()
             || endp_desc.is_superspeedplus())
             && (endp_desc.is_interrupt() || endp_desc.is_isoch())
         {
+            // High-speed periodic endpoints too: bInterval 1-16 is
+            // 2^(bInterval-1) microframes; they used to get 0.
             // bInterval has values 1-16, but ranging from 125 µs to 4096 ms.
             endp_desc.interval - 1
         } else {
@@ -1059,7 +1062,7 @@ impl<const N: usize> Xhci<N> {
         port: PortId,
         req: &ConfigureEndpointsReq,
     ) -> Result<()> {
-        let (endp_desc_count, new_context_entries, configuration_value) = {
+        let (endp_desc_count, new_context_entries, configuration_value, skip) = {
             let mut port_state = self.port_states.get_mut(&port).ok_or(Error::new(EBADFD))?;
 
             port_state.cfg_idx = Some(req.config_desc);
@@ -1076,16 +1079,27 @@ impl<const N: usize> Xhci<N> {
             //TODO: USE ENDPOINTS FROM ALL INTERFACES
             let mut endp_desc_count = 0;
             let mut new_context_entries = 1;
+            // Only the default alternate setting's endpoints go into the
+            // device context, as Linux does: a non-default alternate needs
+            // SET_INTERFACE first, and programming every alternate left the
+            // last one's (e.g. Bluetooth SCO alt 5, isochronous every
+            // 125 µs) in the context while the device sat in alt 0.
+            let mut skip = Vec::new();
             for if_desc in config_desc.interface_descs.iter() {
                 for endpoint in if_desc.endpoints.iter() {
                     endp_desc_count += 1;
+                    skip.push(if_desc.alternate_setting != 0);
+                    if if_desc.alternate_setting != 0 {
+                        continue;
+                    }
                     let entry = endpoint.xhci_dci();
                     if entry > new_context_entries {
                         new_context_entries = entry;
                     }
                 }
             }
-            new_context_entries += 1;
+            // Context Entries is the index of the last valid endpoint
+            // context, i.e. the highest DCI (it used to be one more).
 
             if endp_desc_count >= 31 {
                 warn!("endpoints length {} >= 31", endp_desc_count);
@@ -1096,6 +1110,7 @@ impl<const N: usize> Xhci<N> {
                 endp_desc_count,
                 new_context_entries,
                 config_desc.configuration_value,
+                skip,
             )
         };
         let lec = self.cap.lec();
@@ -1151,6 +1166,9 @@ impl<const N: usize> Xhci<N> {
         }
 
         for endp_idx in 0..endp_desc_count as u8 {
+            if skip[endp_idx as usize] {
+                continue;
+            }
             let endp_num = EndpNum::new(endp_idx + 1);
 
             let mut port_state = self.port_states.get_mut(&port).ok_or(Error::new(EBADFD))?;
@@ -1199,7 +1217,8 @@ impl<const N: usize> Xhci<N> {
 
             let interval = Self::endp_ctx_interval(speed_id, endp_desc);
 
-            let max_error_count = 3;
+            // CErr must be 0 for isochronous endpoints (xHCI 6.2.3).
+            let max_error_count = if endp_desc.is_isoch() { 0 } else { 3 };
             let ep_ty = endp_desc.xhci_ep_type()?;
             let host_initiate_disable = false;
 
