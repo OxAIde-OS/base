@@ -95,6 +95,8 @@ pub struct Host {
     pub(crate) keys: RefCell<KeyStore>,
     /// Let devices we have no key for pair (Just Works) when they connect.
     pub pairable: Cell<bool>,
+    /// Test hook: when set, raw incoming ACL packets go here instead of L2CAP.
+    pub acl_tap: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
 }
 
 impl Host {
@@ -113,6 +115,7 @@ impl Host {
             acl_len: b.acl_len.max(27) as usize,
             keys: RefCell::new(keys),
             pairable: Cell::new(true),
+            acl_tap: RefCell::new(None),
         });
         let h = host.clone();
         let dispatcher = async move {
@@ -382,6 +385,10 @@ impl Host {
     }
 
     fn on_acl(self: &Rc<Self>, a: Vec<u8>) {
+        if let Some(tap) = self.acl_tap.borrow().as_ref() {
+            let _ = tap.unbounded_send(a);
+            return;
+        }
         let h = hci::acl_handle(&a);
         let pb = hci::acl_pb(&a);
         let data = &a[4..];
@@ -539,6 +546,42 @@ impl Host {
         let (tx, rx) = mpsc::unbounded();
         self.st.borrow_mut().listeners.insert(psm, tx);
         rx
+    }
+
+    /// Controller loopback: every ACL packet sent comes back. Exercises the
+    /// whole ACL path (bulk OUT and IN) without a peer.
+    pub async fn loopback_test(&self) -> Result<String> {
+        let (tx, mut rx) = mpsc::unbounded();
+        *self.acl_tap.borrow_mut() = Some(tx);
+        let conn = self.event_waiter(|e| e[0] == ev::CONNECTION_COMPLETE);
+        self.cmd(op::WRITE_LOOPBACK_MODE, &[1]).await?;
+        let e = self.wait(conn, 5, "loopback connection").await;
+        let mut report = String::new();
+        let r = async {
+            let e = e?;
+            if e[2] != 0 {
+                return Err(Error::Status("loopback connection", e[2]));
+            }
+            let h = le16(&e, 3) & 0x0fff;
+            for len in [12usize, 300, self.acl_len] {
+                let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                // One ACL packet carrying `len` bytes (an L2CAP-looking frame).
+                self.send_frame(h, &data).await?;
+                let mut got = Vec::new();
+                while got.len() < len {
+                    match with_timeout(Duration::from_secs(3), rx.next()).await {
+                        Ok(Some(p)) => got.extend_from_slice(&p[4..]),
+                        _ => return Err(Error::Timeout("looped-back ACL data")),
+                    }
+                }
+                report.push_str(&format!("{len} bytes {}; ", if got == data { "ok" } else { "CORRUPT" }));
+            }
+            Ok(())
+        }
+        .await;
+        let _ = self.cmd(op::WRITE_LOOPBACK_MODE, &[0]).await;
+        *self.acl_tap.borrow_mut() = None;
+        r.map(|_| report)
     }
 
     pub fn forget(&self, addr: &BdAddr) -> bool {

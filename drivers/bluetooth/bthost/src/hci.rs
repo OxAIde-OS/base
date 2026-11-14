@@ -49,6 +49,8 @@ pub mod op {
     pub const READ_LOCAL_FEATURES: u16 = 0x1003;
     pub const READ_BUFFER_SIZE: u16 = 0x1005;
     pub const READ_BD_ADDR: u16 = 0x1009;
+    // Testing (OGF 6)
+    pub const WRITE_LOOPBACK_MODE: u16 = 0x1802;
     // LE (OGF 8)
     pub const LE_READ_BUFFER_SIZE: u16 = 0x2002;
 }

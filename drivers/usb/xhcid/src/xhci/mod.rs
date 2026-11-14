@@ -375,6 +375,9 @@ pub(crate) enum RingOrStreams {
 pub(crate) struct EndpointState {
     pub transfer: RingOrStreams,
     pub driver_if_state: EndpIfState,
+    /// A client was reopened while a transfer was outstanding: stale TRBs
+    /// must be dropped before the next transfer.
+    pub flush_pending: bool,
 }
 impl EndpointState {
     fn ring(&mut self) -> Option<&mut Ring> {
@@ -1044,6 +1047,7 @@ impl<const N: usize> Xhci<N> {
                     EndpointState {
                         transfer: RingOrStreams::Ring(ring),
                         driver_if_state: EndpIfState::Init,
+                        flush_pending: false,
                     },
                 ))
                 .collect::<BTreeMap<_, _>>(),

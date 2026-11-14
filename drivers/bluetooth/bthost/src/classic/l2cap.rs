@@ -140,6 +140,7 @@ fn send_sig(host: &Host, handle: u16, code: u8, id: u8, data: &[u8]) {
     let mut p = vec![code, id];
     p.extend_from_slice(&(data.len() as u16).to_le_bytes());
     p.extend_from_slice(data);
+    log::debug!("bthost: L2CAP signal out: code {code:#04x} id {id} {data:02x?}");
     let f = frame(CID_SIGNALING, &p);
     host.credits.set(host.credits.get().saturating_sub(1));
     for (i, chunk) in f.chunks(host.acl_len).enumerate() {
@@ -289,6 +290,7 @@ pub(crate) fn on_frame(host: &Rc<Host>, handle: u16, f: &[u8]) {
 fn on_signal(host: &Rc<Host>, handle: u16, s: &[u8]) {
     let (c, id) = (s[0], s[1]);
     let d = &s[4..];
+    log::debug!("bthost: L2CAP signal in: code {c:#04x} id {id} {d:02x?}");
     match c {
         code::COMMAND_REJECT | code::CONN_RSP | code::CONFIG_RSP | code::DISCONN_RSP | code::INFO_RSP | code::ECHO_RSP => {
             if c == code::CONFIG_RSP && d.len() >= 6 {

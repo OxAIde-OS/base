@@ -87,6 +87,11 @@ pub fn classic(mux: Arc<Mux>, args: &[String]) -> Result<(), String> {
                 println!("bthost: link authenticated and encrypted; {}", if bonded { "bonded (key stored)" } else { "no key stored" });
                 Ok(())
             }
+            "loopback" => {
+                let r = host.loopback_test().await.map_err(|e| e.to_string())?;
+                println!("bthost: ACL loopback: {r}");
+                Ok(())
+            }
             "forget" => {
                 let a = addr()?;
                 println!("bthost: {}", if host.forget(&a) { "key removed" } else { "no key for that device" });

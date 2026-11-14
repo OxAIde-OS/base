@@ -14,7 +14,9 @@ use crate::Hci;
 pub struct UsbHci {
     handle: Mutex<XhciClientHandle>,
     interface: u16,
-    bulk_out: Mutex<XhciEndpHandle>,
+    /// ACL writes go to a writer thread: a USB transfer that never
+    /// completes must not block the host stack's executor.
+    acl_tx: Mutex<std::sync::mpsc::Sender<Vec<u8>>>,
 }
 
 impl HciTransport for UsbHci {
@@ -34,14 +36,7 @@ impl HciTransport for UsbHci {
     }
 
     fn send_acl(&self, pkt: &[u8]) -> Result<(), String> {
-        let mut ep = self.bulk_out.lock().unwrap();
-        match ep.transfer_write(pkt) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let _ = ep.reset(false);
-                Err(e.to_string())
-            }
-        }
+        self.acl_tx.lock().unwrap().send(pkt.to_vec()).map_err(|_| "ACL writer stopped".to_string())
     }
 }
 
@@ -50,7 +45,12 @@ pub fn start(hci: Hci) -> Result<Arc<Mux>, String> {
     let Hci { handle, events, interface, bulk_in, bulk_out } = hci;
     let bulk_in = handle.open_endpoint(bulk_in).map_err(|e| format!("bulk IN endpoint: {e}"))?;
     let bulk_out = handle.open_endpoint(bulk_out).map_err(|e| format!("bulk OUT endpoint: {e}"))?;
-    let usb = Arc::new(UsbHci { handle: Mutex::new(handle), interface, bulk_out: Mutex::new(bulk_out) });
+    let (acl_tx, acl_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    thread::Builder::new()
+        .name("hci-acl-out".into())
+        .spawn(move || acl_writer(bulk_out, acl_rx))
+        .map_err(|e| e.to_string())?;
+    let usb = Arc::new(UsbHci { handle: Mutex::new(handle), interface, acl_tx: Mutex::new(acl_tx) });
     let mux = Mux::new(usb);
 
     let m = mux.clone();
@@ -125,6 +125,7 @@ fn acl_reader(mut ep: XhciEndpHandle, mux: Arc<Mux>) {
                 continue;
             }
         };
+        log::debug!("btusbd: ACL in {n} bytes");
         acc.extend_from_slice(&buf[..n]);
         while acc.len() >= 4 {
             let len = 4 + u16::from_le_bytes([acc[2], acc[3]]) as usize;
@@ -133,6 +134,19 @@ fn acl_reader(mut ep: XhciEndpHandle, mux: Arc<Mux>) {
             }
             let rest = acc.split_off(len);
             mux.on_acl(std::mem::replace(&mut acc, rest));
+        }
+    }
+}
+
+fn acl_writer(mut ep: XhciEndpHandle, rx: std::sync::mpsc::Receiver<Vec<u8>>) {
+    while let Ok(pkt) = rx.recv() {
+        log::debug!("btusbd: ACL out {} bytes", pkt.len());
+        match ep.transfer_write(&pkt) {
+            Ok(st) => log::debug!("btusbd: ACL out done: {st:?}"),
+            Err(e) => {
+                log::warn!("btusbd: ACL write: {e}");
+                let _ = ep.reset(false);
+            }
         }
     }
 }
