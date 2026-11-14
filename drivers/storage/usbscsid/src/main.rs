@@ -84,9 +84,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     // track of all the drivers.
     let mut scsi = Scsi::new(&mut *protocol).expect("usbscsid: failed to setup SCSI");
     println!("SCSI initialized");
-    let mut buffer = [0u8; 512];
-    scsi.read(&mut *protocol, 0, &mut buffer).unwrap();
-    println!("DISK CONTENT: {}", base64::encode(&buffer[..]));
+    println!(
+        "usbscsid: {} blocks of {} bytes ({} MiB)",
+        scsi.block_count,
+        scsi.block_size,
+        scsi.block_count * u64::from(scsi.block_size) / (1024 * 1024)
+    );
 
     let event_queue = event::EventQueue::new().unwrap();
 

@@ -332,19 +332,34 @@ impl Scsi {
         let transfer_len = u32::try_from(blocks_to_read).or(Err(ScsiError::Overflow(
             "number of blocks to read couldn't fit inside a u32",
         )))?;
-        {
+        let cdb_len = if let Some(n) = self.cdb10(0x28, lba, transfer_len) {
+            n
+        } else {
             let read = self.cmd_read16();
             *read = cmds::Read16::new(lba, transfer_len, 0);
-        }
+            16
+        };
         // TODO: Use the to-be-written TransferReadStream instead of relying on everything being
         // able to fit within a single buffer.
         self.data_buffer.resize(bytes_to_read, 0u8);
         let status = protocol.send_command(
-            &self.command_buffer[..16],
+            &self.command_buffer[..cdb_len],
             DeviceReqData::In(&mut self.data_buffer[..bytes_to_read]),
         )?;
         buffer[..bytes_to_read].copy_from_slice(&self.data_buffer[..bytes_to_read]);
         Ok(status.bytes_transferred(bytes_to_read as u32))
+    }
+    /// READ(10)/WRITE(10) when the LBA fits 32 bits and the length 16 bits,
+    /// as Linux does below 2 TiB: many USB card readers (the SP3's Realtek
+    /// 0bda:0307) stall READ(16). Returns the CDB length.
+    fn cdb10(&mut self, opcode: u8, lba: u64, blocks: u32) -> Option<usize> {
+        let lba = u32::try_from(lba).ok()?;
+        let blocks = u16::try_from(blocks).ok()?;
+        self.command_buffer = [0u8; 16];
+        self.command_buffer[0] = opcode;
+        self.command_buffer[2..6].copy_from_slice(&lba.to_be_bytes());
+        self.command_buffer[7..9].copy_from_slice(&blocks.to_be_bytes());
+        Some(10)
     }
     pub fn write(&mut self, protocol: &mut dyn Protocol, lba: u64, buffer: &[u8]) -> Result<u32> {
         let blocks_to_write = buffer.len() as u64 / u64::from(self.block_size);
@@ -352,16 +367,19 @@ impl Scsi {
         let transfer_len = u32::try_from(blocks_to_write).or(Err(ScsiError::Overflow(
             "number of blocks to write couldn't fit inside a u32",
         )))?;
-        {
-            let read = self.cmd_write16();
-            *read = cmds::Write16::new(lba, transfer_len, 0);
-        }
+        let cdb_len = if let Some(n) = self.cdb10(0x2a, lba, transfer_len) {
+            n
+        } else {
+            let write = self.cmd_write16();
+            *write = cmds::Write16::new(lba, transfer_len, 0);
+            16
+        };
         // TODO: Use the to-be-written TransferReadStream instead of relying on everything being
         // able to fit within a single buffer.
         self.data_buffer.resize(bytes_to_write, 0u8);
         self.data_buffer[..bytes_to_write].copy_from_slice(&buffer[..bytes_to_write]);
         let status = protocol.send_command(
-            &self.command_buffer[..16],
+            &self.command_buffer[..cdb_len],
             DeviceReqData::Out(&buffer[..bytes_to_write]),
         )?;
         Ok(status.bytes_transferred(bytes_to_write as u32))
