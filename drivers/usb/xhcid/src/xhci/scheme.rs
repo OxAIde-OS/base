@@ -98,6 +98,9 @@ pub enum ControlFlow {
     Break,
 }
 
+/// TRBs per endpoint transfer ring.
+pub const ENDPOINT_RING_TRBS: usize = 256;
+
 #[derive(Clone, Copy, Debug)]
 pub enum EndpIfState {
     Init,
@@ -1241,7 +1244,10 @@ impl<const N: usize> Xhci<N> {
 
                 array_ptr
             } else {
-                let ring = Ring::new::<N>(self.cap.ac64(), 16, true)?;
+                // 256 TRBs (one 4 KiB page): a transfer is chained from
+                // 64 KiB TRBs, and with 16 a 1 MiB read (16 TRBs + link)
+                // overran the ring and never completed.
+                let ring = Ring::new::<N>(self.cap.ac64(), ENDPOINT_RING_TRBS, true)?;
                 let ring_ptr = ring.register();
 
                 assert_eq!(
@@ -1496,6 +1502,10 @@ impl<const N: usize> Xhci<N> {
         let stream_id = 1u16;
 
         let mut bytes_left = dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0);
+        // Leave room for the link TRB and one transfer still in flight.
+        if div_round_up(bytes_left, max_transfer_size as usize) > ENDPOINT_RING_TRBS / 2 {
+            return Err(Error::new(EINVAL));
+        }
 
         drop(port_state);
 
