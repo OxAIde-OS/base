@@ -2160,11 +2160,24 @@ impl<const N: usize> Xhci<N> {
                     return Err(Error::new(EISDIR));
                 }
 
-                let port_state = self.port_states.get(&port_num).ok_or(Error::new(ENOENT))?;
+                let mut port_state = self.port_states.get_mut(&port_num).ok_or(Error::new(ENOENT))?;
 
-                if port_state.endpoint_states.get(&endpoint_num).is_none() {
+                let Some(ep_state) = port_state.endpoint_states.get_mut(&endpoint_num) else {
                     return Err(Error::new(ENOENT));
+                };
+                // The transfer state machine is per endpoint, not per handle:
+                // a client that died mid-transfer (killed while blocked in an
+                // interrupt or bulk read) leaves it half-way, and every later
+                // ctl request would fail with EBADF. A fresh ctl open starts
+                // over.
+                if handle_type == "ctl" && !matches!(ep_state.driver_if_state, EndpIfState::Init) {
+                    log::warn!(
+                        "port {port_num} endpoint {endpoint_num:?}: reopened mid-transfer ({:?}), resetting",
+                        ep_state.driver_if_state
+                    );
+                    ep_state.driver_if_state = EndpIfState::Init;
                 }
+                drop(port_state);
 
                 let st = match handle_type.as_str() {
                     "ctl" => EndpointHandleTy::Ctl,
