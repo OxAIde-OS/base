@@ -593,6 +593,60 @@ mod client {
         Ok(va.cast())
     }
 
+    pub fn hang(gen8_plus: bool) -> std::result::Result<String, String> {
+        let path = format!("/scheme/{SCHEME}/renderD128");
+        let fd = libredox::Fd::open(&path, libredox::flag::O_RDWR, 0).map_err(|e| format!("{path}: {e}"))?;
+        let raw = fd.raw() as i32;
+        let batch = create(&fd, 4096)?;
+        let bmap = map(&fd, raw, batch)?;
+        const VA_B: u64 = 0x20_0000;
+        // MI_BATCH_BUFFER_START (PPGTT) back to the start of this batch.
+        let cmds: [u32; 4] = if gen8_plus {
+            [(0x31 << 23) | (1 << 8) | 1, VA_B as u32, (VA_B >> 32) as u32, 0]
+        } else {
+            [(0x31 << 23) | (1 << 8), 0, 0, 0]
+        };
+        for (i, c) in cmds.iter().enumerate() {
+            unsafe { bmap.add(i).write_volatile(*c) };
+        }
+        // execbuffer2 [0..64), one exec_object2 [64..120), reloc [120..152)
+        let mut p = vec![0u8; 152];
+        put(&mut p, 0, 64, 8);
+        put(&mut p, 8, 1, 4);
+        put(&mut p, 16, 16, 4);
+        put(&mut p, 40, 1, 8);
+        put(&mut p, 64, u64::from(batch), 4);
+        if gen8_plus {
+            put(&mut p, 64 + 24, VA_B, 8);
+            put(&mut p, 64 + 32, (1 << 4) | (1 << 3), 8);
+        } else {
+            put(&mut p, 64 + 4, 1, 4);
+            put(&mut p, 64 + 8, 120, 8);
+            put(&mut p, 120, u64::from(batch), 4);
+            put(&mut p, 120 + 8, 4, 8);
+            put(&mut p, 120 + 16, u64::MAX, 8);
+            put(&mut p, 120 + 24, 0x10, 4);
+        }
+        ioctl(&fd, NR_GEM_EXECBUFFER2, 64, true, &mut p)?;
+        let t0 = std::time::Instant::now();
+        let mut w = [0u8; 16];
+        put(&mut w, 0, u64::from(batch), 4);
+        put(&mut w, 8, 60_000_000_000, 8);
+        let waited = ioctl(&fd, 0x6c, 16, false, &mut w);
+        let took = t0.elapsed();
+        // GET_RESET_STATS for the default context: { ctx_id, flags,
+        // reset_count, batch_active, batch_pending, pad }
+        let mut rs = [0u8; 24];
+        let stats = ioctl(&fd, 0x72, 24, false, &mut rs);
+        let active = u32::from_le_bytes(rs[12..16].try_into().unwrap());
+        Ok(format!(
+            "the hung batch ended after {:.1}s (wait: {}), reset stats: {} (guilty batches {active}); i915d still answering",
+            took.as_secs_f64(),
+            match waited { Ok(()) => "ok".into(), Err(e) => e },
+            match stats { Ok(()) => "ok".into(), Err(e) => e },
+        ))
+    }
+
     pub fn run(gen8_plus: bool) -> std::result::Result<u32, String> {
         let path = format!("/scheme/{SCHEME}/renderD128");
         let fd = libredox::Fd::open(&path, libredox::flag::O_RDWR, 0).map_err(|e| format!("{path}: {e}"))?;
@@ -650,6 +704,22 @@ mod client {
             libc::munmap(bmap.cast(), 4096);
         }
         Ok(got)
+    }
+}
+
+/// `i915d --hang-test [--gen7]`: a batch that jumps to itself forever.
+/// i915 must detect the hang and reset the engine; i915d must survive it
+/// and keep serving (run --render-test afterwards).
+pub fn hang_test(gen8_plus: bool) -> ! {
+    match client::hang(gen8_plus) {
+        Ok(msg) => {
+            println!("hang-test: {msg}");
+            std::process::exit(0)
+        }
+        Err(e) => {
+            println!("hang-test: FAIL, {e}");
+            std::process::exit(1)
+        }
     }
 }
 

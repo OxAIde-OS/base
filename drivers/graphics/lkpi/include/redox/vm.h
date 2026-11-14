@@ -64,6 +64,13 @@ struct vm_page {
     void *lkpi_private;       /* Linux page private / LinuxKPI use */
     TAILQ_ENTRY(vm_page) listq;
     union { TAILQ_ENTRY(vm_page) q; struct { void *pv, *nx; } s; } plinks;
+    /*
+     * The host's own links, outside plinks: drivers may use plinks while
+     * they own a page (i915's error capture chains its pages through
+     * plinks.q), which used to overwrite these.
+     */
+    void *lkpi_chunk;             /* owning allocation chunk */
+    struct vm_page *lkpi_hnext;   /* physical-address hash chain */
 };
 TAILQ_HEAD(pglist, vm_page);
 #define VPO_UNMANAGED 0x04

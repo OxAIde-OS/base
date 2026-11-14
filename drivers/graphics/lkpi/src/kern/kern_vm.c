@@ -48,7 +48,7 @@
 /* ---- the pfn index ---- */
 
 #define PHASH_BITS 16
-static struct vm_page **phash;		/* chained through plinks.s.nx */
+static struct vm_page **phash;		/* chained through lkpi_hnext */
 static struct mtx phash_mtx;
 MTX_SYSINIT(lkpi_phash, &phash_mtx, "lkpi pfn hash", MTX_SPIN);
 
@@ -66,7 +66,7 @@ phash_insert(vm_page_t m)
 	mtx_lock_spin(&phash_mtx);
 	if (phash == NULL)
 		phash = lkpi_bsd_malloc(sizeof(*phash) << PHASH_BITS, M_WAITOK | M_ZERO);
-	m->plinks.s.nx = phash[i];
+	m->lkpi_hnext = phash[i];
 	phash[i] = m;
 	mtx_unlock_spin(&phash_mtx);
 }
@@ -77,9 +77,9 @@ phash_remove(vm_page_t m)
 	struct vm_page **pp;
 
 	mtx_lock_spin(&phash_mtx);
-	for (pp = &phash[phash_idx(m->phys_addr)]; *pp != NULL; pp = (struct vm_page **)&(*pp)->plinks.s.nx) {
+	for (pp = &phash[phash_idx(m->phys_addr)]; *pp != NULL; pp = &(*pp)->lkpi_hnext) {
 		if (*pp == m) {
-			*pp = m->plinks.s.nx;
+			*pp = m->lkpi_hnext;
 			break;
 		}
 	}
@@ -94,7 +94,7 @@ PHYS_TO_VM_PAGE(vm_paddr_t pa)
 	pa &= ~PG_OFF;
 	mtx_lock_spin(&phash_mtx);
 	if (phash != NULL)
-		for (m = phash[phash_idx(pa)]; m != NULL; m = m->plinks.s.nx)
+		for (m = phash[phash_idx(pa)]; m != NULL; m = m->lkpi_hnext)
 			if (m->phys_addr == pa)
 				break;
 	mtx_unlock_spin(&phash_mtx);
@@ -163,7 +163,7 @@ pchunk_new(u_long npages, void *va, vm_paddr_t pa, bool pool)
 		m->oflags = VPO_UNMANAGED;
 		m->md.pat_mode = VM_MEMATTR_DEFAULT;
 		m->lkpi_private = NULL;
-		m->plinks.s.pv = c;	/* owning chunk */
+		m->lkpi_chunk = c;	/* owning chunk */
 		phash_insert(m);
 	}
 	return (c);
@@ -172,7 +172,7 @@ pchunk_new(u_long npages, void *va, vm_paddr_t pa, bool pool)
 static struct pchunk *
 page_chunk(vm_page_t m)
 {
-	return (m->plinks.s.pv);
+	return (m->lkpi_chunk);
 }
 
 static void

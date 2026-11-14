@@ -170,6 +170,9 @@ fn serve(scheme_name: &str, unique: String) -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--hang-test") {
+        render::hang_test(!args.iter().any(|a| a == "--gen7"));
+    }
     if args.iter().any(|a| a == "--relay-test") {
         render::relay_test();
     }
