@@ -452,8 +452,10 @@ pub struct ReadCapacity10ParamData {
 unsafe impl plain::Plain for ReadCapacity10ParamData {}
 
 impl ReadCapacity10ParamData {
+    /// READ CAPACITY(10) returns the last LBA; the count is one more
+    /// (the last block was unreachable).
     pub const fn block_count(&self) -> u32 {
-        u32::from_be(self.max_lba)
+        u32::from_be(self.max_lba).wrapping_add(1)
     }
     pub const fn logical_block_len(&self) -> u32 {
         u32::from_be(self.block_len)
