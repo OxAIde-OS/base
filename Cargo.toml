@@ -11,6 +11,7 @@ members = [
     "initfs/tools",
     "ipcd",
     "logd",
+    "netlogd",
     "netstack",
     "ptyd",
     "ramfs",

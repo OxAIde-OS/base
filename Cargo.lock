@@ -277,6 +277,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "battery"
+version = "0.1.0"
+dependencies = [
+ "libredox 0.2.0",
+ "redox_syscall 0.9.5",
+]
+
+[[package]]
 name = "bcm2835-sdhcid"
 version = "0.1.0"
 dependencies = [
@@ -348,6 +356,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fa79dedbb091f449f1f39e53edf88d5dbe95f895dae6135a8d7b881fb5af73f5"
 dependencies = [
  "byte-tools",
+]
+
+[[package]]
+name = "btusbd"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "log",
+ "xhcid",
 ]
 
 [[package]]
@@ -1183,8 +1200,10 @@ dependencies = [
  "libredox 0.2.0",
  "log",
  "pcid",
+ "redox-scheme",
  "redox_event",
  "redox_syscall 0.9.5",
+ "scheme-utils",
 ]
 
 [[package]]
@@ -1582,6 +1601,15 @@ dependencies = [
  "driver-block",
  "libredox 0.2.0",
  "redox_event",
+ "redox_syscall 0.9.5",
+]
+
+[[package]]
+name = "netlogd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libredox 0.2.0",
  "redox_syscall 0.9.5",
 ]
 
