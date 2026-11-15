@@ -173,6 +173,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     };
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let mut sci_enabled = false;
+    // No EC/SCI outside x86: the event loop's fd checks see nothing.
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let (sci, ec_tick): (Option<()>, Option<std::fs::File>) = (None, None);
 
     // The Surface Pro 3's volume and Windows buttons arrive as EC
     // notifications here; they go to inputd as key events, so open the

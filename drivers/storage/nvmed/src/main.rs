@@ -112,7 +112,12 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
 
     let address = unsafe { pcid_handle.map_bar(0, MemoryType::Uncacheable).ptr };
 
-    let interrupt_vector = irq_helpers::pci_allocate_interrupt_vector(&mut pcid_handle, "nvmed");
+    let (interrupt_vector, interrupt_method) =
+        irq_helpers::pci_try_allocate_interrupt_vector(&mut pcid_handle, "nvmed")
+            .expect("nvmed: no interrupts supported at all");
+    // INTx (e.g. on aarch64, where MSI/MSI-X are not implemented yet): the
+    // executor must acknowledge each interrupt so the kernel unmasks the line.
+    let intx = matches!(interrupt_method, irq_helpers::InterruptMethod::Intx);
     let iv = interrupt_vector.vector();
     let irq_handle = interrupt_vector.irq_handle().try_clone().unwrap();
 
@@ -123,7 +128,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     log::debug!("Finished base initialization");
     let nvme = Arc::new(nvme);
 
-    let executor = nvme::executor::init(Arc::clone(&nvme), iv, false /* FIXME */, irq_handle);
+    let executor = nvme::executor::init(Arc::clone(&nvme), iv, intx, irq_handle);
 
     let mut time_handle = File::open(&format!("/scheme/time/{}", libredox::flag::CLOCK_MONOTONIC))
         .expect("failed to open time handle");

@@ -17,7 +17,7 @@ INITFS_BINS = ipcd init logd ramfs randd udsd zerod \
 	pcid pcid-spawner rtcd vesad
 # xhcid + usbhubd + usbscsid: a USB disk (the SP3's SD card) can be the root.
 INITFS_DRIVERS_BINS = nvmed virtio-blkd virtio-gpud xhcid usbhubd usbscsid
-BASE_BINS = btctl tcowd fbcond getty inputd pcid pcid-spawner pciprobe backlight battery netlogd redoxerd audiod dhcpd ptyd netstack nbdd
+BASE_BINS = btctl fbcond getty inputd pcid pcid-spawner backlight battery netlogd redoxerd audiod dhcpd ptyd netstack nbdd
 DRIVERS_BINS = axged btusbd mrvl8897d i2chidd e1000d ihdad ihdgd ixgbed rtl8139d rtl8168d \
 	usbctl usbhidd usbhubd usbscsid virtio-netd xhcid
 SELFTEST_DIRS := $(patsubst selftests/%/Cargo.toml,%,$(wildcard selftests/*/Cargo.toml))
@@ -26,6 +26,8 @@ TEST_BINS := $(addsuffix -selftest,$(SELFTEST_DIRS))
 ifneq (,$(filter i586-unknown-redox i686-unknown-redox x86_64-unknown-redox,$(TARGET)))
     INITFS_BINS += ps2d
     INITFS_DRIVERS_BINS += ahcid ided
+    # Intel PCH TCO watchdog and the SP3 PCI/EC probe (port I/O)
+    BASE_BINS += tcowd pciprobe
     DRIVERS_BINS += ac97d sb16d vboxd
 endif
 
@@ -151,6 +153,7 @@ install-base: base $(SYSROOT)/bin/redoxfs
 # Copy configurations
 	@mkdir -pv "$(DESTDIR)/usr/lib/init.d/" "$(DESTDIR)/usr/lib/pcid.d/" "$(DESTDIR)/usr/lib/xhcid.d/"
 	@cp -v "$(SRC_DIR)/init.d"/* "$(DESTDIR)/usr/lib/init.d/"
+	@case " $(BASE_BINS) " in *" tcowd "*) ;; *) rm -fv "$(DESTDIR)/usr/lib/init.d/90_tcowd.service";; esac
 	@find "$(SRC_DIR)/drivers" -maxdepth 3 -type f -name 'config.toml' | while read -r conf; do \
 		driver=$$(basename "$$(dirname "$$conf")"); \
 		cp -v "$$conf" "$(DESTDIR)/usr/lib/pcid.d/$$driver.toml"; \
