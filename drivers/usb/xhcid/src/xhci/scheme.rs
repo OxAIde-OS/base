@@ -1372,7 +1372,11 @@ impl<const N: usize> Xhci<N> {
         }
 
         if let Some(interface_num) = req.interface_desc {
-            if let Some(alternate_setting) = req.alternate_setting {
+            if let Some(alternate_setting) = req.alternate_setting.filter(|alt| *alt != 0) {
+                // Alternate 0 is what SET_CONFIGURATION selects; Linux never
+                // re-selects it. SET_INTERFACE(0, alt 0) left the SP3's
+                // Marvell Bluetooth NAKing every bulk OUT (ACL) transfer
+                // until reboot.
                 match self.set_interface(port, interface_num, alternate_setting).await {
                     Ok(()) => {}
                     // Devices with a single alternate setting may STALL
