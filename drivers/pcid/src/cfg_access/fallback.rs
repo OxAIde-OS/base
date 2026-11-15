@@ -81,15 +81,16 @@ impl ConfigRegionAccess for Pci {
         Pio::<u32>::new(0xCFC).write(value);
     }
 }
+// Without port I/O there is no PCI 3.0 configuration mechanism. Used when
+// neither ACPI (MCFG) nor the devicetree describes an ECAM window, e.g. a
+// board without PCIe or whose host bridge has no driver yet (Ultra96-V2):
+// behave like an empty bus. Reads return all-ones, what a configuration read
+// returns when no function answers (vendor 0xFFFF), and writes are dropped.
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 impl ConfigRegionAccess for Pci {
-    unsafe fn read(&self, addr: PciAddress, offset: u16) -> u32 {
-        let _guard = self.lock.lock().unwrap();
-        todo!("Pci::CfgAccess::read on this architecture")
+    unsafe fn read(&self, _addr: PciAddress, _offset: u16) -> u32 {
+        u32::MAX
     }
 
-    unsafe fn write(&self, addr: PciAddress, offset: u16, value: u32) {
-        let _guard = self.lock.lock().unwrap();
-        todo!("Pci::CfgAccess::write on this architecture")
-    }
+    unsafe fn write(&self, _addr: PciAddress, _offset: u16, _value: u32) {}
 }
