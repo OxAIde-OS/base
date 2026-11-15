@@ -86,6 +86,9 @@ struct State {
     credit_waiters: VecDeque<oneshot::Sender<()>>,
     /// PSMs on which incoming L2CAP connections are accepted.
     listeners: HashMap<u16, mpsc::UnboundedSender<Channel>>,
+    /// Page scan repetition mode and clock offset from the last inquiry,
+    /// so paging a device it found takes its own parameters.
+    paging_hints: HashMap<BdAddr, (u8, u16)>,
 }
 
 pub struct Host {
@@ -446,6 +449,12 @@ impl Host {
         }
         let _ = self.wait(done, secs + 5, "inquiry").await;
         let found = self.st.borrow_mut().inquiry.take().unwrap_or_default();
+        {
+            let mut st = self.st.borrow_mut();
+            for f in found.values() {
+                st.paging_hints.insert(f.addr, (f.page_scan_mode, f.clock_offset));
+            }
+        }
         Ok(found.into_values().collect())
     }
 
@@ -489,10 +498,15 @@ impl Host {
                 || (e[0] == ev::COMMAND_STATUS && e.len() >= 6 && le16(e, 4) == op::CREATE_CONNECTION && e[2] != 0)
         });
         let mut p = addr.0.to_vec();
-        // DM1, DH1, DM3, DH3, DM5, DH5; page scan R1; clock offset unknown;
-        // role switch allowed.
+        // DM1, DH1, DM3, DH3, DM5, DH5; the page scan repetition mode and
+        // clock offset from inquiry if we have them (R1 / unknown otherwise:
+        // a mouse in R2 then never answered the page); role switch allowed.
+        let (mode, clock) = self.st.borrow().paging_hints.get(&addr).copied().unwrap_or((0x01, 0));
         p.extend_from_slice(&0xcc18u16.to_le_bytes());
-        p.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x01]);
+        p.push(mode);
+        p.push(0);
+        p.extend_from_slice(&clock.to_le_bytes());
+        p.push(0x01);
         self.send_cmd(op::CREATE_CONNECTION, &p);
         let e = self.wait(done, 30, "connection").await?;
         if e[0] == ev::COMMAND_STATUS {

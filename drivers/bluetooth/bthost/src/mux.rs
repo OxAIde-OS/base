@@ -88,6 +88,17 @@ const LE_SWALLOWED: &[u16] = &[
     op::HOST_BUFFER_SIZE,
     op::SET_CONTROLLER_TO_HOST_FLOW_CONTROL,
     op::WRITE_LE_HOST_SUPPORTED,
+    // Controller-based address resolution (resolving list, privacy mode):
+    // TrouBLE reprograms it right after a bond, while the link is up, and on
+    // the SP3's Marvell (Bluetooth 4.2) the connection then went silent
+    // (supervision timeout). Redox resolves nothing in the controller; the
+    // mux answers these itself.
+    0x2027, // LE Add Device To Resolving List
+    0x2028, // LE Remove Device From Resolving List
+    0x2029, // LE Clear Resolving List
+    0x202d, // LE Set Address Resolution Enable
+    0x202e, // LE Set Resolvable Private Address Timeout
+    0x204e, // LE Set Privacy Mode
 ];
 
 /// Linux's default event mask for Bluetooth 4.x controllers: everything
@@ -370,6 +381,8 @@ impl Mux {
         if let Err(e) = self.call(op::WRITE_SECURE_CONNECTIONS_HOST_SUPPORT, &[1]) {
             log::info!("bthost: no Secure Connections: {e}");
         }
+        // Page timeout 0x4000 slots (10.24 s; default 5.12 s).
+        let _ = self.call(op::WRITE_PAGE_TIMEOUT, &0x4000u16.to_le_bytes());
         // Role switch and sniff mode allowed.
         let _ = self.call(op::WRITE_DEFAULT_LINK_POLICY, &[0x05, 0x00]);
         // Class of device: computer / laptop.

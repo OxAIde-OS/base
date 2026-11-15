@@ -52,6 +52,8 @@ impl<E: embedded_io::Error> From<ReadHciError<E>> for LeError {
 pub struct LeTransport {
     mux: Arc<Mux>,
     rx: futures::lock::Mutex<UnboundedReceiver<Vec<u8>>>,
+    /// Earliest time for the next LE ACL write (BTUSBD_LE_PACE_MS pacing).
+    next_acl: std::cell::Cell<Option<embassy_time::Instant>>,
 }
 
 impl LeTransport {
@@ -59,7 +61,7 @@ impl LeTransport {
     pub fn new(mux: Arc<Mux>) -> Self {
         let (tx, rx) = unbounded();
         mux.set_le(tx);
-        LeTransport { mux, rx: futures::lock::Mutex::new(rx) }
+        LeTransport { mux, rx: futures::lock::Mutex::new(rx), next_acl: std::cell::Cell::new(None) }
     }
 }
 
@@ -106,7 +108,18 @@ impl Transport for LeTransport {
                 self.mux.send_command(Client::Le, v);
                 Ok(())
             }
-            PacketKind::AclData => self.mux.send_acl(&v).map_err(LeError::Io),
+            PacketKind::AclData => {
+                // Experiment: space LE ACL writes (a burst of SMP key
+                // distribution packets hung the Nano's Mbed stack).
+                let pace = std::env::var("BTUSBD_LE_PACE_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(40);
+                if pace > 0 {
+                    if let Some(t) = self.next_acl.get() {
+                        Timer::at(t).await;
+                    }
+                    self.next_acl.set(Some(embassy_time::Instant::now() + Duration::from_millis(pace)));
+                }
+                self.mux.send_acl(&v).map_err(LeError::Io)
+            }
             _ => Err(LeError::Io("unsupported packet kind".into())),
         }
     }
@@ -276,19 +289,65 @@ pub async fn hid_session(
     // pairing again (TrouBLE connections are not bondable by default).
     let bond = std::env::var_os("BTUSBD_LE_NOBOND").is_none();
     conn.set_bondable(bond).map_err(|e| format!("set bondable: {e:?}"))?;
-    conn.request_security().map_err(|e| format!("request security: {e:?}"))?;
+    // Many peripherals (the Nano's Mbed stack) send their own Security
+    // Request right after connecting. Starting encryption ourselves at the
+    // same time made TrouBLE reject that request (InvalidState) and drop the
+    // link. Let the peripheral go first; ask only if it stays quiet.
+    let mut asked = false;
     loop {
-        match embassy_time::with_timeout(Duration::from_secs(30), conn.next()).await {
+        let wait = if asked { Duration::from_secs(30) } else { Duration::from_millis(1500) };
+        let ev = match embassy_time::with_timeout(wait, conn.next()).await {
+            Err(_) if !asked => {
+                conn.request_security().map_err(|e| format!("request security: {e:?}"))?;
+                asked = true;
+                continue;
+            }
+            other => other,
+        };
+        match ev {
             Err(_) => return Err("pairing timed out".to_string()),
             Ok(ConnectionEvent::PairingComplete { security_level, bond }) => {
-                println!(
+                log::info!(
                     "bthost: paired ({security_level:?}){}",
                     if bond.is_some() { ", bonded" } else { "" }
                 );
+                // Store the final bond (legacy pairing: the peripheral's
+                // LTK/EDIV/Rand). TrouBLE kept an earlier copy otherwise and
+                // the reconnect's encryption failed (MIC failure).
+                if let Some(b) = bond {
+                    if let Err(e) = stack.add_bond_information(b) {
+                        log::warn!("bthost: storing LE bond: {e:?}");
+                    }
+                }
                 break;
             }
             Ok(ConnectionEvent::Encrypted { security_level, .. }) => {
-                println!("bthost: link encrypted ({security_level:?})");
+                log::info!("bthost: link encrypted ({security_level:?})");
+                // During a (bonding) pairing this comes before the key
+                // distribution finishes. Starting GATT then put ATT traffic
+                // into the peer's SMP key exchange, and the Nano's Mbed stack
+                // hung. Give PairingComplete a moment before GATT.
+                let wait = embassy_time::with_timeout(Duration::from_secs(3), async {
+                    loop {
+                        match conn.next().await {
+                            ConnectionEvent::PairingComplete { bond, .. } => return Some(bond),
+                            ConnectionEvent::Disconnected { .. } => return None,
+                            _ => {}
+                        }
+                    }
+                })
+                .await;
+                if let Ok(Some(Some(b))) = wait {
+                    log::info!(
+                        "bthost: paired, bonded (EDIV {}, Rand {}, key length {})",
+                        if b.ediv != 0 { "set" } else { "zero" },
+                        if b.rand != [0; 8] { "set" } else { "zero" },
+                        b.encryption_key_len
+                    );
+                    if let Err(e) = stack.add_bond_information(b) {
+                        log::warn!("bthost: storing LE bond: {e:?}");
+                    }
+                }
                 break;
             }
             Ok(ConnectionEvent::PairingFailed(e)) => return Err(format!("pairing failed: {e:?}")),
