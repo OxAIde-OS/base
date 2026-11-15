@@ -2804,6 +2804,10 @@ impl<const N: usize> Xhci<N> {
             let endp_desc = port_state.get_endp_desc(endp_num).ok_or(Error::new(EBADFD))?;
             (port_state.slot, endp_desc.xhci_dci())
         };
+        log::info!(
+            "port {port_num} endpoint {endp_num:?} before flush: {}",
+            self.dump_endpoint(port_num, slot, dci)
+        );
         let (event_trb, command_trb) = self
             .execute_command(|trb, cycle| trb.stop_endpoint(slot, dci, false, cycle))
             .await;
