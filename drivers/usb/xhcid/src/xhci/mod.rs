@@ -1120,6 +1120,11 @@ impl<const N: usize> Xhci<N> {
     }
 
     pub async fn detach_device(&self, port_id: PortId) -> Result<bool> {
+        // Interfaces of this device waiting for the root filesystem's driver
+        // config are gone with it. Left queued, a re-attached device (e.g.
+        // after a warm reset) got its driver twice: two axged on one
+        // AX88179, both broken, and the network was dead.
+        self.pending_spawns.lock().unwrap().retain(|(p, _)| *p != port_id);
         if let Some(children) = self.drivers.remove(&port_id) {
             for mut child in children {
                 debug!("killing driver process {} for port {}", child.id(), port_id);
