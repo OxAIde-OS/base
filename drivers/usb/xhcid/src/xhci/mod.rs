@@ -1446,6 +1446,10 @@ impl<const N: usize> Xhci<N> {
     pub fn retry_pending_spawns(&self) -> bool {
         if !self.rootfs_config_loaded.load(Ordering::SeqCst) && Path::new(ROOTFS_XHCID_CONFIG).exists() {
             *self.drivers_config.lock().unwrap() = load_drivers_config();
+            // Set the flag under the pending lock: `defer_spawn` checks it
+            // under the same lock, so an interface is either queued before
+            // this drain or spawned with the new config, never lost between.
+            let _pending = self.pending_spawns.lock().unwrap();
             self.rootfs_config_loaded.store(true, Ordering::SeqCst);
             info!("root filesystem drivers available, retrying pending USB drivers");
         }
@@ -1462,6 +1466,17 @@ impl<const N: usize> Xhci<N> {
             }
         }
         !rootfs
+    }
+
+    /// Queue an interface until the root filesystem's driver config is
+    /// loaded. False when it was loaded meanwhile: spawn it now instead.
+    fn defer_spawn(&self, port: PortId, ifnum: u8) -> bool {
+        let mut pending = self.pending_spawns.lock().unwrap();
+        if self.rootfs_config_loaded.load(Ordering::SeqCst) {
+            return false;
+        }
+        pending.push((port, ifnum));
+        true
     }
 
     fn spawn_drivers_for(&self, port: PortId, only_if: Option<u8>) -> Result<()> {
@@ -1599,7 +1614,9 @@ impl<const N: usize> Xhci<N> {
                     Ok(p) => p,
                     Err(err) if !rootfs => {
                         info!("port {} iface {}: {} not available yet ({}), retrying after the root switch", port, ifdesc.number, command, err);
-                        self.pending_spawns.lock().unwrap().push((port, ifdesc.number));
+                        if !self.defer_spawn(port, ifdesc.number) {
+                            self.spawn_drivers_for(port, Some(ifdesc.number))?;
+                        }
                         continue;
                     }
                     Err(_) => return Err(Error::new(ENOENT)),
@@ -1610,7 +1627,9 @@ impl<const N: usize> Xhci<N> {
                     Some(children)
                 });
             } else if !rootfs {
-                self.pending_spawns.lock().unwrap().push((port, ifdesc.number));
+                if !self.defer_spawn(port, ifdesc.number) {
+                    self.spawn_drivers_for(port, Some(ifdesc.number))?;
+                }
             } else {
                 debug!(
                     "No driver for port {} iface {} alternate {} class {}.{} proto {}",

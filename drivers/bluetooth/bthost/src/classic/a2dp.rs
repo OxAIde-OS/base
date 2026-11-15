@@ -44,7 +44,13 @@ const MAX_BITPOOL: u8 = 53;
 /// What the stream loop is told by the sink.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ended {
+    /// We suspended it (no audio for a while).
     Suspended,
+    /// The sink suspended it (its pause button): stay suspended until the
+    /// user resumes.
+    SinkSuspended,
+    /// The sink restarted the stream itself (only from `service`).
+    Resumed,
     Closed,
 }
 
@@ -93,7 +99,7 @@ async fn answer(ch: &Channel, m: &[u8]) -> Option<Ended> {
             (accept(&[]), None)
         }
         sig::START => (accept(&[]), None),
-        sig::SUSPEND => (accept(&[]), Some(Ended::Suspended)),
+        sig::SUSPEND => (accept(&[]), Some(Ended::SinkSuspended)),
         sig::CLOSE | sig::ABORT => (accept(&[]), Some(Ended::Closed)),
         _ => (vec![(label << 4) | MSG_GENERAL_REJECT, id], None),
     };
@@ -163,6 +169,39 @@ fn choose(caps: &[u8; 4]) -> Result<(sbc::Config, [u8; 4])> {
     Ok((cfg, [fbit | mbit, 0x10 | 0x04 | abit, caps[2], bitpool]))
 }
 
+/// The SBC configuration a sink chose for our endpoint (SET_CONFIGURATION
+/// capabilities); Err is the AVDTP error code.
+fn parse_config(caps: &[u8]) -> std::result::Result<sbc::Config, u8> {
+    let mut i = 0;
+    while i + 2 <= caps.len() {
+        let (cat, len) = (caps[i], caps[i + 1] as usize);
+        let d = caps.get(i + 2..i + 2 + len).ok_or(0x29u8)?;
+        if cat == CAT_MEDIA_CODEC {
+            if len < 6 || d[1] != CODEC_SBC {
+                return Err(0x29); // unsupported configuration
+            }
+            let freq = match d[2] & 0xf0 {
+                0x20 => 2,
+                0x10 => 3,
+                _ => return Err(0x29),
+            };
+            let mode = match d[2] & 0x0f {
+                0x01 => sbc::Mode::JointStereo,
+                0x02 => sbc::Mode::Stereo,
+                _ => return Err(0x29),
+            };
+            if d[3] & 0xf0 != 0x10 || d[3] & 0x0c != 0x04 {
+                return Err(0x29); // we encode 16 blocks, 8 subbands only
+            }
+            let alloc = if d[3] & 0x03 == 0x02 { sbc::Allocation::Snr } else { sbc::Allocation::Loudness };
+            let bitpool = MAX_BITPOOL.min(d[5]).max(d[4]);
+            return Ok(sbc::Config { freq, mode, alloc, bitpool });
+        }
+        i += 2 + len;
+    }
+    Err(0x29)
+}
+
 impl Stream {
     /// Set up and start an SBC stream on an (encrypted) ACL link.
     pub async fn connect(host: &Rc<Host>, handle: u16) -> Result<Stream> {
@@ -215,6 +254,91 @@ impl Stream {
             timestamp: 0,
         };
         s.start().await?;
+        Ok(s)
+    }
+
+    /// The sink opened the signalling channel to us (headphones reconnecting
+    /// on power-up): act as the AVDTP acceptor until it has configured and
+    /// opened our endpoint and the media channel (delivered by `media`, the
+    /// next AVDTP channel on this link) is up; then start the stream.
+    pub async fn accept(
+        host: &Rc<Host>,
+        mut sig_ch: Channel,
+        media: futures::channel::oneshot::Receiver<Channel>,
+    ) -> Result<Stream> {
+        let handle = sig_ch.handle;
+        let mut cfg: Option<(sbc::Config, u8)> = None;
+        let mut started = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let m = match with_timeout(left, sig_ch.recv()).await {
+                Ok(Some(m)) => m,
+                Ok(None) => return Err(Error::L2cap("AVDTP signalling closed".into())),
+                Err(_) => return Err(Error::Timeout("the sink configuring our endpoint")),
+            };
+            if m.len() < 2 || m[0] & 0x03 != MSG_COMMAND {
+                continue;
+            }
+            let (label, id) = (m[0] >> 4, m[1] & 0x3f);
+            let reply = |mtype: u8, payload: &[u8]| {
+                let mut r = vec![(label << 4) | mtype, id];
+                r.extend_from_slice(payload);
+                r
+            };
+            let mut open = false;
+            let r = match id {
+                sig::DISCOVER => reply(MSG_ACCEPT, &[OUR_SEID << 2, 0x00]),
+                sig::GET_CAPABILITIES | sig::GET_ALL_CAPABILITIES => reply(MSG_ACCEPT, &our_capabilities()),
+                sig::SET_CONFIGURATION if m.len() >= 4 => match parse_config(&m[4..]) {
+                    Ok(c) => {
+                        log::info!("bthost: A2DP: sink configured {c:?} ({} kbit/s)", c.bitrate() / 1000);
+                        cfg = Some((c, m[3] >> 2));
+                        reply(MSG_ACCEPT, &[])
+                    }
+                    Err(code) => reply(MSG_REJECT, &[CAT_MEDIA_CODEC, code]),
+                },
+                sig::OPEN if cfg.is_some() => {
+                    open = true;
+                    reply(MSG_ACCEPT, &[])
+                }
+                sig::START => {
+                    started = true;
+                    reply(MSG_ACCEPT, &[])
+                }
+                sig::DELAYREPORT => reply(MSG_ACCEPT, &[]),
+                sig::CLOSE | sig::ABORT => {
+                    let _ = sig_ch.send(&reply(MSG_ACCEPT, &[])).await;
+                    return Err(Error::L2cap("sink aborted the setup".into()));
+                }
+                _ => reply(MSG_GENERAL_REJECT, &[]),
+            };
+            sig_ch.send(&r).await?;
+            if open {
+                break;
+            }
+        }
+        let media = match with_timeout(Duration::from_secs(5), media).await {
+            Ok(Ok(c)) => c,
+            _ => return Err(Error::Timeout("the A2DP media channel")),
+        };
+        let (cfg, peer_seid) = cfg.unwrap();
+        log::info!("bthost: A2DP media channel open (sink initiated), MTU {}", media.remote_mtu);
+        let mut s = Stream {
+            host: host.clone(),
+            handle,
+            sig: sig_ch,
+            media,
+            acp_seid: peer_seid,
+            label: 0,
+            cfg,
+            enc: sbc::Encoder::new(cfg),
+            seq: 0,
+            timestamp: 0,
+        };
+        if !started {
+            s.start().await?;
+        }
         Ok(s)
     }
 
@@ -301,16 +425,26 @@ impl Stream {
     }
 
     /// While suspended: answer the sink's signalling for up to `dur`.
-    /// Some(Closed) when the sink closed the stream or the link dropped.
+    /// Some(Closed) when the sink closed the stream or the link dropped;
+    /// Some(Resumed) when the sink started the stream itself (accepted: the
+    /// caller streams again without sending START).
     pub async fn service(&mut self, dur: Duration) -> Option<Ended> {
         match select(Timer::after(dur), self.sig.recv()).await {
             Either::First(()) => None,
             Either::Second(None) => Some(Ended::Closed),
-            Either::Second(Some(m)) if m.len() >= 2 && m[0] & 0x03 == MSG_COMMAND => match answer(&self.sig, &m).await {
-                Some(Ended::Closed) => Some(Ended::Closed),
-                _ => None,
-            },
-            Either::Second(Some(_)) => None,
+            Either::Second(Some(m)) if m.len() >= 2 && m[0] & 0x03 == MSG_COMMAND => {
+                log::info!("bthost: AVDTP in while suspended {:02x?}", &m[..m.len().min(8)]);
+                let started = m[1] & 0x3f == sig::START;
+                match answer(&self.sig, &m).await {
+                    Some(Ended::Closed) => Some(Ended::Closed),
+                    _ if started => Some(Ended::Resumed),
+                    _ => None,
+                }
+            }
+            Either::Second(Some(m)) => {
+                log::info!("bthost: AVDTP in while suspended {:02x?}", &m[..m.len().min(8)]);
+                None
+            }
         }
     }
 

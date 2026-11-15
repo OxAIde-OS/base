@@ -397,6 +397,24 @@ impl<const N: usize> IrqReactor<N> {
                 let port = &mut ports[root_port_index];
                 info!("Port {}: PORTSC {:#x} at status change", port_id, port.read());
                 port.clear_changes();
+                // A USB3 link that failed (seen with an AX88179 Ethernet
+                // dongle ~3 s into boot on the Surface Pro 3) parks the port
+                // in SS.Inactive (PLS 6) with no device connected; only a
+                // warm reset brings it back, then the device reconnects and
+                // is enumerated again (as Linux's hub driver does). A few
+                // tries per port, so a broken device can't loop forever.
+                const PLS_SS_INACTIVE: u8 = 6;
+                static WARM_RESETS: [std::sync::atomic::AtomicU8; 32] =
+                    [const { std::sync::atomic::AtomicU8::new(0) }; 32];
+                if port.state() == PLS_SS_INACTIVE {
+                    let tries = &WARM_RESETS[root_port_index % 32];
+                    if tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                        warn!("Port {}: link in SS.Inactive, warm reset", port_id);
+                        port.set_wpr();
+                    } else {
+                        warn!("Port {}: link in SS.Inactive, giving up after 5 warm resets", port_id);
+                    }
+                }
             }
         } else {
             warn!(

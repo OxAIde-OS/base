@@ -94,6 +94,12 @@ impl Port {
         self.portsc.write(flags.bits());
     }
 
+    /// Warm Port Reset (WPR, USB3 ports): the only way out of SS.Inactive.
+    pub fn set_wpr(&mut self) {
+        self.portsc
+            .write((self.flags_preserved() | PortFlags::WPR).bits());
+    }
+
     pub fn set_pr(&mut self) {
         self.portsc
             .write((self.flags_preserved() | PortFlags::PR).bits());
