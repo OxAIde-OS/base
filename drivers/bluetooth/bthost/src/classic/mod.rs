@@ -8,9 +8,11 @@
 //! rest (command completions, connection events, channel data).
 
 pub mod a2dp;
+pub mod avrcp;
 pub mod hid;
 pub mod l2cap;
 pub mod sdp;
+pub mod sdp_server;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
