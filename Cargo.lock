@@ -439,9 +439,11 @@ version = "0.1.0"
 dependencies = [
  "bthost",
  "common",
+ "embassy-time",
  "futures",
  "hidinput",
  "inputd",
+ "libc",
  "log",
  "redox-scheme",
  "redox_syscall 0.9.5",

@@ -272,6 +272,10 @@ pub async fn hid_session(
         .map_err(|_| "LE connect: device not found within 30 s".to_string())?
         .map_err(|e| format!("LE connect: {e:?}"))?;
     log::info!("bthost: LE connected to {addr}");
+    // Bond, so a reconnect re-encrypts with the stored key instead of
+    // pairing again (TrouBLE connections are not bondable by default).
+    let bond = std::env::var_os("BTUSBD_LE_NOBOND").is_none();
+    conn.set_bondable(bond).map_err(|e| format!("set bondable: {e:?}"))?;
     conn.request_security().map_err(|e| format!("request security: {e:?}"))?;
     loop {
         match embassy_time::with_timeout(Duration::from_secs(30), conn.next()).await {

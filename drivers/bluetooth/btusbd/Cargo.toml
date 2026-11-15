@@ -13,6 +13,7 @@ hidinput = { path = "../../input/hidinput" }
 inputd = { path = "../../inputd" }
 futures.workspace = true
 libc.workspace = true
+embassy-time = "0.5.1"
 redox-scheme.workspace = true
 redox_syscall.workspace = true
 scheme-utils = { path = "../../../scheme-utils" }
