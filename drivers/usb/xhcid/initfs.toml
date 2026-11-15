@@ -1,0 +1,14 @@
+# Subdrivers xhcid can start from the initfs, before the root filesystem is
+# mounted: storage (a USB root disk) and hubs. Everything else waits for
+# /usr/lib/xhcid.d and /usr/lib/drivers after the root switch.
+[[drivers]]
+name = "SCSI over USB"
+class = 8 # Mass Storage class
+subclass = 6 # SCSI transparent command set
+command = ["/scheme/initfs/lib/drivers/usbscsid", "$SCHEME", "$PORT", "$IF_PROTO"]
+
+[[drivers]]
+name = "USB HUB"
+class = 9 # HUB class
+subclass = -1
+command = ["/scheme/initfs/lib/drivers/usbhubd", "$SCHEME", "$PORT", "$IF_NUM"]

@@ -15,7 +15,8 @@ BUILD_FLAGS +=  --target-dir $(BUILD_DIR)
 INITFS_BINS = ipcd init logd ramfs randd udsd zerod \
 	acpid fbbootlogd hwd inputd lived \
 	pcid pcid-spawner rtcd vesad
-INITFS_DRIVERS_BINS = nvmed virtio-blkd virtio-gpud
+# xhcid + usbhubd + usbscsid: a USB disk (the SP3's SD card) can be the root.
+INITFS_DRIVERS_BINS = nvmed virtio-blkd virtio-gpud xhcid usbhubd usbscsid
 BASE_BINS = btctl fbcond getty inputd pcid pcid-spawner pciprobe backlight battery netlogd redoxerd audiod dhcpd ptyd netstack nbdd
 DRIVERS_BINS = axged btusbd mrvl8897d i2chidd e1000d ihdad ihdgd ixgbed rtl8139d rtl8168d \
 	usbctl usbhidd usbhubd usbscsid virtio-netd xhcid
@@ -170,6 +171,8 @@ install-base: base $(SYSROOT)/bin/redoxfs
 	@mkdir -p "$(BUILD_DIR)/initfs/lib/init.d" "$(BUILD_DIR)/initfs/lib/pcid.d"
 	cp "$(SRC_DIR)/init.initfs.d"/* "$(BUILD_DIR)/initfs/lib/init.d/"
 	cp "$(SRC_DIR)/drivers/initfs.toml" "$(BUILD_DIR)/initfs/lib/pcid.d/initfs.toml"
+	@mkdir -p "$(BUILD_DIR)/initfs/lib/xhcid.d"
+	cp "$(SRC_DIR)/drivers/usb/xhcid/initfs.toml" "$(BUILD_DIR)/initfs/lib/xhcid.d/initfs.toml"
 # Build initfs
 	$(CARGO_HOST) run --manifest-path "$(SRC_DIR)/initfs/tools/Cargo.toml" --bin redox-initfs-ar -- \
 		"$(BUILD_DIR)/initfs" "$(TARGET_DIR)/bootstrap" -o "$(BUILD_DIR)/initfs.img"

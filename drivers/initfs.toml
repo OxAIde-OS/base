@@ -54,3 +54,14 @@ class = 3
 vendor = 0x1AF4
 device = 0x1050
 command = ["/scheme/initfs/lib/drivers/virtio-gpud"]
+
+# xhcid: a USB disk can be the root filesystem (SP3: microSD reader on xHCI
+# port 13). Devices whose drivers are not in the initfs are spawned once the
+# root filesystem is mounted (xhcid retries them).
+[[drivers]]
+name = "XHCI"
+class = 0x0C
+subclass = 0x03
+interface = 0x30
+command = ["/scheme/initfs/lib/drivers/xhcid"]
+use_channel = true

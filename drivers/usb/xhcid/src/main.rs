@@ -143,6 +143,19 @@ fn daemon_with_context_size<const N: usize>(
     // driver's pending interrupt/bulk read stall every other USB driver,
     // e.g. usbscsid's commands behind usbhidd's keyboard read. Requests from
     // one client stay ordered because each client waits for its reply.
+    // Drivers that could not be spawned from the initfs (before the root
+    // switch) are retried until the root filesystem's drivers exist.
+    {
+        let hci = Arc::clone(&hci);
+        std::thread::Builder::new()
+            .name("xhcid-pending".into())
+            .spawn(move || {
+                while hci.retry_pending_spawns() {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            })
+            .expect("xhcid: failed to spawn pending-driver thread");
+    }
     for i in 1..SCHEME_WORKERS {
         let socket = Arc::clone(&socket);
         let hci = Arc::clone(&hci);

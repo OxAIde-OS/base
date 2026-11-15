@@ -12,7 +12,8 @@
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::fs::{self, File};
-use std::sync::atomic::AtomicUsize;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{process, slice, thread};
 
@@ -298,7 +299,13 @@ pub struct Xhci<const N: usize> {
     // used for the extended capabilities, and so far none of them are mutated, and thus no lock.
     base: *const u8,
 
-    drivers_config: DriversConfig,
+    /// Subdriver table; reloaded once the root filesystem's configs appear
+    /// (xhcid can start from the initfs, which only carries storage/hub).
+    drivers_config: Mutex<DriversConfig>,
+    rootfs_config_loaded: AtomicBool,
+    /// Interfaces (port, interface number) whose driver could not be
+    /// spawned yet (no match or binary missing before the root switch).
+    pending_spawns: Mutex<Vec<(PortId, u8)>>,
     handles: CHashMap<usize, scheme::Handle>,
     next_handle: AtomicUsize,
     port_states: CHashMap<PortId, PortState<N>>,
@@ -542,24 +549,8 @@ impl<const N: usize> Xhci<N> {
 
         let (device_enumerator_sender, device_enumerator_receiver) = crossbeam_channel::unbounded();
 
-        let mut drivers_config = DriversConfig { drivers: vec![] };
-        for file in config::config("xhcid").expect("xhcid: Failed to read driver configs") {
-            let config = match fs::read(&file) {
-                Ok(config) => config,
-                Err(err) => {
-                    println!("xhcid: Failed to read config {}: {err}", file.display());
-                    continue;
-                }
-            };
-            let config = match toml::from_slice::<DriversConfig>(&config) {
-                Ok(config) => config,
-                Err(err) => {
-                    println!("xhcid: Failed to parse config {}: {err}", file.display());
-                    continue;
-                }
-            };
-            drivers_config.drivers.extend(config.drivers);
-        }
+        let drivers_config = load_drivers_config();
+        let rootfs_config_loaded = Path::new(ROOTFS_XHCID_CONFIG).exists();
 
         let mut xhci = Self {
             base: address as *const u8,
@@ -576,7 +567,9 @@ impl<const N: usize> Xhci<N> {
 
             cmd: Mutex::new(cmd),
             primary_event_ring: Mutex::new(EventRing::new::<N>(cap.ac64())?),
-            drivers_config,
+            drivers_config: Mutex::new(drivers_config),
+            rootfs_config_loaded: AtomicBool::new(rootfs_config_loaded),
+            pending_spawns: Mutex::new(Vec::new()),
             // Pre-sized so inserts never resize (a resize waits for every
             // outstanding guard, stalling all opens behind one slow holder).
             handles: CHashMap::with_capacity(4096),
@@ -1445,6 +1438,33 @@ impl<const N: usize> Xhci<N> {
         }
     }
     fn spawn_drivers(&self, port: PortId) -> Result<()> {
+        self.spawn_drivers_for(port, None)
+    }
+
+    /// Retry interfaces whose drivers could not be spawned from the initfs.
+    /// Returns false once nothing is left to do.
+    pub fn retry_pending_spawns(&self) -> bool {
+        if !self.rootfs_config_loaded.load(Ordering::SeqCst) && Path::new(ROOTFS_XHCID_CONFIG).exists() {
+            *self.drivers_config.lock().unwrap() = load_drivers_config();
+            self.rootfs_config_loaded.store(true, Ordering::SeqCst);
+            info!("root filesystem drivers available, retrying pending USB drivers");
+        }
+        let rootfs = self.rootfs_config_loaded.load(Ordering::SeqCst);
+        if rootfs {
+            let pending = std::mem::take(&mut *self.pending_spawns.lock().unwrap());
+            for (port, ifnum) in pending {
+                if self.port_states.get(&port).is_none() {
+                    continue; // detached meanwhile
+                }
+                if let Err(err) = self.spawn_drivers_for(port, Some(ifnum)) {
+                    error!("Failed to spawn driver for port {} iface {}: `{}`", port, ifnum, err);
+                }
+            }
+        }
+        !rootfs
+    }
+
+    fn spawn_drivers_for(&self, port: PortId, only_if: Option<u8>) -> Result<()> {
         // TODO: There should probably be a way to select alternate interfaces, and not just the
         // first one.
         // TODO: Now that there are some good error crates, I don't think errno.h error codes are
@@ -1478,6 +1498,9 @@ impl<const N: usize> Xhci<N> {
             // to use, but if alternates can have different classes, then a different
             // device driver may be required for each alternate. For now, we will use
             // only the default alternate setting (0)
+            if only_if.is_some_and(|n| n != ifdesc.number) {
+                continue;
+            }
             if ifdesc.alternate_setting != 0 {
                 debug!(
                     "ignoring port {} iface {} alternate {} class {}.{} proto {}",
@@ -1491,7 +1514,9 @@ impl<const N: usize> Xhci<N> {
                 continue;
             }
 
-            if let Some(driver) = self.drivers_config.drivers.iter().find(|driver| {
+            let rootfs = self.rootfs_config_loaded.load(Ordering::SeqCst);
+            let drivers_config = self.drivers_config.lock().unwrap().clone();
+            if let Some(driver) = drivers_config.drivers.iter().find(|driver| {
                 if let Some(ref ids) = driver.ids {
                     let mut device_found = false;
                     for (vendor, devices) in ids {
@@ -1549,7 +1574,7 @@ impl<const N: usize> Xhci<N> {
                 // attach then stalled behind it.
                 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
                 let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let process = process::Command::new(command)
+                let process = process::Command::new(&command)
                     .args(
                         args.into_iter()
                             .map(|arg| {
@@ -1561,14 +1586,24 @@ impl<const N: usize> Xhci<N> {
                             .collect::<Vec<_>>(),
                     )
                     .stdin(process::Stdio::null())
-                    .spawn()
-                    .or(Err(Error::new(ENOENT)))?;
+                    .spawn();
                 drop(spawn_guard);
+                let process = match process {
+                    Ok(p) => p,
+                    Err(err) if !rootfs => {
+                        info!("port {} iface {}: {} not available yet ({}), retrying after the root switch", port, ifdesc.number, command, err);
+                        self.pending_spawns.lock().unwrap().push((port, ifdesc.number));
+                        continue;
+                    }
+                    Err(_) => return Err(Error::new(ENOENT)),
+                };
                 self.drivers.alter(port, |children_opt| {
                     let mut children = children_opt.unwrap_or_else(|| Vec::new());
                     children.push(process);
                     Some(children)
                 });
+            } else if !rootfs {
+                self.pending_spawns.lock().unwrap().push((port, ifdesc.number));
             } else {
                 debug!(
                     "No driver for port {} iface {} alternate {} class {}.{} proto {}",
@@ -1784,7 +1819,7 @@ pub fn start_device_enumerator<const N: usize>(hci: &Arc<Xhci<N>>) {
     }));
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct DriverConfig {
     name: String,
     class: u8,
@@ -1798,7 +1833,33 @@ impl DriverConfig {
         u8::try_from(self.subclass).ok()
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct DriversConfig {
     drivers: Vec<DriverConfig>,
+}
+
+const ROOTFS_XHCID_CONFIG: &str = "/usr/lib/xhcid.d";
+
+/// Root filesystem configs first, then the initfs ones (storage and hub
+/// drivers only, with absolute initfs paths).
+fn load_drivers_config() -> DriversConfig {
+    let mut drivers_config = DriversConfig { drivers: vec![] };
+    let files = config::config("xhcid")
+        .unwrap_or_default()
+        .into_iter()
+        .chain(config::config_for_initfs("xhcid").unwrap_or_default());
+    for file in files {
+        let config = match fs::read(&file) {
+            Ok(config) => config,
+            Err(err) => {
+                println!("xhcid: Failed to read config {}: {err}", file.display());
+                continue;
+            }
+        };
+        match toml::from_slice::<DriversConfig>(&config) {
+            Ok(config) => drivers_config.drivers.extend(config.drivers),
+            Err(err) => println!("xhcid: Failed to parse config {}: {err}", file.display()),
+        }
+    }
+    drivers_config
 }
