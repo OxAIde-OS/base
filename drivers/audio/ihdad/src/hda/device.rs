@@ -150,6 +150,7 @@ pub struct IntelHDA {
     consumer: Option<redox_rings::user::Consumer<AudioChunk>>,
 }
 
+
 impl IntelHDA {
     pub unsafe fn new(base: usize, vend_prod: u32) -> Result<Self> {
         let regs = &mut *(base as *mut Regs);
@@ -293,7 +294,7 @@ impl IntelHDA {
             self.set_amplifier_gain_mute(hp, true, false, true, true, 0, !present, 0)?;
             self.set_amplifier_gain_mute(spk, true, false, true, true, 0, present, 0)?;
             log::info!("headphones {}: output on {}", if present { "plugged in" } else { "unplugged" }, if present { "headphone jack" } else { "speaker" });
-            if present {
+            if present && log::log_enabled!(log::Level::Debug) {
                 self.dump_codec_state(hp);
             }
         }
@@ -306,7 +307,6 @@ impl IntelHDA {
     /// stream and format as the speaker's, so both carry the same audio;
     /// power and unmute it, and start jack sensing.
     fn setup_jack(&mut self, spk: WidgetAddr, hp: WidgetAddr, spk_path: &[WidgetAddr]) -> Result<()> {
-        self.realtek_coefs(hp.0)?;
         // Headset mic pin of the combo jack: input with 80% mic bias, as
         // Linux sets it (0x24) while a headset is in.
         if let Some(mic) = self.input_pins.iter().copied().find(|p| {
@@ -358,32 +358,15 @@ impl IntelHDA {
             }
             if caps & (1 << 2) != 0 {
                 let g = (self.cmd.cmd12(addr, 0xF00, 0x12)? & 0x7f) as u8;
+                // The headphone converter at 0 dB is uncomfortably loud in
+                // headphones: start it ~23 dB down (0x60 of 0x7f on the
+                // ALC288); the system volume still applies on top.
+                let g = if addr == dac { g.min(0x60) } else { g };
                 self.set_amplifier_gain_mute(addr, true, false, true, true, 0, false, g)?;
             }
         }
         self.jack = Some((hp, spk, None, std::time::Instant::now()));
-        self.update_jack()
-    }
-
-    /// Realtek vendor coefficients (processing widget 0x20) that differ
-    /// between this driver's reset state and a working Linux setup of the
-    /// same codec, observed on the Surface Pro 3 (2026-11-15) with the
-    /// headset playing under Linux: ALC288 coef 0x2a bit 4 and coef 0x67
-    /// bit 0 are clear there (set after reset); without that the headphone
-    /// jack stays silent. Linux has them clear plugged and unplugged.
-    fn realtek_coefs(&mut self, codec: u8) -> Result<()> {
-        let id = self.cmd.cmd12((codec, 0), 0xF00, 0x00)? as u32;
-        if id != 0x10ec_0288 {
-            return Ok(());
-        }
-        let vendor = (codec, 0x20);
-        for (idx, clear) in [(0x2au16, 1u16 << 4), (0x67, 1 << 0)] {
-            self.cmd.cmd4(vendor, 0x5, idx)?;
-            let old = (self.cmd.cmd4(vendor, 0xC, 0)? & 0xffff) as u16;
-            self.cmd.cmd4(vendor, 0x5, idx)?;
-            self.cmd.cmd4(vendor, 0x4, old & !clear)?;
-            log::info!("ALC288 coef {idx:#04x}: {old:#06x} -> {:#06x}", old & !clear);
-        }
+        self.update_jack()?;
         Ok(())
     }
 
@@ -1134,7 +1117,16 @@ impl IntelHDA {
         payload |= ((index as u16) & 0x0F) << 8;
         payload |= (gain as u16) & 0x7F;
 
-        self.cmd.cmd4(addr, 0x3, payload)?;
+        // One write per channel: the SP3's ALC288 ignored a combined
+        // left+right write on its headphone pin (0x21), whose output then
+        // stayed silent although it read back unmuted. Linux writes the
+        // channels separately; so do we.
+        if left && right {
+            self.cmd.cmd4(addr, 0x3, payload & !(1 << 12))?;
+            self.cmd.cmd4(addr, 0x3, payload & !(1 << 13))?;
+        } else {
+            self.cmd.cmd4(addr, 0x3, payload)?;
+        }
         Ok(())
     }
 
