@@ -542,8 +542,15 @@ impl IntelHDA {
             self.set_power_state(addr, 0)?;
         }
 
-        // Pin enable (0x80 = headphone amp enable, 0x40 = output enable)
-        self.cmd.cmd12(pin, 0x707, 0xC0)?;
+        // Pin enable (0x80 = headphone amp enable, 0x40 = output enable).
+        // The headphone amp only on headphone pins (default device 2): on
+        // the SP3's speaker pin it gave a buzzy, distorted sound; Linux sets
+        // 0x40 there.
+        let pin_cfg = self.cmd.cmd12(pin, 0xF1C, 0x00)?;
+        let device = (pin_cfg >> 20) & 0xf;
+        let pin_ctl = if device == 2 { 0xC0 } else { 0x40 };
+        log::info!("pin {:X?}: default device {}, pin control {:#04x}", pin, device, pin_ctl);
+        self.cmd.cmd12(pin, 0x707, pin_ctl)?;
 
         // EAPD enable
         self.cmd.cmd12(pin, 0x70C, 2)?;

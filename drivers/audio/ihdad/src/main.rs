@@ -44,6 +44,28 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         .as_ptr()
         .expose_provenance();
 
+    // Intel PCH HD Audio (datasheet): the sample buffers are write-back
+    // cached DMA memory, so the controller must snoop CPU caches. Clear
+    // DEVC.NSNPEN (config 0x78, bit 11), and TCSEL (config 0x44, bits 0-2)
+    // to traffic class 0. With no-snoop DMA the SP3 played stale samples:
+    // a 440 Hz test tone came out buzzy.
+    if pci_config.func.full_device_id.vendor_id == 0x8086 {
+        unsafe {
+            let devc = pcid_handle.read_config(0x78);
+            if devc & (1 << 11) != 0 {
+                pcid_handle.write_config(0x78, devc & !(1 << 11));
+            }
+            let tcsel = pcid_handle.read_config(0x44);
+            pcid_handle.write_config(0x44, tcsel & !0x7);
+            log::info!(
+                "Intel HDA: DEVC {:#010x} -> {:#010x} (snoop on), TCSEL {:#x} -> TC0",
+                devc,
+                pcid_handle.read_config(0x78),
+                tcsel & 0xff
+            );
+        }
+    }
+
     let irq_file = pci_allocate_interrupt_vector(&mut pcid_handle, "ihdad");
 
     // Report readiness before touching the codec: pcid-spawner waits for
