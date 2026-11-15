@@ -1,0 +1,12 @@
+[package]
+name = "tcowd"
+description = "Intel PCH TCO watchdog (reboots a frozen system)"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../../common" }
+log.workspace = true
+
+[lints]
+workspace = true
