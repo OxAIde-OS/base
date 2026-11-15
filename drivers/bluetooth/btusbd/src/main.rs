@@ -455,6 +455,8 @@ fn main() {
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let audio: daemon::Audio = Default::default();
         let audio2 = audio.clone();
+        let audio3 = audio.clone();
+        std::thread::Builder::new().name("bt-audio".into()).spawn(move || daemon::audio_pump(audio3)).expect("audio thread");
         std::thread::Builder::new()
             .name("bt-host".into())
             .spawn(move || {

@@ -50,6 +50,72 @@ pub type Audio = Arc<(std::sync::Mutex<AudioQueue>, std::sync::Condvar)>;
 /// Writers block while this much is queued (about 190 ms at 44.1 kHz).
 pub const AUDIO_QUEUE_FRAMES: usize = 8192;
 
+/// The audio daemon's mix while a stream runs: btusbd opens
+/// /scheme/audio/sink (audiod then sends its output here instead of the
+/// speakers) and queues what it reads for the A2DP stream. Closing it
+/// (stream ended) routes audio back to the speakers.
+pub fn audio_pump(audio: Audio) -> ! {
+    use std::io::Read;
+    const LIMIT_FRAMES: usize = 4096; // ~93 ms
+    const CHUNK: usize = 512 * 4;
+    let mut sink: Option<fs::File> = None;
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let (active, queued) = {
+            let q = audio.0.lock().unwrap();
+            (q.sink.is_some(), q.samples.len() / 2)
+        };
+        if !active {
+            if sink.take().is_some() {
+                log::info!("btusbd: audio back to the speakers");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        }
+        if sink.is_none() {
+            match fs::File::open("/scheme/audio/sink") {
+                Ok(f) => {
+                    log::info!("btusbd: audio routed to Bluetooth");
+                    sink = Some(f);
+                }
+                Err(e) => {
+                    log::debug!("btusbd: /scheme/audio/sink: {e}");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    continue;
+                }
+            }
+        }
+        if queued + 512 > LIMIT_FRAMES {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        let f = sink.as_mut().unwrap();
+        match f.read(&mut buf) {
+            Ok(n) if n >= 4 => {
+                if buf[..n].iter().all(|&b| b == 0) {
+                    // Silence: don't queue it (lets the stream suspend), but
+                    // keep pulling at about the real-time rate.
+                    std::thread::sleep(std::time::Duration::from_millis(11));
+                    continue;
+                }
+                let mut q = audio.0.lock().unwrap();
+                if q.sink.is_some() {
+                    for c in buf[..n - n % 4].chunks_exact(2) {
+                        q.samples.push_back(i16::from_le_bytes([c[0], c[1]]));
+                    }
+                    q.last_write = Some(std::time::Instant::now());
+                }
+            }
+            Ok(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(e) => {
+                log::warn!("btusbd: reading /scheme/audio/sink: {e}");
+                sink = None;
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    }
+}
+
 pub struct Request {
     pub cmd: String,
     pub reply: std_mpsc::Sender<String>,
