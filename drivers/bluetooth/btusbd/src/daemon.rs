@@ -16,6 +16,9 @@
 //!   connect ADDR                classic HID reconnect of a bonded device
 //!   le-connect ADDR [random]    LE HID (HID over GATT)
 //!   disconnect ADDR | forget ADDR | list | discoverable on|off
+//!   a2dp ADDR                   stream audio to a (paired) A2DP sink: what
+//!                               is written to /scheme/bluetooth/audio
+//!                               (16-bit stereo 44.1 kHz) plays there
 
 use std::collections::HashMap;
 use std::fs;
@@ -32,6 +35,20 @@ use futures::channel::mpsc;
 use futures::future::LocalBoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
+
+/// PCM written to /scheme/bluetooth/audio, drained by the A2DP stream.
+#[derive(Default)]
+pub struct AudioQueue {
+    pub samples: std::collections::VecDeque<i16>,
+    /// An A2DP stream exists (writes are refused otherwise).
+    pub sink: Option<String>,
+    pub last_write: Option<std::time::Instant>,
+}
+
+pub type Audio = Arc<(std::sync::Mutex<AudioQueue>, std::sync::Condvar)>;
+
+/// Writers block while this much is queued (about 190 ms at 44.1 kHz).
+pub const AUDIO_QUEUE_FRAMES: usize = 8192;
 
 pub struct Request {
     pub cmd: String,
@@ -57,12 +74,13 @@ fn save_desc(addr: &BdAddr, d: &[u8]) {
 
 struct Ctx<'a, 'b> {
     host: Rc<Host>,
+    audio: Audio,
     stack: &'a LeStack<'b>,
     scan: &'a ScanCollector,
 }
 
 /// Run the host stack; never returns unless the controller goes away.
-pub fn run(mux: Arc<Mux>, requests: mpsc::UnboundedReceiver<Request>) {
+pub fn run(mux: Arc<Mux>, requests: mpsc::UnboundedReceiver<Request>, audio: Audio) {
     let _ = fs::create_dir_all(DIR);
     let (host, dispatcher) = Host::new(mux.clone(), KeyStore::load(LINK_KEYS));
     let controller = bthost::le::new_controller(mux);
@@ -70,7 +88,7 @@ pub fn run(mux: Arc<Mux>, requests: mpsc::UnboundedReceiver<Request>) {
     let stack = bthost::le::build_stack(controller, &mut resources);
     let mut runner = stack.runner();
     let collector = ScanCollector::default();
-    let ctx = Ctx { host: host.clone(), stack: &stack, scan: &collector };
+    let ctx = Ctx { host: host.clone(), audio, stack: &stack, scan: &collector };
 
     futures::executor::block_on(async {
         let main = async {
@@ -175,6 +193,13 @@ async fn command(ctx: &Ctx<'_, '_>, req: Request) {
             Ok(a) => {
                 // Replies itself, then keeps running the HID session.
                 classic_hid(ctx, a, words[0] == "pair", reply).await;
+                return;
+            }
+        },
+        "a2dp" => match addr() {
+            Err(e) => Err(e),
+            Ok(a) => {
+                a2dp(ctx, a, reply).await;
                 return;
             }
         },
@@ -283,6 +308,111 @@ async fn hid_session(addr: BdAddr, desc: &[u8], ctrl: Channel, mut intr: Channel
     drop(ctrl);
 }
 
+/// Connect to an A2DP sink and stream /scheme/bluetooth/audio to it until
+/// the link or the stream closes. The stream is suspended after 3 s
+/// without audio and restarted when audio comes.
+async fn a2dp(ctx: &Ctx<'_, '_>, addr: BdAddr, reply: std_mpsc::Sender<String>) {
+    use bthost::classic::a2dp::{Ended, Stream};
+    use std::time::Instant as StdInstant;
+    let host = &ctx.host;
+    if ctx.audio.0.lock().unwrap().sink.is_some() {
+        let _ = reply.send("error: already streaming to a sink\n".into());
+        return;
+    }
+    let setup = async {
+        let h = host.connect(addr).await.map_err(|e| e.to_string())?;
+        if let Err(e) = host.secure(h).await {
+            let _ = host.disconnect(h).await;
+            return Err(e.to_string());
+        }
+        Stream::connect(host, h).await.map_err(|e| e.to_string())
+    };
+    let mut stream = match setup.await {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = reply.send(format!("error: {e}\n"));
+            return;
+        }
+    };
+    if stream.sample_rate() != 44100 {
+        log::warn!("btusbd: A2DP sink runs at {} Hz; audio is 44.1 kHz and will play at the wrong speed", stream.sample_rate());
+    }
+    let _ = reply.send(format!(
+        "streaming: SBC {} Hz {:?} bitpool {} ({} kbit/s)\n",
+        stream.sample_rate(),
+        stream.cfg.mode,
+        stream.cfg.bitpool,
+        stream.cfg.bitrate() / 1000
+    ));
+    let audio = ctx.audio.clone();
+    {
+        let mut q = audio.0.lock().unwrap();
+        q.sink = Some(addr.full());
+        q.samples.clear();
+        q.last_write = Some(StdInstant::now());
+    }
+    let mut fill = |pcm: &mut [i16]| {
+        let (lock, cv) = &*audio;
+        let mut q = lock.lock().unwrap();
+        if q.samples.is_empty() {
+            return false;
+        }
+        let n = pcm.len().min(q.samples.len());
+        for (d, s) in pcm.iter_mut().zip(q.samples.drain(..n)) {
+            *d = s;
+        }
+        pcm[n..].fill(0);
+        cv.notify_all();
+        true
+    };
+    let idle_for = |a: &Audio| {
+        let q = a.0.lock().unwrap();
+        q.samples.is_empty() && q.last_write.map_or(true, |t| t.elapsed() > std::time::Duration::from_secs(3))
+    };
+    let mut idle = || idle_for(&audio);
+    loop {
+        match stream.run(&mut fill, &mut idle).await {
+            Ok(Ended::Suspended) => {
+                log::info!("btusbd: A2DP {addr}: suspended (no audio)");
+                loop {
+                    if let Some(Ended::Closed) = stream.service(embassy_time::Duration::from_millis(50)).await {
+                        break;
+                    }
+                    if !audio.0.lock().unwrap().samples.is_empty() {
+                        break;
+                    }
+                }
+                if audio.0.lock().unwrap().samples.is_empty() {
+                    break; // closed while suspended
+                }
+                if let Err(e) = stream.start().await {
+                    log::warn!("btusbd: A2DP {addr}: restart: {e}");
+                    break;
+                }
+                log::info!("btusbd: A2DP {addr}: streaming again");
+            }
+            Ok(Ended::Closed) => {
+                log::info!("btusbd: A2DP {addr}: sink closed the stream");
+                break;
+            }
+            Err(e) => {
+                log::warn!("btusbd: A2DP {addr}: {e}");
+                break;
+            }
+        }
+    }
+    {
+        let mut q = audio.0.lock().unwrap();
+        q.sink = None;
+        q.samples.clear();
+        audio.1.notify_all();
+    }
+    let h = stream.handle;
+    stream.close().await;
+    let _ = host.disconnect(h).await;
+    log::info!("btusbd: A2DP {addr}: done");
+}
+
 async fn le_hid(ctx: &Ctx<'_, '_>, addr: BdAddr, random: bool, reply: std_mpsc::Sender<String>) {
     let mut reply = Some(reply);
     let mut failures = 0u32;
@@ -351,11 +481,38 @@ pub mod scheme {
 
     pub struct BtScheme {
         pub tx: UnboundedSender<Request>,
+        pub audio: super::Audio,
+        pub audio_handles: std::collections::HashSet<usize>,
         /// Per open file: the last answer and how much of it was read.
         pub handles: HandleMap<(Vec<u8>, usize)>,
     }
 
     const ROOT: usize = usize::MAX;
+
+    impl BtScheme {
+        /// 16-bit stereo PCM for the A2DP stream: queued, blocking while
+        /// the queue is full so the writer is paced by the sink.
+        fn write_audio(&mut self, buf: &[u8]) -> Result<usize> {
+            let (lock, cv) = &*self.audio;
+            let mut q = lock.lock().unwrap();
+            if q.sink.is_none() {
+                return Err(Error::new(ENODEV));
+            }
+            let frames = buf.len() / 4;
+            while q.samples.len() / 2 + frames > super::AUDIO_QUEUE_FRAMES && q.samples.len() > 0 {
+                let (g, _) = cv.wait_timeout(q, std::time::Duration::from_millis(100)).unwrap();
+                q = g;
+                if q.sink.is_none() {
+                    return Err(Error::new(ENODEV));
+                }
+            }
+            for c in buf[..frames * 4].chunks_exact(2) {
+                q.samples.push_back(i16::from_le_bytes([c[0], c[1]]));
+            }
+            q.last_write = Some(std::time::Instant::now());
+            Ok(frames * 4)
+        }
+    }
 
     impl SchemeSync for BtScheme {
         fn scheme_root(&mut self) -> Result<usize> {
@@ -366,15 +523,22 @@ pub mod scheme {
             if dirfd != ROOT {
                 return Err(Error::new(EACCES));
             }
-            if !matches!(path.trim_matches('/'), "ctl" | "") {
+            let p = path.trim_matches('/');
+            if !matches!(p, "ctl" | "" | "audio") {
                 return Err(Error::new(ENOENT));
             }
             let id = self.handles.insert((Vec::new(), 0));
+            if p == "audio" {
+                self.audio_handles.insert(id);
+            }
             Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
         }
 
         fn write(&mut self, id: usize, buf: &[u8], _off: u64, _flags: u32, _ctx: &CallerCtx) -> Result<usize> {
             self.handles.get(id)?;
+            if self.audio_handles.contains(&id) {
+                return self.write_audio(buf);
+            }
             let cmd = String::from_utf8_lossy(buf).trim().to_string();
             let (reply, rx) = mpsc::channel();
             self.tx.unbounded_send(Request { cmd, reply }).map_err(|_| Error::new(EIO))?;
@@ -413,17 +577,18 @@ pub mod scheme {
         }
 
         fn on_close(&mut self, id: usize) {
+            self.audio_handles.remove(&id);
             self.handles.remove(id);
         }
     }
 }
 
-pub fn serve(tx: mpsc::UnboundedSender<Request>) -> ! {
+pub fn serve(tx: mpsc::UnboundedSender<Request>, audio: Audio) -> ! {
     use redox_scheme::scheme::register_sync_scheme;
     use redox_scheme::Socket;
     use scheme_utils::Blocking;
     let socket = Socket::create().expect("btusbd: scheme socket");
-    let mut scheme = scheme::BtScheme { tx, handles: scheme_utils::HandleMap::new() };
+    let mut scheme = scheme::BtScheme { tx, audio, audio_handles: Default::default(), handles: scheme_utils::HandleMap::new() };
     // BTUSBD_SCHEME: another name, for a test instance (a killed daemon's
     // scheme name stays taken until reboot).
     let name = std::env::var("BTUSBD_SCHEME").unwrap_or_else(|_| "bluetooth".into());

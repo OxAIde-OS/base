@@ -7,6 +7,7 @@
 //! capability requests, L2CAP signalling) and wakes whatever awaits the
 //! rest (command completions, connection events, channel data).
 
+pub mod a2dp;
 pub mod hid;
 pub mod l2cap;
 pub mod sdp;

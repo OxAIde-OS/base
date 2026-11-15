@@ -14,6 +14,7 @@ pub mod hci;
 pub mod keys;
 pub mod le;
 pub mod mux;
+pub mod sbc;
 mod time;
 pub mod tool;
 
