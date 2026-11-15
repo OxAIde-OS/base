@@ -1585,7 +1585,14 @@ impl<const N: usize> Xhci<N> {
                             })
                             .collect::<Vec<_>>(),
                     )
-                    .stdin(process::Stdio::null())
+                    // Not Stdio::null(): that opens /dev/null, which only
+                    // exists once the root filesystem is mounted; from the
+                    // initfs the spawn failed with ENODEV.
+                    .stdin(
+                        fs::File::open("/scheme/null")
+                            .map(process::Stdio::from)
+                            .unwrap_or_else(|_| process::Stdio::inherit()),
+                    )
                     .spawn();
                 drop(spawn_guard);
                 let process = match process {
