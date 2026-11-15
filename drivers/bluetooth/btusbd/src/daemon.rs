@@ -335,7 +335,8 @@ pub mod scheme {
 
     pub struct BtScheme {
         pub tx: UnboundedSender<Request>,
-        pub handles: HandleMap<Vec<u8>>,
+        /// Per open file: the last answer and how much of it was read.
+        pub handles: HandleMap<(Vec<u8>, usize)>,
     }
 
     const ROOT: usize = usize::MAX;
@@ -352,7 +353,7 @@ pub mod scheme {
             if !matches!(path.trim_matches('/'), "ctl" | "") {
                 return Err(Error::new(ENOENT));
             }
-            let id = self.handles.insert(Vec::new());
+            let id = self.handles.insert((Vec::new(), 0));
             Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
         }
 
@@ -362,20 +363,24 @@ pub mod scheme {
             let (reply, rx) = mpsc::channel();
             self.tx.unbounded_send(Request { cmd, reply }).map_err(|_| Error::new(EIO))?;
             let answer = rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or_else(|_| "error: no answer\n".into());
-            *self.handles.get_mut(id)? = answer.into_bytes();
+            log::debug!("btusbd: ctl {:?} -> {} bytes", String::from_utf8_lossy(buf).trim(), answer.len());
+            *self.handles.get_mut(id)? = (answer.into_bytes(), 0);
             Ok(buf.len())
         }
 
         fn read(&mut self, id: usize, buf: &mut [u8], off: u64, _flags: u32, _ctx: &CallerCtx) -> Result<usize> {
-            let data = self.handles.get(id)?;
-            let off = (off as usize).min(data.len());
-            let n = buf.len().min(data.len() - off);
-            buf[..n].copy_from_slice(&data[off..off + n]);
+            let (data, pos) = self.handles.get_mut(id)?;
+            // Character devices get offset u64::MAX (no position): keep our own.
+            let start = if off == u64::MAX { *pos } else { (off as usize).min(data.len()) };
+            let start = start.min(data.len());
+            let n = buf.len().min(data.len() - start);
+            buf[..n].copy_from_slice(&data[start..start + n]);
+            *pos = start + n;
             Ok(n)
         }
 
         fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
-            Ok(self.handles.get(id)?.len() as u64)
+            Ok(self.handles.get(id)?.0.len() as u64)
         }
 
         fn fpath(&mut self, _id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
@@ -387,7 +392,7 @@ pub mod scheme {
 
         fn fstat(&mut self, id: usize, stat: &mut syscall::Stat, _ctx: &CallerCtx) -> Result<()> {
             stat.st_mode = 0o600 | MODE_CHR;
-            stat.st_size = self.handles.get(id).map(|d| d.len() as u64).unwrap_or(0);
+            stat.st_size = self.handles.get(id).map(|d| d.0.len() as u64).unwrap_or(0);
             Ok(())
         }
 
@@ -403,7 +408,10 @@ pub fn serve(tx: mpsc::UnboundedSender<Request>) -> ! {
     use scheme_utils::Blocking;
     let socket = Socket::create().expect("btusbd: scheme socket");
     let mut scheme = scheme::BtScheme { tx, handles: scheme_utils::HandleMap::new() };
-    register_sync_scheme(&socket, "bluetooth", &mut scheme).expect("btusbd: registering the bluetooth scheme");
+    // BTUSBD_SCHEME: another name, for a test instance (a killed daemon's
+    // scheme name stays taken until reboot).
+    let name = std::env::var("BTUSBD_SCHEME").unwrap_or_else(|_| "bluetooth".into());
+    register_sync_scheme(&socket, &name, &mut scheme).expect("btusbd: registering the bluetooth scheme");
     let handler = Blocking::new(&socket, 16);
     handler.process_requests_blocking(scheme).expect("btusbd: scheme loop");
 }

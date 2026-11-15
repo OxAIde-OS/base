@@ -14,10 +14,11 @@ fn main() {
         eprintln!("             le-connect ADDR [random] | disconnect ADDR | forget ADDR | discoverable on|off");
         std::process::exit(2);
     }
-    let mut f = match OpenOptions::new().read(true).write(true).open("/scheme/bluetooth/ctl") {
+    let path = format!("/scheme/{}/ctl", std::env::var("BTCTL_SCHEME").unwrap_or_else(|_| "bluetooth".into()));
+    let mut f = match OpenOptions::new().read(true).write(true).open(&path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("btctl: /scheme/bluetooth/ctl: {e} (is btusbd running?)");
+            eprintln!("btctl: {path}: {e} (is btusbd running?)");
             std::process::exit(1);
         }
     };

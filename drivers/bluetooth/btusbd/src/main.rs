@@ -302,21 +302,55 @@ fn first_report_id(map: &[u8]) -> Option<u8> {
     None
 }
 
+/// Leave without running exit handlers: with reader threads blocked in xhcid
+/// and the logger, a plain exit() hung after the result was printed, and the
+/// lingering process then clashed with the next run.
+fn quit(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    unsafe { libc::_exit(code) }
+}
+
+/// Only one btusbd may drive the controller: two at once wedge xhcid's
+/// endpoint state until reboot. The lock holds the owner's pid.
+fn take_lock() -> Result<(), String> {
+    const LOCK: &str = "/tmp/btusbd.lock";
+    if let Ok(pid) = std::fs::read_to_string(LOCK) {
+        let pid = pid.trim();
+        // Live processes are listed in /scheme/sys/context (first column).
+        let alive = std::fs::read_to_string("/scheme/sys/context")
+            .map(|t| t.lines().any(|l| l.split_whitespace().next() == Some(pid)))
+            .unwrap_or(false);
+        if !pid.is_empty() && pid != std::process::id().to_string() && alive {
+            return Err(format!("another btusbd (pid {pid}) is running"));
+        }
+    }
+    std::fs::write(LOCK, std::process::id().to_string()).map_err(|e| format!("{LOCK}: {e}"))
+}
+
 fn main() {
     let level = if std::env::var_os("BTUSBD_DEBUG").is_some() { log::LevelFilter::Debug } else { common::output_level() };
     common::setup_logging("bluetooth", "usb", "btusbd", level, level);
     let args: Vec<String> = std::env::args().collect();
+    let wants_device = args.len() >= 3;
+    if wants_device {
+        if let Err(e) = take_lock() {
+            eprintln!("btusbd: {e}");
+            quit(1);
+        }
+    }
     if args.len() == 4 && args[1] == "--probe" {
         if let Err(e) = probe(&args[2], &args[3]) {
             eprintln!("btusbd: {e}");
-            std::process::exit(1);
+            quit(1);
         }
         return;
     }
     if args.len() == 4 && args[1] == "--scan" {
         if let Err(e) = scan(&args[2], &args[3]) {
             eprintln!("btusbd: {e}");
-            std::process::exit(1);
+            quit(1);
         }
         return;
     }
@@ -333,9 +367,9 @@ fn main() {
         });
         if let Err(e) = r {
             eprintln!("btusbd: {e}");
-            std::process::exit(1);
+            quit(1);
         }
-        std::process::exit(0);
+        quit(0);
     }
     if args.len() >= 5 && args[1] == "--le-hid" {
         let random = args.iter().any(|a| a == "random");
@@ -378,9 +412,9 @@ fn main() {
         });
         if let Err(e) = r {
             eprintln!("btusbd: {e}");
-            std::process::exit(1);
+            quit(1);
         }
-        std::process::exit(0);
+        quit(0);
     }
     if args.len() >= 4 && args[1] == "--classic" {
         let r = open(&args[2], &args[3]).and_then(transport::start).and_then(|mux| {
@@ -389,9 +423,9 @@ fn main() {
         });
         if let Err(e) = r {
             eprintln!("btusbd: {e}");
-            std::process::exit(1);
+            quit(1);
         }
-        std::process::exit(0);
+        quit(0);
     }
     if args.len() >= 3 && !args[1].starts_with("--") {
         // Spawned by xhcid: btusbd SCHEME PORT [IF_NUM]. Opt-in while the
@@ -404,7 +438,7 @@ fn main() {
             Ok(m) => m,
             Err(e) => {
                 log::error!("btusbd: {e}");
-                std::process::exit(1);
+                quit(1);
             }
         };
         match mux.init("Redox") {
@@ -415,7 +449,7 @@ fn main() {
             ),
             Err(e) => {
                 log::error!("btusbd: controller init: {e}");
-                std::process::exit(1);
+                quit(1);
             }
         }
         let (tx, rx) = futures::channel::mpsc::unbounded();
@@ -423,7 +457,7 @@ fn main() {
             .name("bt-host".into())
             .spawn(move || {
                 daemon::run(mux, rx);
-                std::process::exit(1);
+                quit(1);
             })
             .expect("host thread");
         daemon::serve(tx);
