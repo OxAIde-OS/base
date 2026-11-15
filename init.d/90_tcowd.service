@@ -1,0 +1,7 @@
+[unit]
+description = "TCO watchdog: resets the machine when Redox freezes (/etc/tcowd.disable turns it off)"
+
+[service]
+cmd = "tcowd"
+args = ["60"]
+type = "oneshot_async"
