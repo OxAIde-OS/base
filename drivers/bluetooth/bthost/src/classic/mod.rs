@@ -342,6 +342,11 @@ impl Host {
                 return;
             }
             ev::REMOTE_NAME_REQUEST_COMPLETE | ev::INQUIRY_COMPLETE | ev::AUTHENTICATION_COMPLETE => {}
+            ev::MODE_CHANGE if e.len() >= 8 => {
+                // status, handle, mode (0 active, 2 sniff), interval
+                let mode = ["active", "hold", "sniff", "park"].get(e[5] as usize).copied().unwrap_or("?");
+                log::info!("bthost: link {:#05x} now {mode} (status {:#04x}, interval {} slots)", le16(&e, 3), e[2], le16(&e, 6));
+            }
             ev::ROLE_CHANGE | ev::MODE_CHANGE | ev::MAX_SLOTS_CHANGE | ev::IO_CAPABILITY_RESPONSE => {}
             code => log::debug!("bthost: classic event {code:#04x} ({} bytes)", e.len()),
         }

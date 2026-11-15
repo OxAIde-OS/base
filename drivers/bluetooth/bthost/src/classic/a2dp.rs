@@ -44,7 +44,13 @@ const MAX_BITPOOL: u8 = 53;
 /// What the stream loop is told by the sink.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ended {
+    /// We suspended it (no audio for a while).
     Suspended,
+    /// The sink suspended it (its pause button): stay suspended until the
+    /// user resumes.
+    SinkSuspended,
+    /// The sink restarted the stream itself (only from `service`).
+    Resumed,
     Closed,
 }
 
@@ -93,7 +99,7 @@ async fn answer(ch: &Channel, m: &[u8]) -> Option<Ended> {
             (accept(&[]), None)
         }
         sig::START => (accept(&[]), None),
-        sig::SUSPEND => (accept(&[]), Some(Ended::Suspended)),
+        sig::SUSPEND => (accept(&[]), Some(Ended::SinkSuspended)),
         sig::CLOSE | sig::ABORT => (accept(&[]), Some(Ended::Closed)),
         _ => (vec![(label << 4) | MSG_GENERAL_REJECT, id], None),
     };
@@ -419,16 +425,26 @@ impl Stream {
     }
 
     /// While suspended: answer the sink's signalling for up to `dur`.
-    /// Some(Closed) when the sink closed the stream or the link dropped.
+    /// Some(Closed) when the sink closed the stream or the link dropped;
+    /// Some(Resumed) when the sink started the stream itself (accepted: the
+    /// caller streams again without sending START).
     pub async fn service(&mut self, dur: Duration) -> Option<Ended> {
         match select(Timer::after(dur), self.sig.recv()).await {
             Either::First(()) => None,
             Either::Second(None) => Some(Ended::Closed),
-            Either::Second(Some(m)) if m.len() >= 2 && m[0] & 0x03 == MSG_COMMAND => match answer(&self.sig, &m).await {
-                Some(Ended::Closed) => Some(Ended::Closed),
-                _ => None,
-            },
-            Either::Second(Some(_)) => None,
+            Either::Second(Some(m)) if m.len() >= 2 && m[0] & 0x03 == MSG_COMMAND => {
+                log::info!("bthost: AVDTP in while suspended {:02x?}", &m[..m.len().min(8)]);
+                let started = m[1] & 0x3f == sig::START;
+                match answer(&self.sig, &m).await {
+                    Some(Ended::Closed) => Some(Ended::Closed),
+                    _ if started => Some(Ended::Resumed),
+                    _ => None,
+                }
+            }
+            Either::Second(Some(m)) => {
+                log::info!("bthost: AVDTP in while suspended {:02x?}", &m[..m.len().min(8)]);
+                None
+            }
         }
     }
 

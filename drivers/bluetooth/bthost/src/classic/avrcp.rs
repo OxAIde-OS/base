@@ -94,6 +94,7 @@ fn handle(m: &[u8]) -> (Option<Vec<u8>>, Option<(Button, bool)>) {
 /// Serve one AVCTP control channel until it closes.
 pub async fn serve(mut ch: Channel, on_button: &mut dyn FnMut(Button, bool)) {
     while let Some(m) = ch.recv().await {
+        log::info!("bthost: AVCTP in {:02x?}", &m[..m.len().min(16)]);
         let (rsp, pressed) = handle(&m);
         if let Some((b, down)) = pressed {
             log::info!("bthost: AVRCP {b:?} {}", if down { "pressed" } else { "released" });
