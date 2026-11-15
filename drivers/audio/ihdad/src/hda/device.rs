@@ -143,6 +143,9 @@ pub struct IntelHDA {
     buffs: Vec<Vec<StreamBuffer>>,
 
     int_counter: usize,
+    /// Headphone jack automute: (headphone pin, speaker pin, headphones
+    /// present, last check).
+    jack: Option<(WidgetAddr, WidgetAddr, Option<bool>, std::time::Instant)>,
     handles: Mutex<HandleMap<Handle>>,
     consumer: Option<redox_rings::user::Consumer<AudioChunk>>,
 }
@@ -196,6 +199,7 @@ impl IntelHDA {
             buffs: Vec::<Vec<StreamBuffer>>::new(),
 
             int_counter: 0,
+            jack: None,
             handles: Mutex::new(HandleMap::new()),
             consumer: None,
         };
@@ -260,7 +264,96 @@ impl IntelHDA {
     pub fn irq(&mut self) -> bool {
         self.int_counter += 1;
         let active = self.handle_interrupts();
+        // The output stream runs all the time and interrupts every block
+        // (~86/s): check the headphone jack from here, at most every 300 ms.
+        if self.jack.is_some_and(|j| j.3.elapsed() >= Duration::from_millis(300)) {
+            if let Err(e) = self.update_jack() {
+                log::warn!("jack check: {e}");
+            }
+        }
         active
+    }
+
+    /// Headphones plugged in: headphone pin on, speaker off; unplugged: the
+    /// reverse (what Linux calls automute). Both pins are fed by the same
+    /// converter, so switching is just the two pin controls.
+    fn update_jack(&mut self) -> Result<()> {
+        let Some((hp, spk, was, _)) = self.jack else { return Ok(()) };
+        let sense = self.cmd.cmd12(hp, 0xF09, 0)?;
+        let present = sense & (1 << 31) != 0;
+        if was.is_none() {
+            log::info!("headphone jack {:X?}: pin sense {:#010x}", hp, sense);
+        }
+        if was != Some(present) {
+            self.cmd.cmd12(hp, 0x707, if present { 0xC0 } else { 0x00 })?;
+            self.cmd.cmd12(spk, 0x707, if present { 0x00 } else { 0x40 })?;
+            log::info!("headphones {}: output on {}", if present { "plugged in" } else { "unplugged" }, if present { "headphone jack" } else { "speaker" });
+        }
+        self.jack = Some((hp, spk, Some(present), std::time::Instant::now()));
+        Ok(())
+    }
+
+    /// Give the headphone pin its own path (as Linux does on the ALC288:
+    /// pin 0x21 -> mixer 0x0D -> DAC 0x03), with that DAC on the same
+    /// stream and format as the speaker's, so both carry the same audio;
+    /// power and unmute it, and start jack sensing.
+    fn setup_jack(&mut self, spk: WidgetAddr, hp: WidgetAddr, spk_path: &[WidgetAddr]) -> Result<()> {
+        // Prefer a connection whose path ends at a DAC of its own (0x0D ->
+        // 0x03 here); the pin's power-on default (0x0C) shares the speaker's.
+        let conns = self.widget_map.get(&hp).unwrap().connections.clone();
+        let mut choice = None;
+        for (i, &c) in conns.iter().enumerate() {
+            if let Some(rest) = self.find_path_to_dac(c) {
+                let own_dac = rest.last() != spk_path.last();
+                if choice.is_none() || own_dac {
+                    choice = Some((i, rest));
+                }
+                if own_dac {
+                    break;
+                }
+            }
+        }
+        let (index, rest) = choice.ok_or_else(|| {
+            log::warn!("headphone pin {:X?}: no path to a DAC", hp);
+            Error::new(ENODEV)
+        })?;
+        self.cmd.cmd12(hp, 0x701, index as u8)?;
+        let mut path = vec![hp];
+        path.extend(rest);
+        let dac = *path.last().unwrap();
+        log::info!("headphone path {:X?} (speaker path {:X?})", path, spk_path);
+        for &addr in &path {
+            self.set_power_state(addr, 0)?;
+        }
+        if Some(&dac) != spk_path.last() {
+            self.set_stream_channel(dac, 1, 0)?;
+            self.set_converter_format(dac, &super::SR_44_1, BitsPerSample::Bits16, 2)?;
+        }
+        // Unmute every amp on the path at 0 dB (the caps' offset), as the
+        // speaker path is.
+        for &addr in &path {
+            let caps = self.cmd.cmd12(addr, 0xF00, 0x09)?;
+            if caps & (1 << 1) != 0 {
+                let g = (self.cmd.cmd12(addr, 0xF00, 0x0D)? & 0x7f) as u8;
+                self.set_amplifier_gain_mute(addr, false, true, true, true, 0, false, g)?;
+            }
+            if caps & (1 << 2) != 0 {
+                let g = (self.cmd.cmd12(addr, 0xF00, 0x12)? & 0x7f) as u8;
+                self.set_amplifier_gain_mute(addr, true, false, true, true, 0, false, g)?;
+            }
+        }
+        self.jack = Some((hp, spk, None, std::time::Instant::now()));
+        self.update_jack()
+    }
+
+    /// The analog output pin of `device`, if the firmware wired one.
+    fn pin_of(&self, device: DefaultDevice) -> Option<WidgetAddr> {
+        self.output_pins.iter().copied().find(|out| {
+            let cd = self.widget_map.get(out).unwrap().configuration_default();
+            !matches!(cd.port_connectivity(), PortConnectivity::NoPhysicalConnection)
+                && cd.sequence() == 0
+                && cd.default_device() == device
+        })
     }
 
     pub fn int_count(&self) -> usize {
@@ -519,7 +612,15 @@ impl IntelHDA {
     }
 
     pub fn configure(&mut self) -> Result<()> {
-        let outpin = self.find_best_output_pin()?;
+        // With both a speaker and a headphone jack, drive the speaker's path
+        // and feed the jack from the same mixer, switching between them on
+        // jack sense (update_jack); otherwise the best single output.
+        let spk_pin = self.pin_of(DefaultDevice::Speaker);
+        let hp_pin = self.pin_of(DefaultDevice::HPOut);
+        let outpin = match (spk_pin, hp_pin) {
+            (Some(spk), Some(_)) => spk,
+            _ => self.find_best_output_pin()?,
+        };
 
         log::info!("output pin {:01X}:{:02X}", outpin.0, outpin.1);
 
@@ -623,6 +724,12 @@ impl IntelHDA {
         }
 
         //TODO: implement hda-verb?
+
+        if let (Some(spk), Some(hp)) = (spk_pin, hp_pin) {
+            if let Err(e) = self.setup_jack(spk, hp, &path) {
+                log::warn!("headphone jack {:X?}: {e}; speaker only", hp);
+            }
+        }
 
         output.run();
         log::info!("output stream running");
