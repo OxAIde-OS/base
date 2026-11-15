@@ -285,9 +285,17 @@ impl IntelHDA {
             log::info!("headphone jack {:X?}: pin sense {:#010x}", hp, sense);
         }
         if was != Some(present) {
-            self.cmd.cmd12(hp, 0x707, if present { 0xC0 } else { 0x00 })?;
-            self.cmd.cmd12(spk, 0x707, if present { 0x00 } else { 0x40 })?;
+            // As Linux does: both pins stay enabled, the unused one is muted
+            // at its output amp (switching the speaker pin off kept the
+            // ALC288's headphone jack silent too).
+            self.cmd.cmd12(hp, 0x707, 0xC0)?;
+            self.cmd.cmd12(spk, 0x707, 0x40)?;
+            self.set_amplifier_gain_mute(hp, true, false, true, true, 0, !present, 0)?;
+            self.set_amplifier_gain_mute(spk, true, false, true, true, 0, present, 0)?;
             log::info!("headphones {}: output on {}", if present { "plugged in" } else { "unplugged" }, if present { "headphone jack" } else { "speaker" });
+            if present {
+                self.dump_codec_state(hp);
+            }
         }
         self.jack = Some((hp, spk, Some(present), std::time::Instant::now()));
         Ok(())
@@ -298,6 +306,17 @@ impl IntelHDA {
     /// stream and format as the speaker's, so both carry the same audio;
     /// power and unmute it, and start jack sensing.
     fn setup_jack(&mut self, spk: WidgetAddr, hp: WidgetAddr, spk_path: &[WidgetAddr]) -> Result<()> {
+        self.realtek_coefs(hp.0)?;
+        // Headset mic pin of the combo jack: input with 80% mic bias, as
+        // Linux sets it (0x24) while a headset is in.
+        if let Some(mic) = self.input_pins.iter().copied().find(|p| {
+            let cd = self.widget_map.get(p).unwrap().configuration_default();
+            matches!(cd.default_device(), DefaultDevice::MicIn)
+                && !matches!(cd.port_connectivity(), PortConnectivity::FixedFunction | PortConnectivity::NoPhysicalConnection)
+        }) {
+            self.cmd.cmd12(mic, 0x707, 0x24)?;
+            log::info!("headset mic pin {:X?}: input, 80% bias", mic);
+        }
         // Prefer a connection whose path ends at a DAC of its own (0x0D ->
         // 0x03 here); the pin's power-on default (0x0C) shares the speaker's.
         let conns = self.widget_map.get(&hp).unwrap().connections.clone();
@@ -344,6 +363,87 @@ impl IntelHDA {
         }
         self.jack = Some((hp, spk, None, std::time::Instant::now()));
         self.update_jack()
+    }
+
+    /// Realtek vendor coefficients (processing widget 0x20) that differ
+    /// between this driver's reset state and a working Linux setup of the
+    /// same codec, observed on the Surface Pro 3 (2026-11-15) with the
+    /// headset playing under Linux: ALC288 coef 0x2a bit 4 and coef 0x67
+    /// bit 0 are clear there (set after reset); without that the headphone
+    /// jack stays silent. Linux has them clear plugged and unplugged.
+    fn realtek_coefs(&mut self, codec: u8) -> Result<()> {
+        let id = self.cmd.cmd12((codec, 0), 0xF00, 0x00)? as u32;
+        if id != 0x10ec_0288 {
+            return Ok(());
+        }
+        let vendor = (codec, 0x20);
+        for (idx, clear) in [(0x2au16, 1u16 << 4), (0x67, 1 << 0)] {
+            self.cmd.cmd4(vendor, 0x5, idx)?;
+            let old = (self.cmd.cmd4(vendor, 0xC, 0)? & 0xffff) as u16;
+            self.cmd.cmd4(vendor, 0x5, idx)?;
+            self.cmd.cmd4(vendor, 0x4, old & !clear)?;
+            log::info!("ALC288 coef {idx:#04x}: {old:#06x} -> {:#06x}", old & !clear);
+        }
+        Ok(())
+    }
+
+    /// Log what decides whether the headphones play, for comparison with a
+    /// Linux capture of the same codec: the jack path's widget state and
+    /// the Realtek vendor coefficients (processing widget 0x20).
+    fn dump_codec_state(&mut self, hp: WidgetAddr) {
+        let codec = hp.0;
+        // Every node, in a form comparable with Linux's codec listing:
+        // N nid pinctl P conn C pwr W eapd E unsol U out L/R in [L/R...]
+        for nid in 0x01u16..=0x22 {
+            let a = (codec, nid);
+            let caps = self.cmd.cmd12(a, 0xF00, 0x09).map(|v| v as u32).unwrap_or(0);
+            let ty = (caps >> 20) & 0xf;
+            let nconn = if caps & (1 << 8) != 0 {
+                (self.cmd.cmd12(a, 0xF00, 0x0E).map(|v| v as u32).unwrap_or(0) & 0x7f).min(16)
+            } else {
+                0
+            };
+            let amp = |s: &mut Self, payload: u16| s.cmd.cmd4(a, 0xB, payload).map(|v| v as u32 & 0xff).unwrap_or(0xee);
+            let out_amp = if caps & (1 << 2) != 0 {
+                format!("{:02x}/{:02x}", amp(self, 0xa000), amp(self, 0x8000))
+            } else {
+                "-".into()
+            };
+            let mut in_amp = String::new();
+            if caps & (1 << 1) != 0 {
+                for i in 0..nconn.max(1) as u16 {
+                    let _ = write!(in_amp, " {:02x}/{:02x}", amp(self, 0x2000 | i), amp(self, i));
+                }
+            }
+            let r = |s: &mut Self, verb: u32| s.cmd.cmd12(a, verb, 0).map(|v| v as u32).unwrap_or(0xeeee);
+            log::info!(
+                "N {:02x} type {:x} pinctl {:02x} conn {:02x} pwr {:02x} eapd {:02x} unsol {:02x} out {} in{}",
+                nid,
+                ty,
+                r(self, 0xF07),
+                r(self, 0xF01),
+                r(self, 0xF05) & 0xff,
+                r(self, 0xF0C),
+                r(self, 0xF08),
+                out_amp,
+                in_amp
+            );
+        }
+        let vendor = (codec, 0x20);
+        let mut coefs = String::new();
+        for idx in 0..0xc0u16 {
+            let v = self.cmd.cmd4(vendor, 0x5, idx).and_then(|_| self.cmd.cmd4(vendor, 0xC, 0));
+            match v {
+                Ok(v) => {
+                    let _ = write!(coefs, " {:02x}={:04x}", idx, v & 0xffff);
+                }
+                Err(_) => break,
+            }
+            if idx % 32 == 31 {
+                log::info!("coef{}", coefs);
+                coefs.clear();
+            }
+        }
     }
 
     /// The analog output pin of `device`, if the firmware wired one.
