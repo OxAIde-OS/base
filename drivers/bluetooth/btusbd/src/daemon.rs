@@ -284,39 +284,55 @@ async fn hid_session(addr: BdAddr, desc: &[u8], ctrl: Channel, mut intr: Channel
 }
 
 async fn le_hid(ctx: &Ctx<'_, '_>, addr: BdAddr, random: bool, reply: std_mpsc::Sender<String>) {
-    let mut input: Option<hidinput::HidInput> = None;
-    let mut report_id = None;
-    let mut display = inputd::ProducerHandle::new().ok();
     let mut reply = Some(reply);
-    let r = le::hid_session(ctx.stack, addr, random, 0, &mut |e| match e {
-        HidEvent::ReportMap(m) => {
-            report_id = crate::first_report_id(m);
-            match hidinput::HidInput::new(m) {
-                Ok(h) => input = Some(h),
-                Err(e) => log::error!("btusbd: {addr}: {e}"),
+    let mut failures = 0u32;
+    // HID devices drop the link (this Nano once after pairing, others when
+    // idle) and expect the host to reconnect: keep the session alive until
+    // connecting fails a few times in a row.
+    loop {
+        let mut input: Option<hidinput::HidInput> = None;
+        let mut report_id = None;
+        let mut display = inputd::ProducerHandle::new().ok();
+        let mut connected = false;
+        let r = le::hid_session(ctx.stack, addr, random, 0, &mut |e| match e {
+            HidEvent::ReportMap(m) => {
+                connected = true;
+                report_id = crate::first_report_id(m);
+                match hidinput::HidInput::new(m) {
+                    Ok(h) => input = Some(h),
+                    Err(e) => log::error!("btusbd: {addr}: {e}"),
+                }
+                if let Some(r) = reply.take() {
+                    let _ = r.send(format!("connected: LE HID, report map {} bytes\n", m.len()));
+                }
             }
-            if let Some(r) = reply.take() {
-                let _ = r.send(format!("connected: LE HID, report map {} bytes\n", m.len()));
+            HidEvent::Input(r) => {
+                let mut buf = Vec::with_capacity(r.len() + 1);
+                buf.extend(report_id);
+                buf.extend_from_slice(r);
+                if let (Some(h), Some(d)) = (input.as_mut(), display.as_mut()) {
+                    h.handle_report(&buf, d, &mut |_| {});
+                }
             }
+        })
+        .await;
+        if let Some(rp) = reply.take() {
+            let _ = rp.send(match &r {
+                Ok(()) => "disconnected\n".into(),
+                Err(e) => format!("error: {e}\n"),
+            });
         }
-        HidEvent::Input(r) => {
-            let mut buf = Vec::with_capacity(r.len() + 1);
-            buf.extend(report_id);
-            buf.extend_from_slice(r);
-            if let (Some(h), Some(d)) = (input.as_mut(), display.as_mut()) {
-                h.handle_report(&buf, d, &mut |_| {});
-            }
+        match r {
+            Ok(()) => log::info!("btusbd: LE HID {addr}: session ended"),
+            Err(e) => log::info!("btusbd: LE HID {addr}: {e}"),
         }
-    })
-    .await;
-    if let Some(rp) = reply.take() {
-        let _ = rp.send(match &r {
-            Ok(()) => "disconnected\n".into(),
-            Err(e) => format!("error: {e}\n"),
-        });
-    }
-    if let Err(e) = r {
-        log::info!("btusbd: LE HID {addr}: {e}");
+        failures = if connected { 0 } else { failures + 1 };
+        if failures >= 3 {
+            log::info!("btusbd: LE HID {addr}: giving up after {failures} failed reconnects");
+            return;
+        }
+        embassy_time::Timer::after(embassy_time::Duration::from_secs(2)).await;
+        log::info!("btusbd: LE HID {addr}: reconnecting");
     }
 }
 
@@ -412,6 +428,16 @@ pub fn serve(tx: mpsc::UnboundedSender<Request>) -> ! {
     // scheme name stays taken until reboot).
     let name = std::env::var("BTUSBD_SCHEME").unwrap_or_else(|_| "bluetooth".into());
     register_sync_scheme(&socket, &name, &mut scheme).expect("btusbd: registering the bluetooth scheme");
-    let handler = Blocking::new(&socket, 16);
-    handler.process_requests_blocking(scheme).expect("btusbd: scheme loop");
+    let mut handler = Blocking::new(&socket, 16);
+    // Not process_requests_blocking(): an interrupted socket read (EINTR)
+    // comes back as Break there and it panics, which killed the daemon.
+    loop {
+        match handler.process_requests_nonblocking(&mut scheme) {
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("btusbd: scheme loop: {e}");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
 }

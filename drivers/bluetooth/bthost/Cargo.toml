@@ -11,7 +11,7 @@ futures = { workspace = true }
 bt-hci = "0.10"
 bt-hci-transport = "0.1"
 heapless = "0.9"
-trouble-host = { version = "0.8", default-features = false, features = ["central", "gatt", "scan", "security", "log", "default-packet-pool", "default-packet-pool-mtu-251"] }
+trouble-host = { version = "0.8", default-features = false, features = ["central", "gatt", "scan", "security", "legacy-pairing", "log", "default-packet-pool", "default-packet-pool-mtu-251"] }
 embassy-time = { version = "0.5.1" }
 embassy-time-driver = { version = "0.2.2", features = ["tick-hz-1_000_000"] }
 embassy-time-queue-utils = { version = "0.3.2", features = ["generic-queue-64"] }
