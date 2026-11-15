@@ -453,14 +453,16 @@ fn main() {
             }
         }
         let (tx, rx) = futures::channel::mpsc::unbounded();
+        let audio: daemon::Audio = Default::default();
+        let audio2 = audio.clone();
         std::thread::Builder::new()
             .name("bt-host".into())
             .spawn(move || {
-                daemon::run(mux, rx);
+                daemon::run(mux, rx, audio2);
                 quit(1);
             })
             .expect("host thread");
-        daemon::serve(tx);
+        daemon::serve(tx, audio);
     }
     eprintln!("usage: btusbd --probe|--scan SCHEME PORT");
     eprintln!("       btusbd SCHEME PORT [IF_NUM]   (daemon; /scheme/bluetooth/ctl)");
