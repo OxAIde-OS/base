@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 
-use bthost::classic::{hid, l2cap, Channel, Host};
+use bthost::classic::{avrcp, hid, l2cap, Channel, Host};
 use bthost::hci::BdAddr;
 use bthost::keys::{KeyStore, DIR, LINK_KEYS};
 use bthost::le::{self, HidEvent, LeStack, ScanCollector};
@@ -141,6 +141,13 @@ fn save_desc(addr: &BdAddr, d: &[u8]) {
 struct Ctx<'a, 'b> {
     host: Rc<Host>,
     audio: Audio,
+    /// Sink-initiated A2DP setups waiting for their media channel.
+    pending_media: std::cell::RefCell<HashMap<u16, futures::channel::oneshot::Sender<Channel>>>,
+    /// Links with an AVRCP channel.
+    avrcp_links: std::cell::RefCell<std::collections::HashSet<u16>>,
+    /// Sinks the user disconnected: not reconnected automatically until
+    /// the next `a2dp ADDR`.
+    user_off: std::cell::RefCell<std::collections::HashSet<String>>,
     stack: &'a LeStack<'b>,
     scan: &'a ScanCollector,
 }
@@ -154,7 +161,13 @@ pub fn run(mux: Arc<Mux>, requests: mpsc::UnboundedReceiver<Request>, audio: Aud
     let stack = bthost::le::build_stack(controller, &mut resources);
     let mut runner = stack.runner();
     let collector = ScanCollector::default();
-    let ctx = Ctx { host: host.clone(), audio, stack: &stack, scan: &collector };
+    let ctx = Ctx {
+        host: host.clone(),
+        audio,
+        pending_media: Default::default(),
+        avrcp_links: Default::default(),
+        user_off: Default::default(),
+        stack: &stack, scan: &collector };
 
     futures::executor::block_on(async {
         let main = async {
@@ -163,10 +176,14 @@ pub fn run(mux: Arc<Mux>, requests: mpsc::UnboundedReceiver<Request>, audio: Aud
             }
             let mut incoming_ctrl = host.listen(l2cap::PSM_HID_CONTROL).fuse();
             let mut incoming_intr = host.listen(l2cap::PSM_HID_INTERRUPT).fuse();
+            let mut incoming_sdp = host.listen(l2cap::PSM_SDP).fuse();
+            let mut incoming_avdtp = host.listen(l2cap::PSM_AVDTP).fuse();
+            let mut incoming_avctp = host.listen(avrcp::PSM_AVCTP).fuse();
             let mut requests = requests.fuse();
             let mut tasks: FuturesUnordered<LocalBoxFuture<'_, ()>> = FuturesUnordered::new();
             let mut pending_ctrl: HashMap<u16, Channel> = HashMap::new();
             log::info!("btusbd: Bluetooth host ready");
+            tasks.push(Box::pin(a2dp_autoconnect(&ctx)));
             loop {
                 futures::select! {
                     req = requests.select_next_some() => tasks.push(Box::pin(command(&ctx, req))),
@@ -177,6 +194,17 @@ pub fn run(mux: Arc<Mux>, requests: mpsc::UnboundedReceiver<Request>, audio: Aud
                         match pending_ctrl.remove(&intr.handle) {
                             Some(ctrl) => tasks.push(Box::pin(incoming_hid(&ctx, ctrl, intr))),
                             None => log::warn!("btusbd: HID interrupt channel without control channel"),
+                        }
+                    }
+                    ch = incoming_sdp.select_next_some() => tasks.push(Box::pin(bthost::classic::sdp_server::serve(ch))),
+                    ch = incoming_avctp.select_next_some() => tasks.push(Box::pin(avrcp_session(&ctx, ch))),
+                    ch = incoming_avdtp.select_next_some() => {
+                        let pending = ctx.pending_media.borrow_mut().remove(&ch.handle);
+                        match pending {
+                            Some(tx) => {
+                                let _ = tx.send(ch);
+                            }
+                            None => tasks.push(Box::pin(incoming_a2dp(&ctx, ch))),
                         }
                     }
                     () = tasks.select_next_some() => {}
@@ -245,11 +273,15 @@ async fn command(ctx: &Ctx<'_, '_>, req: Request) {
         }
         "forget" => addr().map(|a| {
             let _ = fs::remove_file(desc_path(&a));
+            save_sinks(&load_sinks().into_iter().filter(|s| *s != a.full()).collect::<Vec<_>>());
             if host.forget(&a) { "forgotten\n".into() } else { "no key for that device\n".into() }
         }),
         "disconnect" => match addr() {
             Err(e) => Err(e),
-            Ok(a) => match host.handle_of(&a) {
+            Ok(a) => match {
+                ctx.user_off.borrow_mut().insert(a.full());
+                host.handle_of(&a)
+            } {
                 Some(h) => host.disconnect(h).await.map(|_| "disconnected\n".into()).map_err(|e| e.to_string()),
                 None => Err("not connected".into()),
             },
@@ -265,7 +297,8 @@ async fn command(ctx: &Ctx<'_, '_>, req: Request) {
         "a2dp" => match addr() {
             Err(e) => Err(e),
             Ok(a) => {
-                a2dp(ctx, a, reply).await;
+                ctx.user_off.borrow_mut().remove(&a.full());
+                a2dp(ctx, a, Some(reply)).await;
                 return;
             }
         },
@@ -374,16 +407,41 @@ async fn hid_session(addr: BdAddr, desc: &[u8], ctrl: Channel, mut intr: Channel
     drop(ctrl);
 }
 
-/// Connect to an A2DP sink and stream /scheme/bluetooth/audio to it until
-/// the link or the stream closes. The stream is suspended after 3 s
-/// without audio and restarted when audio comes.
-async fn a2dp(ctx: &Ctx<'_, '_>, addr: BdAddr, reply: std_mpsc::Sender<String>) {
-    use bthost::classic::a2dp::{Ended, Stream};
-    use std::time::Instant as StdInstant;
+const SINKS: &str = "/etc/bluetooth/a2dp";
+
+/// A2DP sinks we streamed to: reconnected automatically.
+fn load_sinks() -> Vec<String> {
+    fs::read_to_string(SINKS).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+fn save_sinks(list: &[String]) {
+    let _ = fs::create_dir_all(DIR);
+    if let Err(e) = fs::write(SINKS, list.join("\n") + "\n") {
+        log::warn!("btusbd: saving {SINKS}: {e}");
+    }
+}
+
+fn remember_sink(addr: &BdAddr) {
+    let mut l = load_sinks();
+    if !l.contains(&addr.full()) {
+        l.push(addr.full());
+        save_sinks(&l);
+    }
+}
+
+/// Connect to an A2DP sink and stream to it until the link or the stream
+/// closes. Returns whether the stream ran.
+async fn a2dp(ctx: &Ctx<'_, '_>, addr: BdAddr, reply: Option<std_mpsc::Sender<String>>) -> bool {
+    use bthost::classic::a2dp::Stream;
     let host = &ctx.host;
+    let send = |m: String| {
+        if let Some(r) = &reply {
+            let _ = r.send(m);
+        }
+    };
     if ctx.audio.0.lock().unwrap().sink.is_some() {
-        let _ = reply.send("error: already streaming to a sink\n".into());
-        return;
+        send("error: already streaming to a sink\n".into());
+        return false;
     }
     let setup = async {
         let h = host.connect(addr).await.map_err(|e| e.to_string())?;
@@ -391,25 +449,98 @@ async fn a2dp(ctx: &Ctx<'_, '_>, addr: BdAddr, reply: std_mpsc::Sender<String>) 
             let _ = host.disconnect(h).await;
             return Err(e.to_string());
         }
-        Stream::connect(host, h).await.map_err(|e| e.to_string())
-    };
-    let mut stream = match setup.await {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = reply.send(format!("error: {e}\n"));
-            return;
+        match Stream::connect(host, h).await {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let _ = host.disconnect(h).await;
+                Err(e.to_string())
+            }
         }
     };
-    if stream.sample_rate() != 44100 {
-        log::warn!("btusbd: A2DP sink runs at {} Hz; audio is 44.1 kHz and will play at the wrong speed", stream.sample_rate());
-    }
-    let _ = reply.send(format!(
+    let stream = match setup.await {
+        Ok(s) => s,
+        Err(e) => {
+            send(format!("error: {e}\n"));
+            return false;
+        }
+    };
+    send(format!(
         "streaming: SBC {} Hz {:?} bitpool {} ({} kbit/s)\n",
         stream.sample_rate(),
         stream.cfg.mode,
         stream.cfg.bitpool,
         stream.cfg.bitrate() / 1000
     ));
+    a2dp_session(ctx, addr, stream, true).await;
+    true
+}
+
+/// The sink opened AVDTP to us (headphones switched on reconnect to the
+/// last source): accept its configuration and stream.
+async fn incoming_a2dp(ctx: &Ctx<'_, '_>, sig: Channel) {
+    use bthost::classic::a2dp::Stream;
+    let host = &ctx.host;
+    let Some(addr) = host.addr_of(sig.handle) else { return };
+    if ctx.audio.0.lock().unwrap().sink.is_some() {
+        log::info!("btusbd: {addr} opened A2DP while another stream runs; refusing");
+        sig.close().await;
+        return;
+    }
+    log::info!("btusbd: {addr} opened A2DP signalling to us");
+    let (tx, rx) = futures::channel::oneshot::channel();
+    ctx.pending_media.borrow_mut().insert(sig.handle, tx);
+    let h = sig.handle;
+    let r = Stream::accept(host, sig, rx).await;
+    ctx.pending_media.borrow_mut().remove(&h);
+    match r {
+        Ok(stream) => {
+            ctx.user_off.borrow_mut().remove(&addr.full());
+            a2dp_session(ctx, addr, stream, false).await
+        }
+        Err(e) => log::warn!("btusbd: A2DP from {addr}: {e}"),
+    }
+}
+
+/// Reconnect remembered sinks: every 30 s while none streams (2 min after
+/// ten failures in a row), skipping ones the user disconnected.
+async fn a2dp_autoconnect(ctx: &Ctx<'_, '_>) {
+    use embassy_time::{Duration, Timer};
+    Timer::after(Duration::from_secs(8)).await;
+    let mut failures = 0u32;
+    loop {
+        let busy = ctx.audio.0.lock().unwrap().sink.is_some() || !ctx.pending_media.borrow().is_empty();
+        if !busy {
+            for a in load_sinks() {
+                if ctx.user_off.borrow().contains(&a) || ctx.audio.0.lock().unwrap().sink.is_some() {
+                    continue;
+                }
+                let Some(addr) = BdAddr::parse(&a) else { continue };
+                if ctx.host.handle_of(&addr).is_some() {
+                    continue; // connected (it may be setting up A2DP itself)
+                }
+                log::debug!("btusbd: A2DP auto-connect to {addr}");
+                if a2dp(ctx, addr, None).await {
+                    failures = 0;
+                } else {
+                    failures += 1;
+                }
+            }
+        }
+        Timer::after(Duration::from_secs(if failures >= 10 { 120 } else { 30 })).await;
+    }
+}
+
+/// Stream /scheme/bluetooth/audio (and audiod's mix) to a set-up stream.
+/// The stream is suspended after 3 s without audio and restarted when
+/// audio comes.
+async fn a2dp_session(ctx: &Ctx<'_, '_>, addr: BdAddr, mut stream: bthost::classic::a2dp::Stream, outgoing: bool) {
+    use std::time::Instant as StdInstant;
+    let host = &ctx.host;
+    remember_sink(&addr);
+    if stream.sample_rate() != 44100 {
+        log::warn!("btusbd: A2DP sink runs at {} Hz; audio is 44.1 kHz and will play at the wrong speed", stream.sample_rate());
+    }
+    log::info!("btusbd: A2DP {addr}: streaming (SBC {:?}, bitpool {})", stream.cfg.mode, stream.cfg.bitpool);
     let audio = ctx.audio.clone();
     {
         let mut q = audio.0.lock().unwrap();
@@ -436,38 +567,103 @@ async fn a2dp(ctx: &Ctx<'_, '_>, addr: BdAddr, reply: std_mpsc::Sender<String>) 
         q.samples.is_empty() && q.last_write.map_or(true, |t| t.elapsed() > std::time::Duration::from_secs(3))
     };
     let mut idle = || idle_for(&audio);
-    loop {
-        match stream.run(&mut fill, &mut idle).await {
-            Ok(Ended::Suspended) => {
-                log::info!("btusbd: A2DP {addr}: suspended (no audio)");
-                loop {
-                    if let Some(Ended::Closed) = stream.service(embassy_time::Duration::from_millis(50)).await {
-                        break;
-                    }
-                    if !audio.0.lock().unwrap().samples.is_empty() {
-                        break;
-                    }
+    let h = stream.handle;
+    if outgoing {
+        // Sinks open AVRCP to us right after A2DP; if this one hasn't
+        // after 1.5 s (audio waits meanwhile), open it ourselves.
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(1500)).await;
+        if !ctx.avrcp_links.borrow().contains(&h) {
+            match host.l2cap_connect(h, avrcp::PSM_AVCTP).await {
+                Ok(ch) => {
+                    log::info!("btusbd: A2DP {addr}: opened AVRCP");
+                    return a2dp_with_avrcp(ctx, addr, stream, ch, &mut fill, &mut idle).await;
                 }
-                if audio.0.lock().unwrap().samples.is_empty() {
-                    break; // closed while suspended
-                }
-                if let Err(e) = stream.start().await {
-                    log::warn!("btusbd: A2DP {addr}: restart: {e}");
-                    break;
-                }
-                log::info!("btusbd: A2DP {addr}: streaming again");
-            }
-            Ok(Ended::Closed) => {
-                log::info!("btusbd: A2DP {addr}: sink closed the stream");
-                break;
-            }
-            Err(e) => {
-                log::warn!("btusbd: A2DP {addr}: {e}");
-                break;
+                Err(e) => log::info!("btusbd: A2DP {addr}: no AVRCP ({e})"),
             }
         }
     }
+    loop {
+        let r = stream.run(&mut fill, &mut idle).await;
+        if !handle_end(addr, &mut stream, r, &audio).await {
+            break;
+        }
+    }
+    finish_a2dp(ctx, addr, stream).await;
+}
+
+/// The rest of a session after we opened AVRCP: serve both.
+async fn a2dp_with_avrcp(
+    ctx: &Ctx<'_, '_>,
+    addr: BdAddr,
+    mut stream: bthost::classic::a2dp::Stream,
+    avctp: Channel,
+    fill: &mut dyn FnMut(&mut [i16]) -> bool,
+    idle: &mut dyn FnMut() -> bool,
+) {
+    let audio = ctx.audio.clone();
     {
+        let streaming = async {
+            loop {
+                let r = stream.run(fill, idle).await;
+                if !handle_end(addr, &mut stream, r, &audio).await {
+                    break;
+                }
+            }
+        };
+        let buttons = avrcp_session(ctx, avctp);
+        futures::pin_mut!(streaming);
+        futures::pin_mut!(buttons);
+        // The stream decides when the session ends; AVRCP may close earlier.
+        match futures::future::select(streaming, buttons).await {
+            futures::future::Either::Left(((), _)) => {}
+            futures::future::Either::Right(((), streaming)) => streaming.await,
+        }
+    }
+    finish_a2dp(ctx, addr, stream).await;
+}
+
+/// After the stream loop returned: true to keep the session (it was
+/// suspended for idleness and audio came back), false to end it.
+async fn handle_end(
+    addr: BdAddr,
+    stream: &mut bthost::classic::a2dp::Stream,
+    r: Result<bthost::classic::a2dp::Ended, bthost::classic::Error>,
+    audio: &Audio,
+) -> bool {
+    use bthost::classic::a2dp::Ended;
+    match r {
+        Ok(Ended::Suspended) => {
+            log::info!("btusbd: A2DP {addr}: suspended (no audio)");
+            loop {
+                if let Some(Ended::Closed) = stream.service(embassy_time::Duration::from_millis(50)).await {
+                    log::info!("btusbd: A2DP {addr}: closed while suspended");
+                    return false;
+                }
+                if !audio.0.lock().unwrap().samples.is_empty() {
+                    break;
+                }
+            }
+            if let Err(e) = stream.start().await {
+                log::warn!("btusbd: A2DP {addr}: restart: {e}");
+                return false;
+            }
+            log::info!("btusbd: A2DP {addr}: streaming again");
+            true
+        }
+        Ok(Ended::Closed) => {
+            log::info!("btusbd: A2DP {addr}: sink closed the stream");
+            false
+        }
+        Err(e) => {
+            log::warn!("btusbd: A2DP {addr}: {e}");
+            false
+        }
+    }
+}
+
+async fn finish_a2dp(ctx: &Ctx<'_, '_>, addr: BdAddr, stream: bthost::classic::a2dp::Stream) {
+    {
+        let audio = &ctx.audio;
         let mut q = audio.0.lock().unwrap();
         q.sink = None;
         q.samples.clear();
@@ -475,8 +671,40 @@ async fn a2dp(ctx: &Ctx<'_, '_>, addr: BdAddr, reply: std_mpsc::Sender<String>) 
     }
     let h = stream.handle;
     stream.close().await;
-    let _ = host.disconnect(h).await;
+    if ctx.host.handle_of(&addr).is_some() {
+        let _ = ctx.host.disconnect(h).await;
+    }
     log::info!("btusbd: A2DP {addr}: done");
+}
+
+/// AVRCP: the sink's buttons as media keys (Orbital turns volume keys
+/// into /scheme/audio/volume changes).
+async fn avrcp_session(ctx: &Ctx<'_, '_>, ch: Channel) {
+    use avrcp::Button;
+    let h = ch.handle;
+    ctx.avrcp_links.borrow_mut().insert(h);
+    let mut display = inputd::ProducerHandle::new().ok();
+    log::info!("btusbd: AVRCP channel open (handle {h:#05x})");
+    avrcp::serve(ch, &mut |b, down| {
+        let scancode = match b {
+            Button::VolumeUp => orbclient::K_VOLUME_UP,
+            Button::VolumeDown => orbclient::K_VOLUME_DOWN,
+            Button::Mute => orbclient::K_VOLUME_TOGGLE,
+            Button::Play | Button::Pause => orbclient::K_MEDIA_PLAY_PAUSE,
+            Button::Stop => orbclient::K_MEDIA_STOP,
+            Button::Next | Button::FastForward => orbclient::K_MEDIA_FAST_FORWARD,
+            Button::Previous | Button::Rewind => orbclient::K_MEDIA_REWIND,
+        };
+        if let Some(d) = display.as_mut() {
+            let ev = orbclient::KeyEvent { character: '\0', scancode, pressed: down };
+            if let Err(e) = d.write_event(ev.to_event()) {
+                log::warn!("btusbd: AVRCP key: {e}");
+            }
+        }
+    })
+    .await;
+    ctx.avrcp_links.borrow_mut().remove(&h);
+    log::info!("btusbd: AVRCP channel closed");
 }
 
 async fn le_hid(ctx: &Ctx<'_, '_>, addr: BdAddr, random: bool, reply: std_mpsc::Sender<String>) {

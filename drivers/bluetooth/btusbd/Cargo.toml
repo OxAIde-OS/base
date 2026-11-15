@@ -11,6 +11,8 @@ xhcid = { path = "../../usb/xhcid" }
 bthost = { path = "../bthost" }
 hidinput = { path = "../../input/hidinput" }
 inputd = { path = "../../inputd" }
+orbclient.workspace = true
+embassy-futures = "0.1"
 futures.workspace = true
 libc.workspace = true
 embassy-time = "0.5.1"
