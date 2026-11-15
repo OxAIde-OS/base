@@ -1627,6 +1627,32 @@ impl<const N: usize> Xhci<N> {
         Ok(())
     }
     /// Diagnostics: the controller's view of a slot and its control endpoint.
+    /// Diagnostics: an endpoint's device-context state and dequeue pointer,
+    /// and its root port's PORTSC (link state, speed).
+    pub fn dump_endpoint(&self, port_id: PortId, slot: u8, dci: u8) -> String {
+        let portsc = self.ports.lock().unwrap()[port_id.root_hub_port_index()].read();
+        let Some(ctx) = self.dev_ctx.contexts.get(slot as usize) else {
+            return format!("no device context for slot {}", slot);
+        };
+        let i = dci as usize - 1;
+        let a = ctx.endpoints[i].a.read();
+        let b = ctx.endpoints[i].b.read();
+        let deq = (u64::from(ctx.endpoints[i].trh.read()) << 32) | u64::from(ctx.endpoints[i].trl.read());
+        format!(
+            "slot {} DCI {}: state {} type {} maxp {} CErr {} dequeue {:#x} DCS {}; PORTSC {:#010x} (PLS {}, speed {})",
+            slot,
+            dci,
+            a & 7,
+            (b >> 3) & 7,
+            b >> 16,
+            (b >> 1) & 3,
+            deq & !0xF,
+            deq & 1,
+            portsc,
+            (portsc >> 5) & 0xF,
+            (portsc >> 10) & 0xF
+        )
+    }
     pub fn dump_slot_ep0(&self, slot: u8) -> String {
         let Some(ctx) = self.dev_ctx.contexts.get(slot as usize) else {
             return format!("no device context for slot {}", slot);

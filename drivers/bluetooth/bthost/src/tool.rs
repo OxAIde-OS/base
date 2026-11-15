@@ -98,9 +98,9 @@ pub fn classic(mux: Arc<Mux>, args: &[String]) -> Result<(), String> {
                 Ok(())
             }
             "listen" => {
-                // Connectable for N seconds: lets a bonded device reconnect.
+                // Connectable and discoverable for N seconds.
                 let secs = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30);
-                host.set_scan(true, false).await.map_err(|e| e.to_string())?;
+                host.set_scan(true, true).await.map_err(|e| e.to_string())?;
                 embassy_time::Timer::after(embassy_time::Duration::from_secs(secs)).await;
                 host.set_scan(false, false).await.map_err(|e| e.to_string())?;
                 Ok(())
