@@ -43,7 +43,43 @@ fn uring_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, shm_fd: F
 }
 
 fn scheme_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, hw_file: Fd) -> Result<()> {
+    let silence = [0u8; std::mem::size_of::<AudioChunk>()];
+    let mut hw_silenced = false;
     loop {
+        // With a sink reader (Bluetooth) the mix goes there, paced by the
+        // reader; the hardware ring is filled with silence once (it loops
+        // its last blocks when not fed).
+        let routed = inner_mutex.lock().unwrap().sink.is_some();
+        if routed {
+            if !hw_silenced {
+                for _ in 0..audiod::NUM_SUB_BUFFS + 1 {
+                    hw_file.write(&silence)?;
+                }
+                hw_silenced = true;
+            }
+            let pushed = {
+                let mut inner = inner_mutex.lock().unwrap();
+                let full = inner.sink.as_ref().map_or(true, |s| s.1.len() >= scheme::SINK_QUEUE_CHUNKS);
+                if full {
+                    false
+                } else {
+                    let buffer = inner.buffer();
+                    if let Some((_, q)) = inner.sink.as_mut() {
+                        q.push_back(buffer);
+                    }
+                    true
+                }
+            };
+            if pushed {
+                // Wake the scheme thread: writers and the sink reader wait on it.
+                libredox::call::kill(pid, libredox::flag::SIGUSR1 as u32)?;
+            } else {
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+            continue;
+        }
+        hw_silenced = false;
+
         let buffer = {
             let mut inner = inner_mutex.lock().unwrap();
             inner.buffer()

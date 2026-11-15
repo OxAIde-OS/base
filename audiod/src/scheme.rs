@@ -6,7 +6,7 @@ use audiod::{AudioChunk, HANDLE_BUFFER_SIZE, HW_BUFFER_SIZE};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
 use scheme_utils::HandleMap;
-use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, EWOULDBLOCK};
+use syscall::error::{Error, Result, EACCES, EBADF, EBUSY, EINVAL, ENOENT, EWOULDBLOCK};
 use syscall::schemev2::NewFdFlags;
 
 enum Handle {
@@ -14,12 +14,20 @@ enum Handle {
     // TODO: move volume to audiohw:?
     // TODO: Use SYS_CALL to handle this better?
     Volume,
+    /// A reader of the mixed output (the Bluetooth daemon): while one is
+    /// open, audio goes there instead of the hardware.
+    Sink,
     SchemeRoot,
 }
+
+/// Mixed chunks waiting for the sink reader (about 46 ms).
+pub const SINK_QUEUE_CHUNKS: usize = 4;
 
 pub struct AudioSchemeInner {
     handles: HandleMap<Handle>,
     volume: i32,
+    /// The open sink handle and its queue of mixed chunks.
+    pub sink: Option<(usize, VecDeque<AudioChunk>)>,
 }
 
 impl AudioSchemeInner {
@@ -27,6 +35,7 @@ impl AudioSchemeInner {
         Self {
             handles: HandleMap::new(),
             volume: 50,
+            sink: None,
         }
     }
 
@@ -99,10 +108,20 @@ impl SchemeSync for AudioScheme {
                 NewFdFlags::empty(),
             ),
             "volume" => (Handle::Volume, NewFdFlags::POSITIONED),
+            "sink" => {
+                if inner.sink.is_some() {
+                    return Err(Error::new(EBUSY));
+                }
+                (Handle::Sink, NewFdFlags::empty())
+            }
             _ => return Err(Error::new(ENOENT)),
         };
 
+        let is_sink = matches!(handle, Handle::Sink);
         let id = inner.handles.insert(handle);
+        if is_sink {
+            inner.sink = Some((id, VecDeque::new()));
+        }
 
         Ok(OpenResult::ThisScheme { number: id, flags })
     }
@@ -135,8 +154,34 @@ impl SchemeSync for AudioScheme {
 
                 Ok(len)
             }
+            Handle::Sink => {
+                // Whole chunks only; EWOULDBLOCK (retried) until one is mixed.
+                let Some((_, queue)) = inner.sink.as_mut() else {
+                    return Err(Error::new(EBADF));
+                };
+                let chunk_bytes = std::mem::size_of::<AudioChunk>();
+                if buf.len() < chunk_bytes {
+                    return Err(Error::new(EINVAL));
+                }
+                let Some(chunk) = queue.pop_front() else {
+                    return Err(Error::new(EWOULDBLOCK));
+                };
+                for (i, (l, r)) in chunk.iter().enumerate() {
+                    buf[i * 4..i * 4 + 2].copy_from_slice(&l.to_le_bytes());
+                    buf[i * 4 + 2..i * 4 + 4].copy_from_slice(&r.to_le_bytes());
+                }
+                Ok(chunk_bytes)
+            }
             Handle::SchemeRoot => Err(Error::new(EBADF)),
         }
+    }
+
+    fn on_close(&mut self, id: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.sink.as_ref().map(|s| s.0) == Some(id) {
+            inner.sink = None;
+        }
+        inner.handles.remove(id);
     }
 
     fn write(
@@ -187,6 +232,7 @@ impl SchemeSync for AudioScheme {
                     Ok(0)
                 }
             }
+            Handle::Sink => Err(Error::new(EBADF)),
             Handle::SchemeRoot => Err(Error::new(EBADF)),
         }
     }
