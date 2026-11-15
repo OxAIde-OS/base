@@ -23,6 +23,8 @@ ron.workspace = true
 serde.workspace = true
 
 amlserde = { path = "../amlserde" }
+inputd = { path = "../inputd" }
+orbclient.workspace = true
 common = { path = "../common" }
 daemon = { path = "../../daemon" }
 libredox.workspace = true

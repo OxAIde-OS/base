@@ -174,6 +174,11 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let mut sci_enabled = false;
 
+    // The Surface Pro 3's volume and Windows buttons arrive as EC
+    // notifications here; they go to inputd as key events, so open the
+    // producer before entering the null namespace.
+    side_buttons_init();
+
     libredox::call::setrens(0, 0).expect("acpid: failed to enter null namespace");
 
     daemon.ready();
@@ -374,6 +379,7 @@ fn poll_ec_events(ctx: &self::acpi::AcpiContext) {
                     for (dev, value) in ::acpi::aml::take_notifications() {
                         log::info!("EC event #{n}: Notify({dev}, {value:#x})");
                         power_button(&dev.to_string(), value);
+                        side_button(&dev.to_string(), value);
                     }
                 }
                 Err(err) => log::warn!("EC event #{n} {q:#04x}: {path} failed: {err:?}"),
@@ -387,6 +393,41 @@ fn poll_ec_events(ctx: &self::acpi::AcpiContext) {
 fn acpid_started() -> std::time::Instant {
     static T: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     *T.get_or_init(std::time::Instant::now)
+}
+
+static SIDE_BUTTONS: std::sync::Mutex<Option<inputd::ProducerHandle>> = std::sync::Mutex::new(None);
+
+fn side_buttons_init() {
+    match inputd::ProducerHandle::new() {
+        Ok(p) => *SIDE_BUTTONS.lock().unwrap() = Some(p),
+        Err(e) => log::warn!("side buttons: no inputd producer: {e}"),
+    }
+}
+
+/// The Surface Pro 3's side buttons (Microsoft MSHW0028 behind the EC):
+/// Notify(VGBI) with 0xC0/0xC1 volume up press/release, 0xC2/0xC3 volume
+/// down, 0xC4/0xC5 the Windows button. They become the same media and
+/// Super key events a USB keyboard sends; Orbital turns the volume keys into
+/// /scheme/audio/volume changes.
+fn side_button(dev: &str, value: u64) {
+    if !dev.ends_with("VGBI") {
+        return;
+    }
+    let (scancode, pressed) = match value {
+        0xC0 => (orbclient::K_VOLUME_UP, true),
+        0xC1 => (orbclient::K_VOLUME_UP, false),
+        0xC2 => (orbclient::K_VOLUME_DOWN, true),
+        0xC3 => (orbclient::K_VOLUME_DOWN, false),
+        0xC4 => (orbclient::K_LEFT_SUPER, true),
+        0xC5 => (orbclient::K_LEFT_SUPER, false),
+        _ => return,
+    };
+    if let Some(p) = SIDE_BUTTONS.lock().unwrap().as_mut() {
+        let ev = orbclient::KeyEvent { character: '\0', scancode, pressed };
+        if let Err(e) = p.write_event(ev.to_event()) {
+            log::warn!("side buttons: {e}");
+        }
+    }
 }
 
 /// The Surface Pro 3's power button: the EC's _Q60/_Q61 notify VGBI with
