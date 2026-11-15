@@ -148,6 +148,8 @@ struct Ctx<'a, 'b> {
     /// Sinks the user disconnected: not reconnected automatically until
     /// the next `a2dp ADDR`.
     user_off: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Play/pause pressed on a sink (AVRCP): resumes a sink-paused stream.
+    resume: std::cell::Cell<bool>,
     stack: &'a LeStack<'b>,
     scan: &'a ScanCollector,
 }
@@ -167,6 +169,7 @@ pub fn run(mux: Arc<Mux>, requests: mpsc::UnboundedReceiver<Request>, audio: Aud
         pending_media: Default::default(),
         avrcp_links: Default::default(),
         user_off: Default::default(),
+        resume: Default::default(),
         stack: &stack, scan: &collector };
 
     futures::executor::block_on(async {
@@ -584,7 +587,7 @@ async fn a2dp_session(ctx: &Ctx<'_, '_>, addr: BdAddr, mut stream: bthost::class
     }
     loop {
         let r = stream.run(&mut fill, &mut idle).await;
-        if !handle_end(addr, &mut stream, r, &audio).await {
+        if !handle_end(ctx, addr, &mut stream, r, &audio).await {
             break;
         }
     }
@@ -605,7 +608,7 @@ async fn a2dp_with_avrcp(
         let streaming = async {
             loop {
                 let r = stream.run(fill, idle).await;
-                if !handle_end(addr, &mut stream, r, &audio).await {
+                if !handle_end(ctx, addr, &mut stream, r, &audio).await {
                     break;
                 }
             }
@@ -625,6 +628,7 @@ async fn a2dp_with_avrcp(
 /// After the stream loop returned: true to keep the session (it was
 /// suspended for idleness and audio came back), false to end it.
 async fn handle_end(
+    ctx: &Ctx<'_, '_>,
     addr: BdAddr,
     stream: &mut bthost::classic::a2dp::Stream,
     r: Result<bthost::classic::a2dp::Ended, bthost::classic::Error>,
@@ -632,12 +636,47 @@ async fn handle_end(
 ) -> bool {
     use bthost::classic::a2dp::Ended;
     match r {
+        Ok(Ended::SinkSuspended) => {
+            // Paused on the headphones: hold (writers block on the full
+            // queue, so playback pauses) until play/pause is pressed again.
+            log::info!("btusbd: A2DP {addr}: paused by the sink");
+            // The sink suspends first and sends its Pause key ~20 ms later:
+            // presses in the first 500 ms are that same pause.
+            let paused_at = std::time::Instant::now();
+            ctx.resume.set(false);
+            loop {
+                match stream.service(embassy_time::Duration::from_millis(50)).await {
+                    Some(Ended::Closed) => {
+                        log::info!("btusbd: A2DP {addr}: closed while paused");
+                        return false;
+                    }
+                    Some(Ended::Resumed) => {
+                        log::info!("btusbd: A2DP {addr}: resumed by the sink");
+                        return true;
+                    }
+                    _ => {}
+                }
+                if ctx.resume.replace(false) && paused_at.elapsed() > std::time::Duration::from_millis(500) {
+                    break;
+                }
+            }
+            if let Err(e) = stream.start().await {
+                log::warn!("btusbd: A2DP {addr}: resume: {e}");
+                return false;
+            }
+            log::info!("btusbd: A2DP {addr}: resumed");
+            true
+        }
         Ok(Ended::Suspended) => {
             log::info!("btusbd: A2DP {addr}: suspended (no audio)");
             loop {
-                if let Some(Ended::Closed) = stream.service(embassy_time::Duration::from_millis(50)).await {
-                    log::info!("btusbd: A2DP {addr}: closed while suspended");
-                    return false;
+                match stream.service(embassy_time::Duration::from_millis(50)).await {
+                    Some(Ended::Closed) => {
+                        log::info!("btusbd: A2DP {addr}: closed while suspended");
+                        return false;
+                    }
+                    Some(Ended::Resumed) => return true,
+                    _ => {}
                 }
                 if !audio.0.lock().unwrap().samples.is_empty() {
                     break;
@@ -650,6 +689,7 @@ async fn handle_end(
             log::info!("btusbd: A2DP {addr}: streaming again");
             true
         }
+        Ok(Ended::Resumed) => true,
         Ok(Ended::Closed) => {
             log::info!("btusbd: A2DP {addr}: sink closed the stream");
             false
@@ -686,6 +726,9 @@ async fn avrcp_session(ctx: &Ctx<'_, '_>, ch: Channel) {
     let mut display = inputd::ProducerHandle::new().ok();
     log::info!("btusbd: AVRCP channel open (handle {h:#05x})");
     avrcp::serve(ch, &mut |b, down| {
+        if down && matches!(b, Button::Play | Button::Pause) {
+            ctx.resume.set(true);
+        }
         let scancode = match b {
             Button::VolumeUp => orbclient::K_VOLUME_UP,
             Button::VolumeDown => orbclient::K_VOLUME_DOWN,

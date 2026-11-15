@@ -383,8 +383,10 @@ impl Mux {
         }
         // Page timeout 0x4000 slots (10.24 s; default 5.12 s).
         let _ = self.call(op::WRITE_PAGE_TIMEOUT, &0x4000u16.to_le_bytes());
-        // Role switch and sniff mode allowed.
-        let _ = self.call(op::WRITE_DEFAULT_LINK_POLICY, &[0x05, 0x00]);
+        // Role switch allowed; sniff mode only with BTUSBD_SNIFF=1 (testing
+        // whether headphones go silent in sniff after a pause).
+        let policy = if std::env::var("BTUSBD_SNIFF").as_deref() == Ok("1") { 0x05 } else { 0x01 };
+        let _ = self.call(op::WRITE_DEFAULT_LINK_POLICY, &[policy, 0x00]);
         // Class of device: computer / laptop.
         let _ = self.call(op::WRITE_CLASS_OF_DEVICE, &[0x0c, 0x01, 0x00]);
         let mut name = [0u8; 248];
