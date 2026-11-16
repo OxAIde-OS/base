@@ -31,12 +31,22 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         self.can_send()
     }
 
-    fn can_recv(&mut self, _data: &Self::DataT) -> bool {
+    fn can_recv(&mut self, data: &Self::DataT) -> bool {
+        if data.is_some() {
+            // A listening handle: readable once a connection is waiting
+            // to be accepted. (Reporting it readable all the time made
+            // sshd spin poll/accept/EAGAIN with netstack at full CPU.)
+            return self.is_active();
+        }
         smoltcp::socket::tcp::Socket::can_recv(self)
     }
 
     fn may_recv(&self) -> bool {
         self.may_recv()
+    }
+
+    fn at_eof(&self, data: &Self::DataT) -> bool {
+        data.is_none() && !self.may_recv()
     }
 
     fn hop_limit(&self) -> u8 {
