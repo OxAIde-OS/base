@@ -3658,6 +3658,7 @@ dependencies = [
  "config",
  "crossbeam-channel",
  "daemon",
+ "dt-interface",
  "futures",
  "libredox 0.2.0",
  "log",

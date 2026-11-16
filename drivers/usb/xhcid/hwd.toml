@@ -1,0 +1,5 @@
+# Platform (devicetree) xHCI controllers. Rootfs pass (hwd --spawn).
+[[drivers]]
+name = "xHCI (DWC3 / generic)"
+compatible = ["snps,dwc3", "generic-xhci"]
+command = ["xhcid"]

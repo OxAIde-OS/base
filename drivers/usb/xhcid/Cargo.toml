@@ -33,6 +33,7 @@ config = { path = "../../../config" }
 common = { path = "../../common" }
 daemon = { path = "../../../daemon" }
 pcid = { path = "../../pcid" }
+dt-interface = { path = "../../dt-interface" }
 libredox.workspace = true
 regex = "1.10.6"
 
