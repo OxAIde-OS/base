@@ -1,0 +1,20 @@
+[package]
+name = "lan75xxd"
+description = "Microchip LAN7500/LAN7505 USB 2.0 gigabit Ethernet driver"
+version = "0.1.0"
+edition = "2021"
+license = "MIT AND ISC"
+
+[dependencies]
+libredox.workspace = true
+log.workspace = true
+redox_event.workspace = true
+redox_syscall.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+driver-network = { path = "../driver-network" }
+xhcid = { path = "../../usb/xhcid" }
+
+[lints]
+workspace = true

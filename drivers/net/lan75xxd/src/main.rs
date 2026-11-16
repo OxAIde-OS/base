@@ -1,0 +1,469 @@
+//! lan75xxd: USB 2.0 gigabit Ethernet driver for the Microchip (SMSC)
+//! LAN7500 / LAN7505 (e.g. the Ultra96-V2's onboard USB Ethernet).
+//!
+//! Chip programming from OpenBSD's mue(4) (sys/dev/usb/if_mue.c, ISC,
+//! Copyright (c) 2018 Kevin Lo); driver structure from axged. Spawned by
+//! xhcid via drivers.toml as `lan75xxd <scheme> <port> <interface>`.
+//!
+//! Threads:
+//! * main: serves the `network.*` scheme for netstack; TX is a synchronous
+//!   bulk-out write.
+//! * rx: blocking bulk-in reads, splits aggregated frames into a queue, then
+//!   wakes main through a pipe.
+//! * link: polls the PHY once a second and reprograms the MAC on changes.
+
+use std::collections::VecDeque;
+use std::io::{PipeWriter, Read, Write};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use std::{env, process, thread};
+
+use driver_network::{NetworkAdapter, NetworkScheme};
+use event::{user_data, EventQueue};
+use syscall::{Error, Result, EIO};
+use xhcid_interface::{
+    ConfigureEndpointsReq, EndpDirection, EndpointTy, PortId, XhciClientHandle, XhciEndpHandle,
+};
+
+/// Traffic counters, logged periodically by the link thread.
+static RX_XFERS: AtomicU64 = AtomicU64::new(0);
+static RX_BYTES: AtomicU64 = AtomicU64::new(0);
+static RX_FRAMES: AtomicU64 = AtomicU64::new(0);
+static RX_BAD: AtomicU64 = AtomicU64::new(0);
+static RX_BAD_FCS: AtomicU64 = AtomicU64::new(0);
+static RX_ERRORS: AtomicU64 = AtomicU64::new(0);
+static TX_FRAMES: AtomicU64 = AtomicU64::new(0);
+static TX_ERRORS: AtomicU64 = AtomicU64::new(0);
+static TX_CALLS: AtomicU64 = AtomicU64::new(0);
+static TX_DROPPED: AtomicU64 = AtomicU64::new(0);
+static MAIN_EVENTS: AtomicU64 = AtomicU64::new(0);
+static MAIN_EVENTS_RX: AtomicU64 = AtomicU64::new(0);
+static RX_DELIVERED: AtomicU64 = AtomicU64::new(0);
+
+mod device;
+mod framing;
+mod regs;
+
+use device::Lan75xx;
+
+/// Bulk-in buffer: larger than the burst cap at high speed (37 x 512 bytes)
+/// plus a maximum frame.
+const RX_BUF_SIZE: usize = 32 * 1024;
+/// Upper bound on queued RX frames before we start dropping.
+const RX_QUEUE_MAX: usize = 1024;
+/// Consecutive bulk-in failures before assuming the device is gone.
+const RX_MAX_FAILURES: u32 = 50;
+
+struct UsbEthernet {
+    mac: [u8; 6],
+    bulk_out: XhciEndpHandle,
+    out_max_packet: usize,
+    tx_buf: Vec<u8>,
+    rx_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    link_up: Arc<AtomicBool>,
+}
+
+impl NetworkAdapter for UsbEthernet {
+    fn mac_address(&mut self) -> [u8; 6] {
+        self.mac
+    }
+
+    fn available_for_read(&mut self) -> usize {
+        self.rx_queue.lock().unwrap().len()
+    }
+
+    fn read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
+        let Some(frame) = self.rx_queue.lock().unwrap().pop_front() else {
+            return Ok(None);
+        };
+        RX_DELIVERED.fetch_add(1, Ordering::Relaxed);
+        let n = frame.len().min(buf.len());
+        buf[..n].copy_from_slice(&frame[..n]);
+        Ok(Some(n))
+    }
+
+    fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
+        TX_CALLS.fetch_add(1, Ordering::Relaxed);
+        if !self.link_up.load(Ordering::Relaxed) {
+            TX_DROPPED.fetch_add(1, Ordering::Relaxed);
+            // No carrier: drop like a real NIC would.
+            return Ok(buf.len());
+        }
+        framing::build_tx(buf, &mut self.tx_buf);
+        if self.tx_buf.len() % self.out_max_packet == 0 {
+            // Would need a zero-length packet to end the transfer, which
+            // xhcid does not send; such frame sizes are rare (504, 1016).
+            log::debug!("tx of {} bytes is a multiple of the max packet", self.tx_buf.len());
+        }
+        match self.bulk_out.transfer_write(&self.tx_buf) {
+            Ok(_) => {
+                TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+            Err(err) => {
+                TX_ERRORS.fetch_add(1, Ordering::Relaxed);
+                log::warn!("tx failed: {}", err);
+                if let Err(err) = self.bulk_out.reset(false) {
+                    log::warn!("tx endpoint reset failed: {}", err);
+                }
+                Err(Error::new(EIO))
+            }
+        }
+    }
+}
+
+struct Endpoints {
+    config_value: u8,
+    alternate: u8,
+    bulk_in: u8,
+    bulk_out: u8,
+    out_max_packet: usize,
+}
+
+/// Find the bulk endpoints of `interface`. Endpoint numbers passed to
+/// xhcid's open_endpoint are 1-based indices over all endpoints of the
+/// configuration, as in usbhidd.
+fn find_endpoints(handle: &XhciClientHandle, interface: u8) -> Option<(Endpoints, u16, u16)> {
+    let desc = match handle.get_standard_descs() {
+        Ok(d) => d,
+        Err(err) => {
+            log::error!("failed to get descriptors: {}", err);
+            return None;
+        }
+    };
+    log::info!(
+        "{:04x}:{:04x} rev {:04x} {:?} {:?}",
+        desc.vendor,
+        desc.product,
+        desc.release,
+        desc.manufacturer_str.as_deref().unwrap_or(""),
+        desc.product_str.as_deref().unwrap_or(""),
+    );
+
+    for conf in desc.config_descs.iter() {
+        let mut index = 0u8;
+        for if_desc in conf.interface_descs.iter() {
+            if if_desc.number != interface {
+                index += if_desc.endpoints.len() as u8;
+                continue;
+            }
+            let mut bulk_in = None;
+            let mut bulk_out = None;
+            for ep in if_desc.endpoints.iter() {
+                index += 1;
+                match (ep.ty(), ep.direction()) {
+                    (EndpointTy::Bulk, EndpDirection::In) if bulk_in.is_none() => {
+                        bulk_in = Some(index)
+                    }
+                    (EndpointTy::Bulk, EndpDirection::Out) if bulk_out.is_none() => {
+                        bulk_out = Some((index, ep.max_packet_size as usize))
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(bulk_in), Some((bulk_out, out_max_packet))) = (bulk_in, bulk_out) {
+                return Some((
+                    Endpoints {
+                        config_value: conf.configuration_value,
+                        alternate: if_desc.alternate_setting,
+                        bulk_in,
+                        bulk_out,
+                        out_max_packet,
+                    },
+                    desc.product,
+                    desc.release,
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn rx_thread(
+    mut bulk_in: XhciEndpHandle,
+    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    mut wake: PipeWriter,
+    wake_pending: Arc<AtomicBool>,
+) {
+    let mut buf = vec![0u8; RX_BUF_SIZE];
+    let mut failures = 0u32;
+    loop {
+        let len = match bulk_in.transfer_read(&mut buf) {
+            Ok(status) => {
+                failures = 0;
+                RX_XFERS.fetch_add(1, Ordering::Relaxed);
+                RX_BYTES.fetch_add(u64::from(status.bytes_transferred), Ordering::Relaxed);
+                status.bytes_transferred as usize
+            }
+            Err(err) => {
+                failures += 1;
+                log::warn!("rx failed ({}/{}): {}", failures, RX_MAX_FAILURES, err);
+                if failures >= RX_MAX_FAILURES {
+                    log::error!("too many rx failures, assuming adapter was unplugged");
+                    process::exit(1);
+                }
+                let _ = bulk_in.reset(false);
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+
+        let mut new_frames = 0;
+        {
+            let mut q = queue.lock().unwrap();
+            let stats = framing::parse_rx(&buf[..len.min(buf.len())], |frame| {
+                if q.len() < RX_QUEUE_MAX {
+                    q.push_back(frame.to_vec());
+                    new_frames += 1;
+                }
+            });
+            RX_FRAMES.fetch_add(stats.frames as u64, Ordering::Relaxed);
+            RX_BAD_FCS.fetch_add(stats.bad_fcs as u64, Ordering::Relaxed);
+            RX_ERRORS.fetch_add(stats.errors as u64, Ordering::Relaxed);
+            if stats.malformed {
+                RX_BAD.fetch_add(1, Ordering::Relaxed);
+                log::debug!("malformed rx transfer of {} bytes", len);
+            }
+        }
+        // Wake the scheme loop, at most one byte in flight so the pipe can
+        // never fill up and block this thread.
+        if new_frames > 0 && !wake_pending.swap(true, Ordering::AcqRel) {
+            if let Err(err) = wake.write_all(&[1]) {
+                log::error!("failed to wake main loop: {}", err);
+            }
+        }
+    }
+}
+
+fn link_thread(dev: Lan75xx, link_up: Arc<AtomicBool>, initial: Option<device::Link>) {
+    let mut current = initial;
+    let mut ticks = 0u32;
+    loop {
+        ticks += 1;
+        if ticks % 30 == 0 {
+            log::info!(
+                "stats: rx xfers {} bytes {} frames {} malformed {} bad-fcs {} errors {} delivered {}; tx calls {} dropped {} frames {} errors {}; main events {} (rx pipe {}) link {}",
+                RX_XFERS.load(Ordering::Relaxed),
+                RX_BYTES.load(Ordering::Relaxed),
+                RX_FRAMES.load(Ordering::Relaxed),
+                RX_BAD.load(Ordering::Relaxed),
+                RX_BAD_FCS.load(Ordering::Relaxed),
+                RX_ERRORS.load(Ordering::Relaxed),
+                RX_DELIVERED.load(Ordering::Relaxed),
+                TX_CALLS.load(Ordering::Relaxed),
+                TX_DROPPED.load(Ordering::Relaxed),
+                TX_FRAMES.load(Ordering::Relaxed),
+                TX_ERRORS.load(Ordering::Relaxed),
+                MAIN_EVENTS.load(Ordering::Relaxed),
+                MAIN_EVENTS_RX.load(Ordering::Relaxed),
+                link_up.load(Ordering::Relaxed),
+            );
+        }
+        match dev.poll_link() {
+            Ok(link) if link != current => {
+                match link {
+                    Some(l) => {
+                        log::info!(
+                            "link up: {:?} {} duplex{}",
+                            l.speed,
+                            if l.full_duplex { "full" } else { "half" },
+                            if l.pause { ", flow control" } else { "" }
+                        );
+                        if let Err(err) = dev.apply_link(l) {
+                            log::warn!("failed to apply link settings: {}", err);
+                        }
+                        link_up.store(true, Ordering::Relaxed);
+                    }
+                    None => {
+                        log::info!("link down");
+                        link_up.store(false, Ordering::Relaxed);
+                    }
+                }
+                current = link;
+            }
+            Ok(_) => {}
+            Err(err) => log::warn!("failed to poll PHY: {}", err),
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn daemon(daemon: daemon::Daemon) -> ! {
+    const USAGE: &str = "lan75xxd <scheme> <port> <interface>";
+    let mut args = env::args().skip(1);
+    let scheme = args.next().expect(USAGE);
+    let port: PortId = args
+        .next()
+        .expect(USAGE)
+        .parse()
+        .expect("lan75xxd: invalid port id");
+    let interface: u8 = args
+        .next()
+        .expect(USAGE)
+        .parse()
+        .expect("lan75xxd: invalid interface number");
+
+    let name = format!(
+        "{}_{}_lan75xx",
+        scheme.trim_start_matches("usb."),
+        port
+    );
+    common::setup_logging(
+        "net",
+        "usb",
+        &name,
+        common::output_level(),
+        common::file_level(),
+    );
+    log::info!("Microchip LAN7500 driver on {} port {} interface {}", scheme, port, interface);
+
+    let handle = XhciClientHandle::new(scheme.clone(), port).expect("lan75xxd: failed to open port");
+    let Some((eps, _product, _bcd)) = find_endpoints(&handle, interface) else {
+        log::error!("no bulk in/out endpoint pair on interface {}", interface);
+        process::exit(1);
+    };
+
+    handle
+        .configure_endpoints(&ConfigureEndpointsReq {
+            config_desc: eps.config_value,
+            interface_desc: Some(interface),
+            alternate_setting: Some(eps.alternate),
+            hub_ports: None,
+        })
+        .expect("lan75xxd: failed to configure endpoints");
+
+    let bulk_in = handle
+        .open_endpoint(eps.bulk_in)
+        .expect("lan75xxd: failed to open bulk in endpoint");
+    let bulk_out = handle
+        .open_endpoint(eps.bulk_out)
+        .expect("lan75xxd: failed to open bulk out endpoint");
+
+    // The LAN7500 is a USB 2.0 device: always high speed when it works well.
+    let dev = Lan75xx::new(handle, true);
+    let mac = match dev.init() {
+        Ok(mac) => mac,
+        Err(err) => {
+            log::error!("chip init failed: {}", err);
+            process::exit(1);
+        }
+    };
+    log::info!(
+        "MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, bulk in {} out {} (max packet {})",
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5],
+        eps.bulk_in,
+        eps.bulk_out,
+        eps.out_max_packet
+    );
+
+    // Wait for autonegotiation before netstack/dhcpd see the adapter, so
+    // DHCP's first packets aren't dropped for lack of carrier (dhcpd doesn't
+    // retry). Poll the PHY with yield_now instead of sleeping: timed sleeps on
+    // Redox can overshoot by seconds or not return when the system is idle.
+    let link_up = Arc::new(AtomicBool::new(false));
+    let start = std::time::Instant::now();
+    let mut initial_link = None;
+    while start.elapsed() < Duration::from_secs(6) {
+        match dev.poll_link() {
+            Ok(Some(link)) => {
+                initial_link = Some(link);
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!("failed to poll PHY: {}", err),
+        }
+        for _ in 0..1000 {
+            thread::yield_now();
+        }
+    }
+    match initial_link {
+        Some(link) => {
+            if let Err(err) = dev.apply_link(link) {
+                log::warn!("failed to apply link settings: {}", err);
+            }
+            link_up.store(true, Ordering::Relaxed);
+            log::info!("link up after {:?}: {:?}", start.elapsed(), link);
+        }
+        None => log::info!("no link yet (cable unplugged?), continuing"),
+    }
+
+    let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let (mut wake_rx, wake_tx) = std::io::pipe().expect("lan75xxd: failed to create pipe");
+    let wake_pending = Arc::new(AtomicBool::new(false));
+
+    {
+        let q = rx_queue.clone();
+        let pending = wake_pending.clone();
+        thread::Builder::new()
+            .name("lan75xxd-rx".into())
+            .spawn(move || rx_thread(bulk_in, q, wake_tx, pending))
+            .expect("lan75xxd: failed to spawn rx thread");
+    }
+    {
+        let up = link_up.clone();
+        thread::Builder::new()
+            .name("lan75xxd-link".into())
+            .spawn(move || link_thread(dev, up, initial_link))
+            .expect("lan75xxd: failed to spawn link thread");
+    }
+
+    let adapter = UsbEthernet {
+        mac,
+        bulk_out,
+        out_max_packet: eps.out_max_packet,
+        tx_buf: Vec::with_capacity(2048),
+        rx_queue,
+        link_up,
+    };
+    let mut scheme = NetworkScheme::new(move || adapter, daemon, format!("network.{name}"));
+
+    user_data! {
+        enum Source {
+            Rx,
+            Scheme,
+        }
+    }
+
+    let event_queue = EventQueue::<Source>::new().expect("lan75xxd: failed to create event queue");
+    event_queue
+        .subscribe(
+            wake_rx.as_raw_fd() as usize,
+            Source::Rx,
+            event::EventFlags::READ,
+        )
+        .expect("lan75xxd: failed to watch rx pipe");
+    event_queue
+        .subscribe(
+            scheme.event_handle().raw(),
+            Source::Scheme,
+            event::EventFlags::READ,
+        )
+        .expect("lan75xxd: failed to watch scheme");
+
+    scheme.tick().expect("lan75xxd: scheme tick failed");
+
+    let mut drain = [0u8; 1];
+    for event in event_queue.map(|e| e.expect("lan75xxd: failed to get next event")) {
+        MAIN_EVENTS.fetch_add(1, Ordering::Relaxed);
+        if let Source::Rx = event.user_data {
+            MAIN_EVENTS_RX.fetch_add(1, Ordering::Relaxed);
+            // Clear the flag before consuming the byte: if rx sets it again in
+            // between, its new byte keeps the pipe readable for the next event.
+            wake_pending.store(false, Ordering::Release);
+            let _ = wake_rx.read(&mut drain);
+        }
+        scheme.tick().expect("lan75xxd: scheme tick failed");
+    }
+    unreachable!()
+}
+
+fn main() {
+    daemon::Daemon::new_unsupervised(daemon);
+}
