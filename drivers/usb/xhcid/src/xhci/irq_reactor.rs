@@ -245,6 +245,27 @@ impl<const N: usize> IrqReactor<N> {
                 Ok(8)
             );
 
+            // Clear the interrupt status *before* draining the event ring
+            // (xHCI 4.17.5; Linux and FreeBSD do the same): an event the
+            // controller writes after the drain then raises IP again and a new
+            // interrupt. Clearing after the drain dropped the interrupt of any
+            // event that arrived in between, and its completion waited for the
+            // fallback timer (up to 100 ms; Ultra96-V2 USB Ethernet ran at
+            // ~20 transfers/s).
+            //
+            // USBSTS.EINT (bit 3, RW1C) is set with every interrupt. Plain
+            // write: a read-modify-write would also clear the other RW1C bits.
+            self.hci.op.lock().unwrap().usb_sts.write(1 << 3);
+            // IP is RW1C. The spec says MSI clears it by itself, but on the
+            // SP3's Lynx Point xHCI it stayed set after the first MSI and no
+            // further interrupt came. Clearing it is harmless either way.
+            {
+                let mut run = self.hci.run.lock().unwrap();
+                if run.ints[0].iman.readf(1) {
+                    run.ints[0].iman.writef(1, true);
+                }
+            }
+
             self.handle_requests();
             {
                 let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
@@ -276,19 +297,6 @@ impl<const N: usize> IrqReactor<N> {
                 run.ints[0].erdp_high.write((ptr >> 32) as u32);
             }
 
-            // USBSTS.EINT (bit 3, RW1C) is set with every interrupt; Linux
-            // clears it before IP on each one. Plain write: a read-modify-write
-            // would also clear the other RW1C status bits.
-            self.hci.op.lock().unwrap().usb_sts.write(1 << 3);
-            // IP is RW1C. The spec says MSI clears it by itself, but on the
-            // SP3's Lynx Point xHCI it stayed set after the first MSI and no
-            // further interrupt came. Clearing it is harmless either way.
-            {
-                let mut run = self.hci.run.lock().unwrap();
-                if run.ints[0].iman.readf(1) {
-                    run.ints[0].iman.writef(1, true);
-                }
-            }
 
             wakeups += 1;
             if pending {
