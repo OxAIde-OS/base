@@ -630,6 +630,17 @@ impl XhciClientHandle {
         let fd = self.dir()?.openat(&path, libredox::flag::O_RDWR, 0)?;
         Ok(unsafe { File::from_raw_fd(fd.into_raw() as RawFd) })
     }
+    /// A stateless transfer handle: unlike ctl/data, several can be open on
+    /// one endpoint and used from different threads at once, so a client can
+    /// keep more than one transfer queued. `read` returns an 8-byte
+    /// little-endian sequence number (the order the transfers were queued on
+    /// the endpoint's ring) followed by the data; `write` sends the buffer.
+    /// A stalled endpoint gives EPIPE (reset it through the ctl handle).
+    pub fn open_endpoint_xfer(&self, num: u8) -> result::Result<File, XhciClientHandleError> {
+        let path = format!("endpoints/{}/xfer", num);
+        let fd = self.dir()?.openat(&path, libredox::flag::O_RDWR, 0)?;
+        Ok(unsafe { File::from_raw_fd(fd.into_raw() as RawFd) })
+    }
     pub fn open_endpoint(&self, num: u8) -> result::Result<XhciEndpHandle, XhciClientHandleError> {
         Ok(XhciEndpHandle {
             ctl: self.open_endpoint_ctl(num)?,

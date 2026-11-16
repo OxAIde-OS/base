@@ -34,7 +34,7 @@ use smallvec::SmallVec;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error, Result, Stat, EACCES, EBADF, EBADFD, EBADMSG, EINVAL, EIO, EISDIR, ENOENT, ENOSYS,
-    ENOTDIR, EOPNOTSUPP, EPROTO, ESPIPE, MODE_CHR, MODE_DIR, MODE_FILE, O_DIRECTORY, O_RDWR,
+    ENOTDIR, EOPNOTSUPP, EPIPE, EPROTO, ESPIPE, MODE_CHR, MODE_DIR, MODE_FILE, O_DIRECTORY, O_RDWR,
     O_STAT, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 
@@ -83,7 +83,7 @@ static REGEX_PORT_SPECIFIC_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
         .expect("Failed to create the regex for the port<n>/endpoints/<n> scheme")
 });
 static REGEX_PORT_SUB_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"port([\d\.]+)/endpoints/(\d{1,3})/(ctl|data)$")
+    Regex::new(r"port([\d\.]+)/endpoints/(\d{1,3})/(ctl|data|xfer)$")
         .expect("Failed to create the regex for the port<n>/endpoints/<n>/<sub_endpoint> scheme")
 });
 static REGEX_PORT_ROOT: LazyLock<Regex> = LazyLock::new(|| {
@@ -121,6 +121,11 @@ pub enum EndpointHandleTy {
 
     /// portX/endpoints/Y/status
     Ctl,
+
+    /// portX/endpoints/Y/xfer: stateless; every read/write is one transfer
+    /// (see `XhciClientHandle::open_endpoint_xfer`). Any number may be open
+    /// per endpoint and used concurrently.
+    Xfer,
 
     /// portX/endpoints/Y/
     Root(Vec<u8>), // content
@@ -237,6 +242,9 @@ impl Handle {
                 EndpointHandleTy::Ctl => {
                     format!("port{}/endpoints/{}/ctl", port_num, endpoint_num.get())
                 }
+                EndpointHandleTy::Xfer => {
+                    format!("port{}/endpoints/{}/xfer", port_num, endpoint_num.get())
+                }
                 EndpointHandleTy::Root(_) => {
                     format!("port{}/endpoints/{}", port_num, endpoint_num.get())
                 }
@@ -280,6 +288,7 @@ impl Handle {
             &Handle::Endpoint(_, _, ref st) => match st {
                 EndpointHandleTy::Data => HandleType::Character,
                 EndpointHandleTy::Ctl => HandleType::Character,
+                EndpointHandleTy::Xfer => HandleType::Character,
                 EndpointHandleTy::Root(_) => HandleType::Directory,
             },
             &Handle::SchemeRoot => HandleType::Directory,
@@ -311,6 +320,7 @@ impl Handle {
             &Handle::Endpoint(_, _, ref st) => match st {
                 EndpointHandleTy::Data => None,
                 EndpointHandleTy::Ctl => None,
+                EndpointHandleTy::Xfer => None,
                 EndpointHandleTy::Root(ref buf) => Some(buf.len()),
             },
             &Handle::SchemeRoot => None,
@@ -1352,6 +1362,7 @@ impl<const N: usize> Xhci<N> {
     /// Drop the cached transfer buffers of a port (detach / reconfigure).
     pub(crate) fn free_dma_pool(&self, port: PortId) {
         self.dma_pool.lock().unwrap().retain(|(p, _), _| *p != port);
+        self.xfer_seq.lock().unwrap().retain(|(p, _), _| *p != port);
     }
 
     /// A buffer of at least `len` bytes for this endpoint. Taken out of the
@@ -1359,11 +1370,12 @@ impl<const N: usize> Xhci<N> {
     /// reused buffer is NOT zeroed: reads overwrite it and only the bytes
     /// the device wrote are copied out; writes use only their own length.
     fn take_dma(&self, port: PortId, endp: EndpNum, len: usize) -> Result<Dma<[u8]>> {
-        if let Some(buf) = self.dma_pool.lock().unwrap().remove(&(port, endp)) {
-            if buf.len() >= len {
-                return Ok(buf);
+        if let Some(bufs) = self.dma_pool.lock().unwrap().get_mut(&(port, endp)) {
+            if let Some(i) = bufs.iter().position(|b| b.len() >= len) {
+                return Ok(bufs.swap_remove(i));
             }
-            // Too small: drop it and grow.
+            // All too small: drop them and grow.
+            bufs.clear();
         }
         unsafe { self.alloc_dma_zeroed_unsized(len) }
     }
@@ -1371,12 +1383,12 @@ impl<const N: usize> Xhci<N> {
     /// Return a buffer after its transfer completed normally. If another
     /// request put one back meanwhile, keep the larger.
     fn put_dma(&self, port: PortId, endp: EndpNum, buf: Dma<[u8]>) {
+        // One buffer per transfer that can be in flight (xfer handles allow
+        // several); keep a few, drop the rest.
         let mut pool = self.dma_pool.lock().unwrap();
-        match pool.get(&(port, endp)) {
-            Some(old) if old.len() >= buf.len() => {}
-            _ => {
-                pool.insert((port, endp), buf);
-            }
+        let bufs = pool.entry((port, endp)).or_default();
+        if bufs.len() < 4 {
+            bufs.push(buf);
         }
     }
 
@@ -1432,19 +1444,57 @@ impl<const N: usize> Xhci<N> {
 
         Ok(())
     }
+    /// Maps a completed transfer to a result for the stateless xfer handle.
+    fn xfer_status(completion_code: u8) -> Result<()> {
+        if completion_code == TrbCompletionCode::Success as u8
+            || completion_code == TrbCompletionCode::ShortPacket as u8
+        {
+            Ok(())
+        } else if completion_code == TrbCompletionCode::Stall as u8 {
+            Err(Error::new(EPIPE))
+        } else {
+            Err(Error::new(EIO))
+        }
+    }
+    /// Read on an xfer handle: `buf` = 8 bytes sequence + data space. Returns
+    /// 8 + bytes transferred.
+    pub async fn on_xfer_read(&self, port_num: PortId, endp_num: EndpNum, buf: &mut [u8]) -> Result<usize> {
+        if buf.len() <= 8 {
+            return Err(Error::new(EINVAL));
+        }
+        let (head, data) = buf.split_at_mut(8);
+        let (completion_code, bytes, seq) = self.transfer_read_seq(port_num, endp_num, data).await?;
+        head.copy_from_slice(&seq.to_le_bytes());
+        Self::xfer_status(completion_code)?;
+        Ok(8 + bytes as usize)
+    }
+    pub async fn on_xfer_write(&self, port_num: PortId, endp_num: EndpNum, buf: &[u8]) -> Result<usize> {
+        let (completion_code, bytes) = self.transfer_write(port_num, endp_num, buf).await?;
+        Self::xfer_status(completion_code)?;
+        Ok(bytes as usize)
+    }
     async fn transfer_read(
         &self,
         port_num: PortId,
         endp_num: EndpNum,
         buf: &mut [u8],
     ) -> Result<(u8, u32)> {
+        let (cc, bytes, _seq) = self.transfer_read_seq(port_num, endp_num, buf).await?;
+        Ok((cc, bytes))
+    }
+    async fn transfer_read_seq(
+        &self,
+        port_num: PortId,
+        endp_num: EndpNum,
+        buf: &mut [u8],
+    ) -> Result<(u8, u32, u64)> {
         if buf.is_empty() {
             return Err(Error::new(EINVAL));
         }
         let len = buf.len();
         let dma_buffer = self.take_dma(port_num, endp_num, len)?;
 
-        let (completion_code, bytes_transferred, dma_buffer) = self
+        let (completion_code, bytes_transferred, dma_buffer, seq) = self
             .transfer(
                 port_num,
                 endp_num,
@@ -1459,7 +1509,7 @@ impl<const N: usize> Xhci<N> {
         let n = cmp::min(bytes_transferred as usize, len);
         buf[..n].copy_from_slice(&dma_buffer[..n]);
         self.put_dma(port_num, endp_num, dma_buffer);
-        Ok((completion_code, bytes_transferred))
+        Ok((completion_code, bytes_transferred, seq))
     }
     async fn transfer_write(
         &self,
@@ -1482,7 +1532,7 @@ impl<const N: usize> Xhci<N> {
             DmaSliceDbg(&dma_buffer)
         );
 
-        let (completion_code, bytes_transferred, dma_buffer) = self
+        let (completion_code, bytes_transferred, dma_buffer, _seq) = self
             .transfer(
                 port_num,
                 endp_num,
@@ -1514,7 +1564,7 @@ impl<const N: usize> Xhci<N> {
         // Bytes to transfer; the buffer may be larger (reused).
         len: usize,
         direction: PortReqDirection,
-    ) -> Result<(u8, u32, Option<Dma<[u8]>>)> {
+    ) -> Result<(u8, u32, Option<Dma<[u8]>>, u64)> {
         let mut port_state = self
             .port_states
             .get_mut(&port_num)
@@ -1573,6 +1623,9 @@ impl<const N: usize> Xhci<N> {
         let stream_id = 1u16;
 
         let mut bytes_left = len;
+        // Queue order on this endpoint's ring: assigned while the ring is
+        // locked (inside execute_transfer), when the last TRB is written.
+        let mut seq = 0u64;
         let mut trb_addr: u64 = buffer;
         // Leave room for the link TRB and one transfer still in flight
         // (+1: splitting at 64 KiB boundaries can add a TRB).
@@ -1644,6 +1697,12 @@ impl<const N: usize> Xhci<N> {
                     if bytes_left != 0 {
                         ControlFlow::Continue
                     } else {
+                        // Per endpoint, so a client sees consecutive numbers
+                        // for its endpoint (the ring lock is held here).
+                        let mut seqs = self.xfer_seq.lock().unwrap();
+                        let counter = seqs.entry((port_num, endp_num)).or_insert(0);
+                        *counter += 1;
+                        seq = *counter;
                         ControlFlow::Break
                     }
                 },
@@ -1656,7 +1715,7 @@ impl<const N: usize> Xhci<N> {
             .map(|_| (len as u32).saturating_sub(event.transfer_length()))
             .unwrap_or(0);
 
-        Ok((event.completion_code(), bytes_transferred, dma_buf))
+        Ok((event.completion_code(), bytes_transferred, dma_buf, seq))
     }
     pub async fn get_desc(&self, port_id: PortId, slot: u8) -> Result<DevDesc> {
         // Check the port, then release the `ports` lock before awaiting. It
@@ -2267,7 +2326,7 @@ impl<const N: usize> Xhci<N> {
     ) -> Result<Handle> {
         match handle_type.as_str() {
             "root" => self.open_handle_endpoint_root(port_num, endpoint_num, flags),
-            "ctl" | "data" => {
+            "ctl" | "data" | "xfer" => {
                 if flags & O_DIRECTORY != 0 && flags & O_STAT == 0 {
                     return Err(Error::new(EISDIR));
                 }
@@ -2295,6 +2354,7 @@ impl<const N: usize> Xhci<N> {
                 let st = match handle_type.as_str() {
                     "ctl" => EndpointHandleTy::Ctl,
                     "data" => EndpointHandleTy::Data,
+                    "xfer" => EndpointHandleTy::Xfer,
                     _ => return Err(Error::new(ENOENT)),
                 };
                 Ok(Handle::Endpoint(port_num, endpoint_num, st))
@@ -2555,6 +2615,17 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                 None => self.read_port_state(port_num, buf, offset),
             };
         }
+        let xfer_ep = match &*guard {
+            Handle::Endpoint(port_num, endp_num, EndpointHandleTy::Xfer) => {
+                Some((*port_num, *endp_num))
+            }
+            _ => None,
+        };
+        if let Some((port_num, endp_num)) = xfer_ep {
+            drop(guard);
+            _t.stage(crate::req_track::EXPECTED_WAIT);
+            return crate::stats::data_in(block_on(self.on_xfer_read(port_num, endp_num, buf)));
+        }
         if let Some((port_num, endp_num)) = data_ep {
             drop(guard);
             // Waiting for device data (HID reports, hub status, NIC RX) is
@@ -2591,6 +2662,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                 EndpointHandleTy::Ctl => self.on_read_endp_ctl(port_num, endp_num, buf),
                 EndpointHandleTy::Data => crate::stats::data_in(block_on(self.on_read_endp_data(port_num, endp_num, buf))),
                 EndpointHandleTy::Root(_) => Err(Error::new(EBADF)),
+                EndpointHandleTy::Xfer => Err(Error::new(EBADF)), // handled above
             },
             &mut Handle::PortState(port_num) => self.read_port_state(port_num, buf, offset),
             &mut Handle::PortReq(port_num, ref mut st) => {
@@ -2619,6 +2691,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
             Detach(PortId),
             Ctl(PortId, EndpNum),
             Data(PortId, EndpNum),
+            Xfer(PortId, EndpNum),
         }
         let op = match &*guard {
             Handle::ConfigureEndpoints(p) => Some(Op::Configure(*p)),
@@ -2626,10 +2699,17 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
             Handle::DetachDevice(p) => Some(Op::Detach(*p)),
             Handle::Endpoint(p, e, EndpointHandleTy::Ctl) => Some(Op::Ctl(*p, *e)),
             Handle::Endpoint(p, e, EndpointHandleTy::Data) => Some(Op::Data(*p, *e)),
+            Handle::Endpoint(p, e, EndpointHandleTy::Xfer) => Some(Op::Xfer(*p, *e)),
             _ => None,
         };
         if let Some(op) = op {
             drop(guard);
+            match &op {
+                Op::Attach(p) => _t.label(format!("attach port {p}")),
+                Op::Detach(p) => _t.label(format!("detach port {p}")),
+                Op::Configure(p) => _t.label(format!("configure endpoints port {p}")),
+                _ => {}
+            }
             return match op {
                 Op::Configure(port_num) => {
                     block_on(self.configure_endpoints(port_num, buf))?;
@@ -2646,6 +2726,9 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                 }
                 Op::Ctl(port_num, endp_num) => {
                     block_on(self.on_write_endp_ctl(port_num, endp_num, buf))
+                }
+                Op::Xfer(port_num, endp_num) => {
+                    crate::stats::data_out(block_on(self.on_xfer_write(port_num, endp_num, buf)))
                 }
                 Op::Data(port_num, endp_num) => {
                     crate::stats::data_out(block_on(self.on_write_endp_data(port_num, endp_num, buf)))
@@ -2681,6 +2764,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                     crate::stats::data_out(block_on(self.on_write_endp_data(port_num, endp_num, buf)))
                 }
                 EndpointHandleTy::Root(_) => return Err(Error::new(EBADF)),
+                EndpointHandleTy::Xfer => return Err(Error::new(EBADF)), // handled above
             },
             &mut Handle::PortReq(port_num, ref mut st) => {
                 let state = std::mem::replace(st, PortReqState::Tmp);
@@ -2984,7 +3068,7 @@ impl<const N: usize> Xhci<N> {
                     if direction == XhciEndpCtlDirection::NoData {
                         // Yield the result directly because no bytes have to be sent or received
                         // beforehand.
-                        let (completion_code, bytes_transferred, _) = self
+                        let (completion_code, bytes_transferred, _, _) = self
                             .transfer(port_num, endp_num, None, 0, PortReqDirection::DeviceToHost)
                             .await?;
                         if bytes_transferred > 0 {

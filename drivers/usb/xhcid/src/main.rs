@@ -46,6 +46,7 @@ pub mod driver_interface;
 mod dwc3;
 mod executor;
 mod req_track;
+mod spawner;
 mod stats;
 mod intel_quirks;
 mod usb;
@@ -128,6 +129,8 @@ fn run<const N: usize>(
     interrupt_method: InterruptMethod,
     pcid_handle: Option<PciFunctionHandle>,
 ) -> ! {
+    // While still single-threaded (see spawner.rs).
+    spawner::init();
     let scheme_name = format!("usb.{}", name);
     let socket = Arc::new(Socket::create().expect("xhcid: failed to create usb scheme"));
 
@@ -234,6 +237,10 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
 }
 
 fn main() {
+    // Driver-spawning helper (see spawner.rs); must run before anything else.
+    if std::env::args().nth(1).as_deref() == Some("--spawner") {
+        spawner::run_helper();
+    }
     // Platform controller started by hwd from the devicetree.
     if std::env::var_os(dt_interface::ENV_PATH).is_some() {
         common::init();

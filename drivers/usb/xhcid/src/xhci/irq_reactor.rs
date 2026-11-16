@@ -106,11 +106,28 @@ pub struct IrqReactor<const N: usize> {
     /// such completions so the waiter can pick them up when it arrives,
     /// instead of dropping them and leaving the transfer hung forever.
     early_events: std::collections::VecDeque<(Trb, std::time::Instant)>,
+    /// Diagnostics: the last transfer events seen and what became of them.
+    recent: [Option<EventRec>; RECENT_EVENTS],
+    recent_next: usize,
+    dump_seen: u64,
     // TODO: Since the IRQ reactor is the only part of this driver that gets event TRBs, perhaps
     // the event ring should be owned here?
 }
 
 pub type NewPendingTrb = State;
+
+const RECENT_EVENTS: usize = 16;
+
+/// One transfer event for the diagnostic dump.
+#[derive(Clone, Copy)]
+struct EventRec {
+    ms: u64,
+    slot: u8,
+    ep: u8,
+    ptr: Option<u64>,
+    code: u8,
+    fate: &'static str,
+}
 
 enum EventProcessResult {
     NoEvent,
@@ -130,6 +147,9 @@ impl<const N: usize> IrqReactor<N> {
             device_enumerator_sender,
             states: Vec::new(),
             early_events: std::collections::VecDeque::new(),
+            recent: [None; RECENT_EVENTS],
+            recent_next: 0,
+            dump_seen: 0,
         }
     }
     // TODO: Configure the amount of time wait when no more work can be done (for IRQ-less polling).
@@ -157,6 +177,7 @@ impl<const N: usize> IrqReactor<N> {
 
         'trb_loop: loop {
             self.pause();
+            self.dump_if_requested(event_trb_index);
 
             // Pick up newly registered waiters even when no new event arrives,
             // so one whose completion was already buffered isn't left waiting.
@@ -235,6 +256,7 @@ impl<const N: usize> IrqReactor<N> {
         let (mut wakeups, mut irqs, mut last_report) = (0u64, 0u64, std::time::Instant::now());
         loop {
             let event = event_queue.next_event().unwrap();
+            self.dump_if_requested(event_trb_index);
             if event.fd == timer_fd {
                 crate::stats::inc(&crate::stats::WAKE_TIMER);
                 let mut buf = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
@@ -473,8 +495,22 @@ impl<const N: usize> IrqReactor<N> {
         // belongs to no one and must not match a later transfer that reuses
         // the same ring slot after the ring wraps.
         let now = std::time::Instant::now();
-        self.early_events
-            .retain(|(_, at)| now.duration_since(*at) < std::time::Duration::from_secs(2));
+        let mut dropped: Vec<Trb> = Vec::new();
+        self.early_events.retain(|(trb, at)| {
+            let keep = now.duration_since(*at) < std::time::Duration::from_secs(2);
+            if !keep {
+                dropped.push(trb.clone());
+            }
+            keep
+        });
+        for trb in dropped {
+            crate::stats::inc(&crate::stats::EARLY_DROPPED);
+            warn!(
+                "xhcid: dropped an unclaimed transfer event after 2 s: slot {} ep {} ptr {:x?} cc {}",
+                trb.event_slot(), trb.endpoint_id(), trb.transfer_event_trb_pointer(), trb.completion_code()
+            );
+            self.note_event(&trb, "dropped (2 s retention)");
+        }
         for state in new {
             // A ring slot can only be in flight for one transfer at a time. An
             // older pending state on the same ring whose TRB range overlaps the
@@ -535,6 +571,7 @@ impl<const N: usize> IrqReactor<N> {
                 });
                 if let Some(i) = early {
                     let (event_trb, _) = self.early_events.remove(i).unwrap();
+                    self.note_event(&event_trb, "claimed from early_events");
                     let phys_ptr = event_trb.transfer_event_trb_pointer().unwrap();
                     let src_trb = self.hci.get_transfer_trb(phys_ptr, ring_id);
                     crate::stats::inc(&crate::stats::XFER_EARLY_CLAIMED);
@@ -549,6 +586,146 @@ impl<const N: usize> IrqReactor<N> {
             self.states.push(state);
         }
     }
+    /// Diagnostics: remember a transfer event and what became of it.
+    fn note_event(&mut self, trb: &Trb, fate: &'static str) {
+        self.recent[self.recent_next] = Some(EventRec {
+            ms: crate::stats::now_ns() / 1_000_000,
+            slot: trb.event_slot(),
+            ep: trb.endpoint_id(),
+            ptr: trb.transfer_event_trb_pointer(),
+            code: trb.completion_code(),
+            fate,
+        });
+        self.recent_next = (self.recent_next + 1) % RECENT_EVENTS;
+    }
+
+    /// Diagnostics: if the request watchdog found a stuck request, log the
+    /// controller, event ring, waiter and endpoint state at warn level.
+    /// Only reads (try_lock for the contended ones); one atomic load when idle.
+    fn dump_if_requested(&mut self, event_trb_index: usize) {
+        let Some(reasons) = crate::req_track::take_dump_requests(&mut self.dump_seen) else {
+            return;
+        };
+        warn!("xhcid DUMP: {} stuck request(s): {:?}", reasons.len(), reasons);
+        let now_ms = crate::stats::now_ns() / 1_000_000;
+        {
+            let usbsts = self.hci.op.lock().unwrap().usb_sts.read();
+            let (iman, erdp) = {
+                let run = self.hci.run.lock().unwrap();
+                (
+                    run.ints[0].iman.read(),
+                    (u64::from(run.ints[0].erdp_high.read()) << 32)
+                        | u64::from(run.ints[0].erdp_low.read()),
+                )
+            };
+            warn!(
+                "  USBSTS {:#x} IMAN {:#x} ERDP {:#x}; reactor: {} waiters, {} early events",
+                usbsts, iman, erdp, self.states.len(), self.early_events.len()
+            );
+        }
+        {
+            let ring = self.hci.primary_event_ring.lock().unwrap();
+            let len = ring.ring.trbs.len();
+            let prev = (event_trb_index + len - 1) % len;
+            for (name, i) in [("next", event_trb_index), ("prev", prev)] {
+                let t = &ring.ring.trbs[i];
+                warn!(
+                    "  event ring {} index {}/{}: {:08x} {:08x} {:08x} {:08x} type {} cc {} cycle {}{}",
+                    name, i, len,
+                    t.data_low.read(), t.data_high.read(), t.status.read(), t.control.read(),
+                    t.trb_type(), t.completion_code(), t.cycle() as u8,
+                    if name == "next" && t.completion_code() != TrbCompletionCode::Invalid as u8 {
+                        " PENDING (unprocessed event)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        for (i, state) in self.states.iter().enumerate() {
+            match state.kind {
+                StateKind::Transfer { first_phys_ptr, last_phys_ptr, ring_id } => {
+                    warn!(
+                        "  waiter {}: transfer TD {:#x}..{:#x} on {:?}",
+                        i, first_phys_ptr, last_phys_ptr, ring_id
+                    );
+                    self.dump_transfer_ring(ring_id);
+                }
+                StateKind::CommandCompletion { phys_ptr } => {
+                    warn!("  waiter {}: command completion for TRB {:#x}", i, phys_ptr)
+                }
+                StateKind::Other(t) => warn!("  waiter {}: misc event {:?}", i, t),
+            }
+        }
+        for (trb, at) in &self.early_events {
+            warn!(
+                "  early event: slot {} ep {} ptr {:x?} cc {} age {:?}",
+                trb.event_slot(), trb.endpoint_id(), trb.transfer_event_trb_pointer(),
+                trb.completion_code(), at.elapsed()
+            );
+        }
+        for k in 0..RECENT_EVENTS {
+            let idx = (self.recent_next + k) % RECENT_EVENTS;
+            if let Some(r) = self.recent[idx] {
+                warn!(
+                    "  recent transfer event {:>6} ms ago: slot {} ep {} ptr {:x?} cc {} -> {}",
+                    now_ms.saturating_sub(r.ms), r.slot, r.ep, r.ptr, r.code, r.fate
+                );
+            }
+        }
+    }
+
+    /// Diagnostics for one waiter's endpoint: context state, TR dequeue
+    /// pointer, our enqueue index and the TRBs around the dequeue pointer.
+    fn dump_transfer_ring(&self, ring_id: RingId) {
+        let Some((slot, dci)) = self.hci.port_states.get(&ring_id.port).and_then(|ps| {
+            let dci = ps.get_endp_desc(ring_id.endpoint_num)?.xhci_dci();
+            Some((ps.slot, dci))
+        }) else {
+            warn!("    no port/endpoint state for {:?}", ring_id);
+            return;
+        };
+        warn!("    {}", self.hci.dump_endpoint(ring_id.port, slot, dci));
+        let deq = match self.hci.dev_ctx.contexts.get(slot as usize) {
+            Some(ctx) => {
+                // The device context is a packed struct: no references into
+                // it. Copy the endpoint context out (it's DMA memory, read
+                // once for diagnostics).
+                let e = unsafe {
+                    core::ptr::read_unaligned(
+                        core::ptr::addr_of!(ctx.endpoints)
+                            .cast::<super::context::EndpointContext<N>>()
+                            .add(dci as usize - 1),
+                    )
+                };
+                ((u64::from(e.trh.read()) << 32) | u64::from(e.trl.read())) & !0xF
+            }
+            None => return,
+        };
+        let ac64 = self.hci.cap.ac64();
+        self.hci.with_ring(ring_id, |ring| {
+            warn!(
+                "    ring: enqueue index {} cycle {} ({} TRBs)",
+                ring.i, ring.cycle as u8, ring.trbs.len()
+            );
+            if let Some(idx) = ring.phys_addr_to_index(ac64, deq).filter(|&i| i < ring.trbs.len()) {
+                for k in 0..5 {
+                    let i = (idx + ring.trbs.len() + k - 1) % ring.trbs.len();
+                    let t = &ring.trbs[i];
+                    warn!(
+                        "    ring[{}]{}: {:08x} {:08x} {:08x} {:08x} type {} cycle {}",
+                        i,
+                        if i == idx { " <- dequeue" } else { "" },
+                        t.data_low.read(), t.data_high.read(), t.status.read(), t.control.read(),
+                        t.trb_type(), t.cycle() as u8
+                    );
+                }
+            } else {
+                warn!("    dequeue pointer {:#x} is not in the ring", deq);
+            }
+        });
+    }
+
     fn acknowledge(&mut self, trb: Trb) {
         //TODO: handle TRBs without an attached state
         if trb.trb_type() == TrbType::Transfer as u8 {
@@ -630,6 +807,7 @@ impl<const N: usize> IrqReactor<N> {
                                 if matches {
                                     let src_trb = self.hci.get_transfer_trb(phys_ptr, ring_id);
                                     // Give the source transfer TRB together with the event TRB, to the future.
+                                    self.note_event(&trb, "matched waiter");
                                     let state = self.states.remove(index);
                                     crate::stats::inc(&crate::stats::XFER_MATCHED_WAITING);
                                     state.finish(Some(NextEventTrb {
@@ -651,6 +829,7 @@ impl<const N: usize> IrqReactor<N> {
                                 // virtual function event rings when virtualization gets implemented), with
                                 // regular commands and transfers, and send the error TRB to all of them, or
                                 // possibly an error code wrapped in a Result.
+                                self.note_event(&trb, "no TRB pointer (isoch/overrun)");
                                 self.acknowledge_failed_transfer_trbs(trb);
                                 return;
                             }
@@ -689,6 +868,13 @@ impl<const N: usize> IrqReactor<N> {
                 warn!("Lost event TRB (early-event buffer full): {:X?}", dropped);
             }
             crate::stats::inc(&crate::stats::XFER_EARLY_BUFFERED);
+            crate::stats::inc(&crate::stats::UNMATCHED_TRANSFER_EVENTS);
+            warn!(
+                "xhcid: transfer event matched no waiter (kept as early event): slot {} ep {} ptr {:x?} cc {}; {} waiters",
+                trb.event_slot(), trb.endpoint_id(), trb.transfer_event_trb_pointer(),
+                trb.completion_code(), self.states.len()
+            );
+            self.note_event(&trb, "no waiter: buffered early");
             self.early_events.push_back((trb, std::time::Instant::now()));
             return;
         }

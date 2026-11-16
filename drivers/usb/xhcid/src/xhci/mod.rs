@@ -310,7 +310,7 @@ pub struct Xhci<const N: usize> {
     handles: CHashMap<usize, scheme::Handle>,
     next_handle: AtomicUsize,
     port_states: CHashMap<PortId, PortState<N>>,
-    drivers: CHashMap<PortId, Vec<process::Child>>,
+    drivers: CHashMap<PortId, Vec<crate::spawner::DriverProc>>,
     scheme_name: String,
 
     interrupt_method: InterruptMethod,
@@ -336,7 +336,10 @@ pub struct Xhci<const N: usize> {
     /// endpoint. A buffer is *taken out* of the map for the duration of a
     /// transfer and put back after it completed normally, so two requests can
     /// never share one. Dropped when the device is detached or reconfigured.
-    pub(crate) dma_pool: Mutex<std::collections::HashMap<(PortId, EndpNum), common::dma::Dma<[u8]>>>,
+    pub(crate) dma_pool: Mutex<std::collections::HashMap<(PortId, EndpNum), Vec<common::dma::Dma<[u8]>>>>,
+    /// Queue order of transfers per endpoint (see `transfer`): the last
+    /// sequence number handed out, starting at 1.
+    pub(crate) xfer_seq: Mutex<std::collections::HashMap<(PortId, EndpNum), u64>>,
     pub(crate) control_locks: Mutex<std::collections::HashMap<PortId, Arc<Mutex<()>>>>,
     /// Slots enabled by an attach that has not finished yet. If the attach
     /// future is dropped (enumerator timeout), the enumerator disables the
@@ -595,6 +598,7 @@ impl<const N: usize> Xhci<N> {
             device_enumerator_sender,
             device_enumerator_receiver,
             dma_pool: Mutex::new(std::collections::HashMap::new()),
+            xfer_seq: Mutex::new(std::collections::HashMap::new()),
             control_locks: Mutex::new(std::collections::HashMap::new()),
             attaching_slots: Mutex::new(std::collections::HashMap::new()),
         };
@@ -1597,28 +1601,26 @@ impl<const N: usize> Xhci<N> {
                 // reader + stick + NIC spawned within 100 ms). Every later
                 // attach then stalled behind it.
                 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+                crate::req_track::set_stage("spawn: waiting for SPAWN_LOCK");
                 let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let process = process::Command::new(&command)
-                    .args(
-                        args.into_iter()
-                            .map(|arg| {
-                                arg.replace("$SCHEME", &self.scheme_name)
-                                    .replace("$PORT", &format!("{}", port))
-                                    .replace("$IF_NUM", &format!("{}", ifdesc.number))
-                                    .replace("$IF_PROTO", &format!("{}", ifdesc.protocol))
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    // Not Stdio::null(): that opens /dev/null, which only
-                    // exists once the root filesystem is mounted; from the
-                    // initfs the spawn failed with ENODEV.
-                    .stdin(
-                        fs::File::open("/scheme/null")
-                            .map(process::Stdio::from)
-                            .unwrap_or_else(|_| process::Stdio::inherit()),
-                    )
-                    .spawn();
+                crate::req_track::set_stage("spawn: in Command::spawn");
+                let spawn_args: Vec<String> = args
+                    .iter()
+                    .map(|arg| {
+                        arg.replace("$SCHEME", &self.scheme_name)
+                            .replace("$PORT", &format!("{}", port))
+                            .replace("$IF_NUM", &format!("{}", ifdesc.number))
+                            .replace("$IF_PROTO", &format!("{}", ifdesc.protocol))
+                    })
+                    .collect();
+                // stdin is /scheme/null, not Stdio::null(): that opens
+                // /dev/null, which only exists once the root filesystem is
+                // mounted; from the initfs the spawn failed with ENODEV.
+                // (spawner::spawn does this; it forks in a helper process if
+                // /etc/xhcid-spawner exists.)
+                let process = crate::spawner::spawn(&command, &spawn_args);
                 drop(spawn_guard);
+                crate::req_track::set_stage("spawn: returned");
                 let process = match process {
                     Ok(p) => p,
                     Err(err) if !rootfs => {
@@ -1658,7 +1660,12 @@ impl<const N: usize> Xhci<N> {
     /// Diagnostics: an endpoint's device-context state and dequeue pointer,
     /// and its root port's PORTSC (link state, speed).
     pub fn dump_endpoint(&self, port_id: PortId, slot: u8, dci: u8) -> String {
-        let portsc = self.ports.lock().unwrap()[port_id.root_hub_port_index()].read();
+        // try_lock: the dump must never block on a lock the stuck code holds.
+        let portsc = self
+            .ports
+            .try_lock()
+            .map(|p| p[port_id.root_hub_port_index()].read())
+            .unwrap_or(0xDEAD_BEEF);
         let Some(ctx) = self.dev_ctx.contexts.get(slot as usize) else {
             return format!("no device context for slot {}", slot);
         };

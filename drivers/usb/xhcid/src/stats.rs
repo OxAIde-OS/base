@@ -19,6 +19,9 @@ counters!(
     // IRQ reactor.
     WAKE_IRQ, WAKE_TIMER, EVENTS, XFER_EVENTS,
     XFER_MATCHED_WAITING, XFER_EARLY_BUFFERED, XFER_EARLY_CLAIMED,
+    // Transfer events that matched no waiter (kept as early events), and early
+    // events dropped unclaimed by the 2 s retention.
+    UNMATCHED_TRANSFER_EVENTS, EARLY_DROPPED,
     // Completions that finished before the doorbell time was recorded.
     TIMING_SKIPPED,
 );
@@ -153,12 +156,13 @@ pub fn report() {
         }
     }
     log::info!(
-        "stats: requests xfer-in {} xfer-out {} nodata {} other-ctl {}; data reads {} ({} B) writes {} ({} B); json de {} ser {}; reactor wakes irq {} timer {}, events {} (transfer {}: matched waiting {}, buffered early {}, claimed early {}){} (timing skipped {})",
+        "stats: requests xfer-in {} xfer-out {} nodata {} other-ctl {}; data reads {} ({} B) writes {} ({} B); json de {} ser {}; reactor wakes irq {} timer {}, events {} (transfer {}: matched waiting {}, buffered early {}, claimed early {}; unmatched {}, early dropped {}){} (timing skipped {})",
         t(&REQ_XFER_IN), t(&REQ_XFER_OUT), t(&REQ_XFER_NODATA), t(&REQ_CTL_OTHER),
         t(&DATA_READS), t(&BYTES_IN), t(&DATA_WRITES), t(&BYTES_OUT),
         t(&JSON_DE), t(&JSON_SER),
         t(&WAKE_IRQ), t(&WAKE_TIMER), t(&EVENTS), t(&XFER_EVENTS),
         t(&XFER_MATCHED_WAITING), t(&XFER_EARLY_BUFFERED), t(&XFER_EARLY_CLAIMED),
+        t(&UNMATCHED_TRANSFER_EVENTS), t(&EARLY_DROPPED),
         timing,
         t(&TIMING_SKIPPED),
     );
