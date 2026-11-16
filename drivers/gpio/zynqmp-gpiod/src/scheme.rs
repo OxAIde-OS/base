@@ -166,11 +166,15 @@ impl SchemeSync for GpioScheme {
                 ref mut read_buf,
                 ref mut read_pos,
             } => {
-                // Populate buffer with fresh pin read if drained
-                if *read_pos >= read_buf.len() {
+                // One value per open: sample the pin on the first read, then
+                // EOF (refilling when drained made `cat` print forever).
+                if read_buf.is_empty() {
                     let val = self.gpio.read_pin(line).map_err(|_| Error::new(EIO))?;
                     *read_buf = format!("{}\n", if val { 1 } else { 0 }).into_bytes();
                     *read_pos = 0;
+                }
+                if *read_pos >= read_buf.len() {
+                    return Ok(0);
                 }
                 let count = core::cmp::min(buf.len(), read_buf.len() - *read_pos);
                 buf[..count].copy_from_slice(&read_buf[*read_pos..*read_pos + count]);
