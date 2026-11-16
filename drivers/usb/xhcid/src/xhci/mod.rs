@@ -314,8 +314,7 @@ pub struct Xhci<const N: usize> {
     scheme_name: String,
 
     interrupt_method: InterruptMethod,
-    /// None for a platform (devicetree) controller.
-    pcid_handle: Mutex<Option<PciFunctionHandle>>,
+    pcid_handle: Mutex<PciFunctionHandle>,
 
     irq_reactor: Mutex<Option<thread::JoinHandle<()>>>,
 
@@ -465,7 +464,7 @@ impl<const N: usize> Xhci<N> {
         scheme_name: String,
         address: usize,
         interrupt_method: InterruptMethod,
-        pcid_handle: Option<PciFunctionHandle>,
+        pcid_handle: PciFunctionHandle,
     ) -> Result<Self> {
         //Locate the capability registers from the mapped PCI Bar
         let cap = unsafe { &mut *(address as *mut CapabilityRegs) };

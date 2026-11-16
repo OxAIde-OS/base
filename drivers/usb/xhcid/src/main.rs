@@ -43,7 +43,6 @@ use crate::xhci::{InterruptMethod, Xhci};
 // mean anything.
 pub mod driver_interface;
 
-mod dwc3;
 mod executor;
 mod req_track;
 mod intel_quirks;
@@ -114,19 +113,6 @@ fn daemon_with_context_size<const N: usize>(
 
     log::info!("XHCI {}", pci_config.func.display());
 
-    run::<N>(daemon, name, address, irq_file, interrupt_method, Some(pcid_handle))
-}
-
-/// Everything after the controller's registers are mapped and its
-/// interrupt is known; shared by PCI and platform (devicetree) controllers.
-fn run<const N: usize>(
-    daemon: daemon::Daemon,
-    name: String,
-    address: usize,
-    irq_file: Option<InterruptVector>,
-    interrupt_method: InterruptMethod,
-    pcid_handle: Option<PciFunctionHandle>,
-) -> ! {
     let scheme_name = format!("usb.{}", name);
     let socket = Arc::new(Socket::create().expect("xhcid: failed to create usb scheme"));
 
@@ -198,46 +184,7 @@ fn serve_requests<const N: usize>(socket: Arc<Socket>, hci: &Xhci<N>) -> ! {
 /// blocking transfer, so this bounds concurrent outstanding transfers.
 const SCHEME_WORKERS: usize = 32;
 
-/// A controller described by the devicetree, started by hwd (hwd.toml):
-/// `generic-xhci`, or a Synopsys DWC3 core that is first put into host mode.
-fn platform_daemon(daemon: daemon::Daemon) -> ! {
-    let device = dt_interface::DtDevice::from_env().expect("xhcid: no HWD_DT_PATH");
-    let phys = device.regs.first().map(|r| r.0).unwrap_or(0);
-    let name = format!("platform-{phys:x}_xhci");
-    common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
-
-    let address = unsafe { device.map_reg(0) }.expect("xhcid: map registers") as usize;
-    if device.compatible.iter().any(|c| c == "snps,dwc3") {
-        unsafe { dwc3::init_host(address) };
-    }
-    // DWC3 lists host/peripheral/otg/wakeup interrupts; the first is the host's.
-    let (irq_file, interrupt_method) = if std::path::Path::new("/etc/xhcid-polling").exists() {
-        (None, InterruptMethod::Polling)
-    } else {
-        match device.open_irq(0) {
-            Ok(file) => (Some(InterruptVector::from_irq_file(file)), InterruptMethod::Intx),
-            Err(err) => {
-                log::warn!("xhcid: {err}; polling");
-                (None, InterruptMethod::Polling)
-            }
-        }
-    };
-    log::info!("XHCI {} at {:#x}", device.path, phys);
-
-    let cap = unsafe { &mut *(address as *mut xhci::CapabilityRegs) };
-    if cap.csz() {
-        run::<{ xhci::CONTEXT_64 }>(daemon, name, address, irq_file, interrupt_method, None)
-    } else {
-        run::<{ xhci::CONTEXT_32 }>(daemon, name, address, irq_file, interrupt_method, None)
-    }
-}
-
 fn main() {
-    // Platform controller started by hwd from the devicetree.
-    if std::env::var_os(dt_interface::ENV_PATH).is_some() {
-        common::init();
-        daemon::Daemon::new(platform_daemon);
-    }
     // `xhcid --pci 0000--00--14.0`: start by hand (not from pcid-spawner), for
     // testing a new build on a running system after stopping the old xhcid.
     let mut args = std::env::args().skip(1);
