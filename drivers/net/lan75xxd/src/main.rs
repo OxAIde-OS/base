@@ -6,8 +6,10 @@
 //! xhcid via drivers.toml as `lan75xxd <scheme> <port> <interface>`.
 //!
 //! Threads:
-//! * main: serves the `network.*` scheme for netstack; TX is a synchronous
-//!   bulk-out write.
+//! * main: serves the `network.*` scheme for netstack; TX queues the frame.
+//! * tx: packs queued frames into bulk-out transfers. Each USB transfer is
+//!   several round trips to xhcid, so netstack must not wait for it, and one
+//!   transfer should carry as many frames as are waiting.
 //! * rx: blocking bulk-in reads, splits aggregated frames into a queue, then
 //!   wakes main through a pipe.
 //! * link: polls the PHY once a second and reprograms the MAC on changes.
@@ -16,7 +18,7 @@ use std::collections::VecDeque;
 use std::io::{PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use std::{env, process, thread};
 
@@ -38,6 +40,7 @@ static TX_FRAMES: AtomicU64 = AtomicU64::new(0);
 static TX_ERRORS: AtomicU64 = AtomicU64::new(0);
 static TX_CALLS: AtomicU64 = AtomicU64::new(0);
 static TX_DROPPED: AtomicU64 = AtomicU64::new(0);
+static TX_TRANSFERS: AtomicU64 = AtomicU64::new(0);
 static MAIN_EVENTS: AtomicU64 = AtomicU64::new(0);
 static MAIN_EVENTS_RX: AtomicU64 = AtomicU64::new(0);
 static RX_DELIVERED: AtomicU64 = AtomicU64::new(0);
@@ -56,11 +59,20 @@ const RX_QUEUE_MAX: usize = 1024;
 /// Consecutive bulk-in failures before assuming the device is gone.
 const RX_MAX_FAILURES: u32 = 50;
 
+/// Frames waiting for the tx thread. Bounded like a NIC's ring: when full,
+/// new frames are dropped and TCP recovers.
+const TX_QUEUE_FRAMES: usize = 128;
+/// Bytes per bulk-out transfer (the LAN7500's TX FIFO is far larger).
+const TX_BATCH_BYTES: usize = 16 * 1024;
+
+struct TxQueue {
+    frames: Mutex<VecDeque<Vec<u8>>>,
+    ready: Condvar,
+}
+
 struct UsbEthernet {
     mac: [u8; 6],
-    bulk_out: XhciEndpHandle,
-    out_max_packet: usize,
-    tx_buf: Vec<u8>,
+    tx: Arc<TxQueue>,
     rx_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     link_up: Arc<AtomicBool>,
 }
@@ -91,24 +103,53 @@ impl NetworkAdapter for UsbEthernet {
             // No carrier: drop like a real NIC would.
             return Ok(buf.len());
         }
-        framing::build_tx(buf, &mut self.tx_buf);
-        if self.tx_buf.len() % self.out_max_packet == 0 {
-            // Would need a zero-length packet to end the transfer, which
-            // xhcid does not send; such frame sizes are rare (504, 1016).
-            log::debug!("tx of {} bytes is a multiple of the max packet", self.tx_buf.len());
+        let mut frames = self.tx.frames.lock().unwrap();
+        if frames.len() >= TX_QUEUE_FRAMES {
+            TX_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return Ok(buf.len());
         }
-        match self.bulk_out.transfer_write(&self.tx_buf) {
+        frames.push_back(buf.to_vec());
+        drop(frames);
+        self.tx.ready.notify_one();
+        Ok(buf.len())
+    }
+}
+
+fn tx_thread(mut bulk_out: XhciEndpHandle, out_max_packet: usize, tx: Arc<TxQueue>) {
+    let mut transfer = Vec::with_capacity(TX_BATCH_BYTES + 2048);
+    loop {
+        transfer.clear();
+        let mut count = 0u64;
+        {
+            let mut frames = tx.frames.lock().unwrap();
+            while frames.is_empty() {
+                frames = tx.ready.wait(frames).unwrap();
+            }
+            while let Some(frame) = frames.front() {
+                if count > 0 && transfer.len() + 8 + frame.len() > TX_BATCH_BYTES {
+                    break;
+                }
+                let frame = frames.pop_front().unwrap();
+                framing::append_tx(&frame, &mut transfer);
+                count += 1;
+            }
+        }
+        if transfer.len() % out_max_packet == 0 {
+            // Would need a zero-length packet to end the transfer, which
+            // xhcid does not send; the chip delimits frames by TX_CMD_A anyway.
+            log::debug!("tx of {} bytes is a multiple of the max packet", transfer.len());
+        }
+        match bulk_out.transfer_write(&transfer) {
             Ok(_) => {
-                TX_FRAMES.fetch_add(1, Ordering::Relaxed);
-                Ok(buf.len())
+                TX_FRAMES.fetch_add(count, Ordering::Relaxed);
+                TX_TRANSFERS.fetch_add(1, Ordering::Relaxed);
             }
             Err(err) => {
-                TX_ERRORS.fetch_add(1, Ordering::Relaxed);
-                log::warn!("tx failed: {}", err);
-                if let Err(err) = self.bulk_out.reset(false) {
-                    log::warn!("tx endpoint reset failed: {}", err);
+                TX_ERRORS.fetch_add(count, Ordering::Relaxed);
+                log::warn!("tx of {count} frames failed: {err}");
+                if let Err(err) = bulk_out.reset(false) {
+                    log::warn!("tx endpoint reset failed: {err}");
                 }
-                Err(Error::new(EIO))
             }
         }
     }
@@ -244,7 +285,7 @@ fn link_thread(dev: Lan75xx, link_up: Arc<AtomicBool>, initial: Option<device::L
         ticks += 1;
         if ticks % 30 == 0 {
             log::info!(
-                "stats: rx xfers {} bytes {} frames {} malformed {} bad-fcs {} errors {} delivered {}; tx calls {} dropped {} frames {} errors {}; main events {} (rx pipe {}) link {}",
+                "stats: rx xfers {} bytes {} frames {} malformed {} bad-fcs {} errors {} delivered {}; tx calls {} dropped {} frames {} in {} transfers, errors {}; main events {} (rx pipe {}) link {}",
                 RX_XFERS.load(Ordering::Relaxed),
                 RX_BYTES.load(Ordering::Relaxed),
                 RX_FRAMES.load(Ordering::Relaxed),
@@ -255,6 +296,7 @@ fn link_thread(dev: Lan75xx, link_up: Arc<AtomicBool>, initial: Option<device::L
                 TX_CALLS.load(Ordering::Relaxed),
                 TX_DROPPED.load(Ordering::Relaxed),
                 TX_FRAMES.load(Ordering::Relaxed),
+                TX_TRANSFERS.load(Ordering::Relaxed),
                 TX_ERRORS.load(Ordering::Relaxed),
                 MAIN_EVENTS.load(Ordering::Relaxed),
                 MAIN_EVENTS_RX.load(Ordering::Relaxed),
@@ -414,14 +456,17 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             .expect("lan75xxd: failed to spawn link thread");
     }
 
-    let adapter = UsbEthernet {
-        mac,
-        bulk_out,
-        out_max_packet: eps.out_max_packet,
-        tx_buf: Vec::with_capacity(2048),
-        rx_queue,
-        link_up,
-    };
+    let tx = Arc::new(TxQueue { frames: Mutex::new(VecDeque::new()), ready: Condvar::new() });
+    {
+        let tx = tx.clone();
+        let out_max_packet = eps.out_max_packet;
+        thread::Builder::new()
+            .name("lan75xxd-tx".into())
+            .spawn(move || tx_thread(bulk_out, out_max_packet, tx))
+            .expect("lan75xxd: failed to spawn tx thread");
+    }
+
+    let adapter = UsbEthernet { mac, tx, rx_queue, link_up };
     let mut scheme = NetworkScheme::new(move || adapter, daemon, format!("network.{name}"));
 
     user_data! {

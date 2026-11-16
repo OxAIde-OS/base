@@ -72,13 +72,15 @@ pub fn parse_rx(buf: &[u8], mut emit: impl FnMut(&[u8])) -> RxStats {
     stats
 }
 
-/// Build one bulk-out transfer for `frame`.
-pub fn build_tx(frame: &[u8], out: &mut Vec<u8>) {
-    out.clear();
+/// Append `frame` to a bulk-out transfer: its command words, the frame, then
+/// padding so the next frame's command words start 4-byte aligned. Several
+/// frames may share one transfer; the chip delimits them by TX_CMD_A.
+pub fn append_tx(frame: &[u8], out: &mut Vec<u8>) {
     let cmd_a = (frame.len() as u32 & TX_CMD_A_LEN_MASK) | TX_CMD_A_FCS;
     out.extend_from_slice(&cmd_a.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(frame);
+    out.resize(out.len().next_multiple_of(4), 0);
 }
 
 #[cfg(test)]
@@ -127,8 +129,18 @@ mod tests {
     #[test]
     fn tx_header() {
         let mut out = Vec::new();
-        build_tx(&[0xAA; 60], &mut out);
+        append_tx(&[0xAA; 60], &mut out);
         assert_eq!(&out[..4], &(60u32 | TX_CMD_A_FCS).to_le_bytes());
         assert_eq!(out.len(), 68);
+    }
+
+    #[test]
+    fn tx_two_frames_aligned() {
+        let mut out = Vec::new();
+        append_tx(&[0xAA; 61], &mut out);
+        assert_eq!(out.len(), 72);
+        append_tx(&[0xBB; 60], &mut out);
+        assert_eq!(&out[72..76], &(60u32 | TX_CMD_A_FCS).to_le_bytes());
+        assert_eq!(out.len(), 140);
     }
 }
