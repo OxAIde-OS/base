@@ -234,7 +234,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
         "failed to set write timeout"
     );
 
-    {
+    let discover_bytes: Vec<u8> = {
         let mut discover = Dhcp {
             op: 1,
             htype: 1,
@@ -291,10 +291,15 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
         if verbose {
             println!("DHCP: Sent Discover");
         }
-    }
+        discover_data.to_vec()
+    };
 
+    // Servers may take a few seconds (some probe the address first), and
+    // a DISCOVER can be lost: resend it every 3 s for up to 10 s.
     let start = time::Instant::now();
-    let total_timeout = Duration::from_secs(5);
+    let total_timeout = Duration::from_secs(10);
+    let resend_every = Duration::from_secs(3);
+    let mut last_send = time::Instant::now();
     let offer_packet;
 
     loop {
@@ -302,7 +307,13 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
         if elapsed >= total_timeout {
             return Err("timeout waiting for DHCP offer".to_string());
         }
-        let remaining = total_timeout - elapsed;
+        if last_send.elapsed() >= resend_every {
+            let _ = socket.send(&discover_bytes);
+            last_send = time::Instant::now();
+        }
+        let remaining = (total_timeout - elapsed)
+            .min(resend_every.saturating_sub(last_send.elapsed()))
+            .max(Duration::from_millis(100));
         try_fmt!(
             socket.set_read_timeout(Some(remaining)),
             "failed to set read timeout"
@@ -315,7 +326,8 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::TimedOut
                 {
-                    return Err("timeout waiting for DHCP offer".to_string());
+                    // Resend or give up at the top of the loop.
+                    continue;
                 }
                 return Err(format!("failed to receive offer: {err}"));
             }
@@ -425,7 +437,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
     }
 
     let start = time::Instant::now();
-    let total_timeout = Duration::from_secs(5);
+    let total_timeout = Duration::from_secs(10);
     let ack_packet;
 
     loop {
