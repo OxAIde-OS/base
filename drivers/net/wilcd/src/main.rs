@@ -259,7 +259,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     );
 
     // 6. Start firmware execution and verify it runs
-    if let Err(err) = fw::start_firmware(&mut sdhci, chip, Duration::from_secs(2)) {
+    if let Err(err) = fw::start_firmware(&mut sdhci, chip, Duration::from_secs(5)) {
         log::error!("wilcd: firmware startup failed: {err}");
         process::exit(1);
     }

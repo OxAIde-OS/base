@@ -1,5 +1,6 @@
 //! Firmware parser, loader, and execution for Microchip WILC wireless chips.
 
+use std::collections::BTreeSet;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -90,6 +91,87 @@ pub fn download_firmware(sdhci: &mut Sdhci, fw_bytes: &[u8]) -> Result<FwStats> 
         total_payload += sec.data.len();
     }
 
+    // 3. Verify download: read back sample words from each section across boundaries
+    for (i, sec) in sections.iter().enumerate() {
+        let nwords = sec.data.len() / 4;
+        if nwords == 0 {
+            continue;
+        }
+
+        let mut sample_words = BTreeSet::new();
+
+        // (a) Head words: first 4 words
+        for w in 0..4.min(nwords) {
+            sample_words.insert(w);
+        }
+
+        // (b) Middle words around mid-point
+        let mid = nwords / 2;
+        if mid >= 2 && mid + 2 < nwords {
+            for w in (mid - 2)..=(mid + 2) {
+                sample_words.insert(w);
+            }
+        }
+
+        // (c) Block boundaries: sample words across 512-byte block boundaries
+        let full_blocks = sec.data.len() / 512;
+        for b in 1..=full_blocks {
+            if b <= 4 || b % 16 == 0 || b + 2 >= full_blocks {
+                let w_boundary = b * 512 / 4;
+                if w_boundary > 0 && w_boundary < nwords {
+                    sample_words.insert(w_boundary - 1); // last word of block (b-1)
+                    sample_words.insert(w_boundary);     // first word of block b
+                }
+            }
+        }
+
+        // (d) Boundary between full blocks and tail remainder, plus mid-tail
+        let rem_bytes = sec.data.len() % 512;
+        if rem_bytes > 0 && full_blocks > 0 {
+            let tail_start_w = full_blocks * 512 / 4;
+            if tail_start_w < nwords {
+                sample_words.insert(tail_start_w); // first word of tail
+            }
+            let tail_mid_w = tail_start_w + (rem_bytes / 8);
+            if tail_mid_w < nwords {
+                sample_words.insert(tail_mid_w);   // middle of tail
+            }
+        }
+
+        // (e) Tail words: last 4 words of section
+        if nwords >= 4 {
+            for w in (nwords - 4)..nwords {
+                sample_words.insert(w);
+            }
+        }
+
+        // Verify all collected sample words
+        let sample_count = sample_words.len();
+        for &w in &sample_words {
+            let offset = w * 4;
+            let expected = u32::from_le_bytes(sec.data[offset..offset + 4].try_into().unwrap());
+            let actual = sdhci.wilc_read_reg(sec.addr + offset as u32)?;
+            if actual != expected {
+                log::error!(
+                    "wilcd: verification mismatch at section {} word {} (offset {:#010x}, addr {:#010x}): expected {expected:#010x}, got {actual:#010x}",
+                    i + 1,
+                    w,
+                    offset,
+                    sec.addr + offset as u32
+                );
+                return Err(Error::new(EIO));
+            }
+        }
+
+        log::info!(
+            "wilcd: section {}/{} verified (addr {:#010x}, {} sample words match across blocks and tail)",
+            i + 1,
+            sections.len(),
+            sec.addr,
+            sample_count
+        );
+    }
+
     let elapsed = start_time.elapsed();
     log::info!(
         "wilcd: firmware download complete: {total_payload} bytes in {} sections ({:?})",
@@ -116,32 +198,126 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
     sdhci.wilc_write_reg(WILC_GLB_RESET_0, reset_val)?;
     log::info!("wilcd: released Wi-Fi CPU reset; starting firmware execution");
 
-    // 3. Wait for firmware to signal ready
-    let irq_reg = chip.irq_reg();
-    let start = Instant::now();
-    loop {
-        let irq = sdhci.cmd52_read(1, irq_reg)?;
-        let sz_lo = sdhci.cmd52_read(1, WILC_SDIO_DATA_SZ_LO)?;
-        let sz_hi = sdhci.cmd52_read(1, WILC_SDIO_DATA_SZ_HI)?;
-        let data_sz = (sz_lo as u16) | ((sz_hi as u16) << 8);
+    // 3. Settle delay: allow the internal CPU and buses to initialize
+    thread::sleep(Duration::from_millis(10));
 
-        if irq != 0 || data_sz != 0 {
-            log::info!(
-                "wilcd: firmware signaled ready! IRQ flags {irq:#04x}, data size {data_sz} bytes ({:?} after start)",
-                start.elapsed()
-            );
+    // Verify CPU reset bit and Function 0 wakeup status
+    match sdhci.wilc_read_reg(WILC_GLB_RESET_0) {
+        Ok(v) => log::info!("wilcd: post-reset WILC_GLB_RESET_0 status: {v:#010x}"),
+        Err(e) => log::warn!("wilcd: reading post-reset WILC_GLB_RESET_0 failed: {e}"),
+    }
 
-            // Acknowledge/clear interrupt flags if present
-            if irq != 0 {
-                let _ = sdhci.cmd52_write(1, irq_reg, irq);
+    match sdhci.cmd52_read(0, WILC_SDIO_WAKEUP_REG) {
+        Ok(f0) => {
+            log::info!("wilcd: post-reset Function 0 wakeup reg 0xF0={f0:#04x}");
+            if (f0 & WILC_SDIO_WAKEUP_BIT) == 0 {
+                log::warn!("wilcd: wakeup bit cleared after reset; re-asserting...");
+                let _ = sdhci.cmd52_write(0, WILC_SDIO_WAKEUP_REG, f0 | WILC_SDIO_WAKEUP_BIT);
             }
-            return Ok(());
+        }
+        Err(err) => {
+            log::warn!("wilcd: post-reset 0xF0 read failed: {err}");
+        }
+    }
+
+    // 4. Polling loop with retry window
+    let irq_reg = chip.irq_reg();
+    let irq_mask = chip.irq_mask();
+    let start = Instant::now();
+    let mut poll_count: u32 = 0;
+    let mut last_log = Instant::now();
+    let mut last_periodic = Instant::now();
+
+    loop {
+        poll_count += 1;
+
+        // Poll Function 1 IRQ register (0xFE on WILC3000, 0xF7 on WILC1000)
+        let irq_res = sdhci.cmd52_read(1, irq_reg);
+
+        // Poll Function 0 data size registers (0xF2 low, 0xF3 high)
+        let sz_lo_res = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_LO);
+        let sz_hi_res = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_HI);
+
+        let mut read_failed = false;
+
+        let irq = match irq_res {
+            Ok(v) => v & irq_mask,
+            Err(err) => {
+                read_failed = true;
+                if last_log.elapsed() >= Duration::from_millis(500) {
+                    log::warn!(
+                        "wilcd: CMD52 read fn 1:{irq_reg:#04x} failed during startup polling: {err}"
+                    );
+                }
+                0
+            }
+        };
+
+        let sz_lo = match sz_lo_res {
+            Ok(v) => v,
+            Err(err) => {
+                read_failed = true;
+                if last_log.elapsed() >= Duration::from_millis(500) {
+                    log::warn!(
+                        "wilcd: CMD52 read fn 0:{WILC_SDIO_DATA_SZ_LO:#04x} failed during startup polling: {err}"
+                    );
+                }
+                0
+            }
+        };
+
+        let sz_hi = match sz_hi_res {
+            Ok(v) => v,
+            Err(err) => {
+                read_failed = true;
+                if last_log.elapsed() >= Duration::from_millis(500) {
+                    log::warn!(
+                        "wilcd: CMD52 read fn 0:{WILC_SDIO_DATA_SZ_HI:#04x} failed during startup polling: {err}"
+                    );
+                }
+                0
+            }
+        };
+
+        if read_failed {
+            if last_log.elapsed() >= Duration::from_millis(500) {
+                last_log = Instant::now();
+            }
+            sdhci.reset_and_abort(1);
+        } else {
+            let data_sz = (sz_lo as u16) | (((sz_hi & 0x7F) as u16) << 8);
+
+            if irq != 0 || data_sz != 0 {
+                log::info!(
+                    "wilcd: firmware signaled ready! IRQ flags {irq:#04x}, data size {data_sz} bytes ({:?} after start, {} polls)",
+                    start.elapsed(),
+                    poll_count
+                );
+
+                // Acknowledge/clear interrupt flags on Function 1 if present
+                if irq != 0 {
+                    if let Err(e) = sdhci.cmd52_write(1, irq_reg, irq) {
+                        log::warn!("wilcd: acknowledging IRQ flags {irq:#04x} failed: {e}");
+                    }
+                }
+                return Ok(());
+            }
+
+            if last_periodic.elapsed() >= Duration::from_secs(1) {
+                last_periodic = Instant::now();
+                log::info!(
+                    "wilcd: startup polling ({:?} elapsed, {} polls): IRQ={irq:#04x}, data_sz={data_sz}",
+                    start.elapsed(),
+                    poll_count
+                );
+            }
         }
 
         if start.elapsed() >= timeout {
             log::error!(
-                "wilcd: firmware start timed out after {:?} (IRQ reg {irq:#04x}, data size {data_sz})",
-                timeout
+                "wilcd: firmware start timed out after {:?} ({} polls)",
+                timeout,
+                poll_count
             );
             return Err(Error::new(ETIMEDOUT));
         }

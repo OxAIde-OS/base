@@ -427,7 +427,11 @@ impl Sdhci {
             status & (INT_CMD_COMPLETE | INT_ERROR) != 0
         });
         if r.is_err() || status & INT_ERROR != 0 {
-            log::debug!("sdhcid: CMD{} arg {:#x}: status {:#010x}", index, arg, status);
+            let state = self.r32(PRESENT_STATE);
+            log::warn!(
+                "sdhcid: CMD{} arg {arg:#010x} error: status={status:#010x}, state={state:#010x}",
+                index
+            );
             self.w32(INT_STATUS, 0xFFFF_FFFF);
             let _ = self.reset(RESET_CMD | RESET_DAT);
             return Err(Error::new(EIO));
@@ -807,12 +811,18 @@ impl Sdhci {
     /// CMD52 IO_RW_DIRECT read of one byte (R5: flags in 15:8, data in 7:0).
     pub fn cmd52_read(&self, function: u32, addr: u32) -> Result<u8> {
         let arg = (function & 7) << 28 | (addr & 0x1_FFFF) << 9;
-        let r = self.command(52, arg, Resp::R1, None)?[0];
+        let r = match self.command(52, arg, Resp::R1, None) {
+            Ok(resp) => resp[0],
+            Err(err) => {
+                log::warn!("sdhcid: CMD52 read fn {function}:{addr:#x} command failed: {err}");
+                return Err(err);
+            }
+        };
         let flags = (r >> 8) as u8;
         let data = r as u8;
         log::debug!("sdhcid: CMD52 read fn {function}:{addr:#x} (arg {arg:#010x}) -> data {data:#04x}, R5 flags {flags:#04x}");
         if r & 0xCB00 != 0 {
-            log::warn!("sdhcid: CMD52 {function}:{addr:#x} flags error {flags:#04x}");
+            log::warn!("sdhcid: CMD52 read fn {function}:{addr:#x} flags error {flags:#04x} (resp {r:#010x})");
             return Err(Error::new(EIO));
         }
         Ok(data)
@@ -822,12 +832,18 @@ impl Sdhci {
     /// CMD52 IO_RW_DIRECT write of one byte (R5: flags in 15:8, data in 7:0).
     pub fn cmd52_write(&self, function: u32, addr: u32, val: u8) -> Result<u8> {
         let arg = (1 << 31) | (function & 7) << 28 | (addr & 0x1_FFFF) << 9 | (val as u32);
-        let r = self.command(52, arg, Resp::R1, None)?[0];
+        let r = match self.command(52, arg, Resp::R1, None) {
+            Ok(resp) => resp[0],
+            Err(err) => {
+                log::warn!("sdhcid: CMD52 write fn {function}:{addr:#x} val {val:#04x} command failed: {err}");
+                return Err(err);
+            }
+        };
         let flags = (r >> 8) as u8;
         let data = r as u8;
         log::debug!("sdhcid: CMD52 write fn {function}:{addr:#x} val {val:#04x} (arg {arg:#010x}) -> flags {flags:#04x}");
         if r & 0xCB00 != 0 {
-            log::warn!("sdhcid: CMD52 write {function}:{addr:#x} flags error {flags:#04x}");
+            log::warn!("sdhcid: CMD52 write fn {function}:{addr:#x} val {val:#04x} flags error {flags:#04x} (resp {r:#010x})");
             return Err(Error::new(EIO));
         }
         Ok(data)
@@ -1268,6 +1284,15 @@ impl Sdhci {
             thread::sleep(Duration::from_millis(5));
         }
 
+        // Enable SDIO card interrupts: CCCR 0x04 (Master Interrupt Enable + Function 1)
+        let ien = this.cmd52_read(0, 0x04).unwrap_or(0);
+        if let Err(e) = this.cmd52_write(0, 0x04, ien | 0x03) {
+            log::warn!("sdhcid: failed to enable SDIO card interrupts (CCCR 0x04): {e}");
+        } else {
+            let ien_after = this.cmd52_read(0, 0x04).unwrap_or(0);
+            log::info!("sdhcid: SDIO card interrupts enabled: CCCR 0x04 {ien:#04x} -> {ien_after:#04x}");
+        }
+
         // 4-bit bus mode: CCCR 0x07 bits [1:0] = 0b10
         let bus_ctrl = this.cmd52_read(0, 0x07)?;
         this.cmd52_write(0, 0x07, (bus_ctrl & !0x03) | 0x02)?;
@@ -1358,15 +1383,96 @@ impl Sdhci {
 
     #[allow(dead_code)]
     /// Write contiguous data block to WILC internal memory.
+    /// Handles full 512-byte blocks via CMD53 block mode, and cleanly programs the
+    /// CSA address pointer for any non-block remainder tail (total % 512 != 0).
     pub fn wilc_write_block(&mut self, addr: u32, data: &[u8]) -> Result<()> {
-        let mut done = 0;
         let total = data.len();
-        while done < total {
-            let chunk_sz = (total - done).min(4096);
-            self.wilc_set_csa_address(addr + done as u32)?;
-            self.cmd53_write(0, 0x10F, true, &data[done..done + chunk_sz])?;
-            done += chunk_sz;
+        if total == 0 {
+            return Ok(());
         }
+
+        let mut scratch = data.to_vec();
+        let full_blocks = total / BLOCK;
+        let mut block_idx = 0;
+
+        // 1. Transfer full 512-byte blocks (in chunks of up to 8 blocks = 4096 bytes)
+        while block_idx < full_blocks {
+            let blocks_left = full_blocks - block_idx;
+            let num_blocks = blocks_left.min(8);
+            let chunk_bytes = num_blocks * BLOCK;
+            let chunk_addr = addr + (block_idx * BLOCK) as u32;
+
+            self.wilc_set_csa_address(chunk_addr)?;
+
+            let start = block_idx * BLOCK;
+            let end = start + chunk_bytes;
+            self.cmd53_transfer_blocks(0, 0x10F, true, &mut scratch[start..end], num_blocks, false)?;
+
+            block_idx += num_blocks;
+        }
+
+        // 2. Transfer remainder bytes (tail: total % 512 != 0)
+        let rem_start = full_blocks * BLOCK;
+        let rem_bytes = total - rem_start;
+        if rem_bytes > 0 {
+            let tail_addr = addr + rem_start as u32;
+            let tail_data = &scratch[rem_start..total];
+            let mut tail_buf = tail_data.to_vec();
+
+            // Explicitly set the CSA address for the tail!
+            self.wilc_set_csa_address(tail_addr)?;
+
+            let byte_mode_ok = match self.cmd53_transfer_bytes(0, 0x10F, true, &mut tail_buf, false) {
+                Ok(()) if rem_bytes >= 4 => {
+                    let head_word = self.wilc_read_reg(tail_addr)?;
+                    let exp_head = u32::from_le_bytes(tail_data[0..4].try_into().unwrap());
+
+                    let last_w_idx = (rem_bytes / 4) - 1;
+                    let last_w_addr = tail_addr + (last_w_idx * 4) as u32;
+                    let tail_word = self.wilc_read_reg(last_w_addr)?;
+                    let exp_tail = u32::from_le_bytes(tail_data[last_w_idx * 4..last_w_idx * 4 + 4].try_into().unwrap());
+
+                    if head_word == exp_head && tail_word == exp_tail {
+                        log::info!(
+                            "sdhcid: tail of {rem_bytes} bytes at {tail_addr:#010x} written and verified via CMD53 byte mode"
+                        );
+                        true
+                    } else {
+                        log::warn!(
+                            "sdhcid: CMD53 byte mode tail write to {tail_addr:#010x} verification failed (head: exp {exp_head:#010x} got {head_word:#010x}, tail: exp {exp_tail:#010x} got {tail_word:#010x}); falling back to word writes"
+                        );
+                        false
+                    }
+                }
+                Ok(()) => false,
+                Err(err) => {
+                    log::warn!(
+                        "sdhcid: CMD53 byte mode transfer of {rem_bytes} bytes to {tail_addr:#010x} failed: {err}; falling back to word writes"
+                    );
+                    false
+                }
+            };
+
+            if !byte_mode_ok {
+                // Fallback: write the remainder 32-bit word by word using wilc_write_reg
+                let words = rem_bytes / 4;
+                for w in 0..words {
+                    let w_offset = w * 4;
+                    let val = u32::from_le_bytes(tail_data[w_offset..w_offset + 4].try_into().unwrap());
+                    self.wilc_write_reg(tail_addr + w_offset as u32, val)?;
+                }
+                let byte_rem = rem_bytes % 4;
+                if byte_rem > 0 {
+                    let b_offset = words * 4;
+                    for b in 0..byte_rem {
+                        self.wilc_set_csa_address(tail_addr + (b_offset + b) as u32)?;
+                        self.cmd52_write(0, 0x10F, tail_data[b_offset + b])?;
+                    }
+                }
+                log::info!("sdhcid: tail of {rem_bytes} bytes at {tail_addr:#010x} written via word fallback");
+            }
+        }
+
         Ok(())
     }
 
