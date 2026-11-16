@@ -1,0 +1,4 @@
+[[drivers]]
+name = "PL061 GPIO keys"
+compatible = ["arm,pl061"]
+command = ["pl061d"]

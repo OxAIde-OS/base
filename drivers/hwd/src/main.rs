@@ -55,5 +55,25 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 }
 
 fn main() {
+    // `hwd --spawn` (init.d, once the root filesystem is mounted): start the
+    // drivers of the root filesystem's hwd.d files for devicetree nodes.
+    if std::env::args().nth(1).as_deref() == Some("--spawn") {
+        common::setup_logging(
+            "misc",
+            "hwd",
+            "hwd-spawn",
+            common::output_level(),
+            common::file_level(),
+        );
+        let Ok(dtb) = dt_interface::read_dtb() else {
+            // No devicetree (ACPI/BIOS machine): nothing to do.
+            process::exit(0);
+        };
+        if let Err(err) = DeviceTreeBackend::spawn_drivers(&dtb, false) {
+            log::error!("hwd --spawn: {}", err);
+            process::exit(1);
+        }
+        process::exit(0);
+    }
     daemon::Daemon::new(daemon);
 }

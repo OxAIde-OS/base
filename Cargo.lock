@@ -976,6 +976,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dt-interface"
+version = "0.1.0"
+dependencies = [
+ "common",
+]
+
+[[package]]
 name = "e1000d"
 version = "0.1.0"
 dependencies = [
@@ -1548,12 +1555,16 @@ version = "0.1.0"
 dependencies = [
  "amlserde",
  "common",
+ "config",
  "daemon",
+ "dt-interface",
  "fdt",
  "libredox 0.2.0",
  "log",
  "redox_syscall 0.9.5",
  "ron",
+ "serde",
+ "toml",
 ]
 
 [[package]]
@@ -2271,6 +2282,16 @@ dependencies = [
  "atomic-waker",
  "fastrand",
  "futures-io",
+]
+
+[[package]]
+name = "pl061d"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "dt-interface",
+ "log",
 ]
 
 [[package]]

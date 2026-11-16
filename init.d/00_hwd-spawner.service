@@ -1,0 +1,7 @@
+[unit]
+description = "Devicetree driver spawner (root filesystem hwd.d)"
+
+[service]
+cmd = "/scheme/initfs/bin/hwd"
+args = ["--spawn"]
+type = "oneshot"

@@ -25,6 +25,8 @@ members = [
 
     "drivers/acpid",
     "drivers/hwd",
+    "drivers/dt-interface",
+    "drivers/gpio/pl061d",
     "drivers/pcid",
     "drivers/pcid-spawner",
     "drivers/pciprobe",

@@ -41,6 +41,8 @@ endif
 
 ifeq ($(TARGET),aarch64-unknown-redox)
 	INITFS_BINS += bcm2835-sdhcid
+	# devicetree platform drivers (started by hwd from hwd.d/*.toml)
+	DRIVERS_BINS += pl061d
 endif
 
 # i915d links drivers/graphics/lkpi/out/liblkpi.a, built for x86_64 by
@@ -159,6 +161,12 @@ install-base: base $(SYSROOT)/bin/redoxfs
 		cp -v "$$conf" "$(DESTDIR)/usr/lib/pcid.d/$$driver.toml"; \
 	done
 	@cp -v "$(SRC_DIR)/drivers/usb/xhcid/drivers.toml" "$(DESTDIR)/usr/lib/xhcid.d/"
+# hwd.d: devicetree compatible -> driver, for the drivers built for this target
+	@mkdir -pv "$(DESTDIR)/usr/lib/hwd.d/"
+	@find "$(SRC_DIR)/drivers" -maxdepth 3 -type f -name 'hwd.toml' | while read -r conf; do \
+		driver=$$(basename "$$(dirname "$$conf")"); \
+		case " $(DRIVERS_BINS) " in *" $$driver "*) cp -v "$$conf" "$(DESTDIR)/usr/lib/hwd.d/$$driver.toml";; esac; \
+	done
 
 	rm -rf "$(BUILD_DIR)/initfs"
 # Distribute initfs binaries

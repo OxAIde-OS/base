@@ -1,0 +1,12 @@
+[package]
+name = "dt-interface"
+description = "Devicetree parsing for platform drivers, and how hwd hands a device to its driver"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+common = { path = "../common" }
+
+[lints]
+workspace = true

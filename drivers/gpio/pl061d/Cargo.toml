@@ -1,0 +1,16 @@
+[package]
+name = "pl061d"
+description = "ARM PrimeCell PL061 GPIO: gpio-keys (power button) on devicetree platforms"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+log.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+dt-interface = { path = "../../dt-interface" }
+
+[lints]
+workspace = true
