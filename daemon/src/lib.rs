@@ -75,6 +75,14 @@ impl Daemon {
         self.write_pipe.write_all(&[0]).unwrap();
     }
 
+    /// Extract the raw file descriptor of the notify pipe, transferring ownership
+    /// without sending the readiness notification or closing the pipe.
+    pub fn into_raw_fd(self) -> RawFd {
+        let fd = self.write_pipe.as_raw_fd();
+        std::mem::forget(self);
+        fd
+    }
+
     /// Executes `Command` as a child process.
     // FIXME remove once the service spawning of hwd and pcid-spawner is moved to init
     #[deprecated]

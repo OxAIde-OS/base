@@ -465,7 +465,7 @@ impl Sdhci {
     /// identification up to 4-bit transfer mode.
     /// Reset the controller, power the bus and run the 400 kHz
     /// identification clock: everything before the first card command.
-    fn controller(base: *mut u8, dt_clock: Option<u32>, irq: Option<IrqWait>) -> Result<Self> {
+    pub fn controller(base: *mut u8, dt_clock: Option<u32>, irq: Option<IrqWait>) -> Result<Self> {
         let signals = if irq.is_some() { INT_SIGNALS } else { 0 };
         let mut this = Self { irq: irq.map(RefCell::new), base, base_clock: 0, version: 0, rca: 0, high_capacity: false, blocks: 0, dma: None };
         this.reset(RESET_ALL)?;
@@ -555,6 +555,12 @@ impl Sdhci {
             this.blocks * BLOCK as u64 / (1024 * 1024)
         );
 
+        this.setup_dma(caps);
+
+        Ok(this)
+    }
+
+    fn setup_dma(&mut self, caps: u32) {
         let dma_mode = if std::env::var("SDHCI_PIO").is_ok() || std::env::var("SDHCI_NO_DMA").is_ok() {
             log::info!("sdhcid: DMA disabled by environment (SDHCI_PIO/SDHCI_NO_DMA); using PIO fallback");
             None
@@ -567,10 +573,10 @@ impl Sdhci {
             Some(DmaMode::Adma32)
         };
 
-        this.dma = match dma_mode {
+        self.dma = match dma_mode {
             Some(mode) => match AdmaState::new(mode) {
                 Ok(dma_state) => {
-                    this.set_dma_select(mode);
+                    self.set_dma_select(mode);
                     log::info!("sdhcid: using {} for transfers", mode.name());
                     Some(dma_state)
                 }
@@ -581,8 +587,6 @@ impl Sdhci {
             },
             None => None,
         };
-
-        Ok(this)
     }
 
     fn card_address(&self, block: u64) -> u32 {
@@ -794,7 +798,7 @@ impl Sdhci {
     }
 
     /// CMD52 IO_RW_DIRECT read of one byte (R5: flags in 15:8, data in 7:0).
-    fn cmd52_read(&self, function: u32, addr: u32) -> Result<u8> {
+    pub fn cmd52_read(&self, function: u32, addr: u32) -> Result<u8> {
         let arg = (function & 7) << 28 | (addr & 0x1_FFFF) << 9;
         let r = self.command(52, arg, Resp::R1, None)?[0];
         if r & 0xCB00 != 0 {
@@ -802,6 +806,391 @@ impl Sdhci {
             return Err(Error::new(EIO));
         }
         Ok(r as u8)
+    }
+
+    #[allow(dead_code)]
+    /// CMD52 IO_RW_DIRECT write of one byte (R5: flags in 15:8, data in 7:0).
+    pub fn cmd52_write(&self, function: u32, addr: u32, val: u8) -> Result<u8> {
+        let arg = (1 << 31) | (function & 7) << 28 | (addr & 0x1_FFFF) << 9 | (val as u32);
+        let r = self.command(52, arg, Resp::R1, None)?[0];
+        if r & 0xCB00 != 0 {
+            log::warn!("sdhcid: CMD52 write {function}:{addr:#x} flags {:#04x}", (r >> 8) & 0xFF);
+            return Err(Error::new(EIO));
+        }
+        Ok(r as u8)
+    }
+
+    /// Wait for buffer read/write ready status.
+    fn wait_buffer(&mut self, read: bool) -> Result<()> {
+        let ready = if read { INT_BUF_READ_READY } else { INT_BUF_WRITE_READY };
+        let mut status = 0;
+        self.wait_irq("buffer ready", 1000, |s| {
+            status = s.r32(INT_STATUS);
+            status & (ready | INT_ERROR) != 0
+        })?;
+        if status & INT_ERROR != 0 {
+            log::warn!("sdhcid: buffer ready error: status {:#010x}", status);
+            self.w32(INT_STATUS, 0xFFFF_FFFF);
+            let _ = self.reset(RESET_CMD | RESET_DAT);
+            return Err(Error::new(EIO));
+        }
+        self.w32(INT_STATUS, ready);
+        Ok(())
+    }
+
+    /// Single byte-mode CMD53 transfer (up to 512 bytes).
+    fn cmd53_transfer_bytes(
+        &mut self,
+        function: u32,
+        addr: u32,
+        inc: bool,
+        buf: &mut [u8],
+        read: bool,
+    ) -> Result<()> {
+        let count = buf.len();
+        assert!(count > 0 && count <= 512);
+
+        let byte_count_arg = if count == 512 { 0 } else { count as u32 };
+        let mut arg = (function & 7) << 28 | (addr & 0x1_FFFF) << 9 | (byte_count_arg & 0x1FF);
+        if !read {
+            arg |= 1 << 31;
+        }
+        if inc {
+            arg |= 1 << 26;
+        }
+
+        self.w16(BLOCK_SIZE, count as u16);
+        self.w16(BLOCK_COUNT, 1);
+
+        let mode = if read { XFER_READ } else { 0 };
+        self.command(53, arg, Resp::R1, Some(mode))?;
+
+        self.wait_buffer(read)?;
+        let words = (count + 3) / 4;
+        if read {
+            for i in 0..words {
+                let w = self.r32(BUFFER);
+                let bytes = w.to_le_bytes();
+                let start = i * 4;
+                let end = (start + 4).min(count);
+                buf[start..end].copy_from_slice(&bytes[..end - start]);
+            }
+        } else {
+            for i in 0..words {
+                let start = i * 4;
+                let end = (start + 4).min(count);
+                let mut b = [0u8; 4];
+                b[..end - start].copy_from_slice(&buf[start..end]);
+                self.w32(BUFFER, u32::from_le_bytes(b));
+            }
+        }
+
+        self.wait_xfer_complete()?;
+        Ok(())
+    }
+
+    /// Block-mode CMD53 transfer (in 512-byte blocks, using ADMA2 or PIO fallback).
+    fn cmd53_transfer_blocks(
+        &mut self,
+        function: u32,
+        addr: u32,
+        inc: bool,
+        buf: &mut [u8],
+        num_blocks: usize,
+        read: bool,
+    ) -> Result<()> {
+        let bytes = num_blocks * BLOCK;
+        assert!(num_blocks > 0 && num_blocks <= 511);
+        assert!(buf.len() >= bytes);
+
+        let mut arg = (1 << 27) /* block mode */
+            | (function & 7) << 28
+            | (addr & 0x1_FFFF) << 9
+            | (num_blocks as u32 & 0x1FF);
+        if !read {
+            arg |= 1 << 31;
+        }
+        if inc {
+            arg |= 1 << 26;
+        }
+
+        if self.dma.is_some() {
+            if !read {
+                let dma_buf_ptr = self.dma.as_mut().unwrap().buf.as_mut_ptr() as *mut u8;
+                unsafe {
+                    ptr::copy_nonoverlapping(buf.as_ptr(), dma_buf_ptr, bytes);
+                }
+            }
+            let data_phys = self.dma.as_ref().unwrap().buf.physical();
+            let desc_len = if bytes == 65536 { 0 } else { bytes as u16 };
+            let attr = ADMA2_VALID | ADMA2_END | ADMA2_ACT_TRAN;
+
+            let (desc_phys, dma_mode) = {
+                let dma = self.dma.as_mut().unwrap();
+                let desc_phys = match dma.mode {
+                    DmaMode::Adma32 => {
+                        let desc = &mut dma.desc32.as_mut().unwrap()[0];
+                        desc.set(attr, desc_len, data_phys as u32);
+                        dma.desc32.as_ref().unwrap().physical()
+                    }
+                    DmaMode::Adma64 => {
+                        let desc = &mut dma.desc64.as_mut().unwrap()[0];
+                        desc.set(attr, desc_len, data_phys as u64);
+                        dma.desc64.as_ref().unwrap().physical()
+                    }
+                };
+                (desc_phys, dma.mode)
+            };
+
+            dma_wmb();
+            wmb();
+
+            self.w32(ADMA_SYS_ADDR, (desc_phys & 0xFFFF_FFFF) as u32);
+            if dma_mode == DmaMode::Adma64 {
+                self.w32(ADMA_SYS_ADDR_HI, ((desc_phys >> 32) & 0xFFFF_FFFF) as u32);
+            }
+
+            self.w16(BLOCK_SIZE, BLOCK as u16);
+            self.w16(BLOCK_COUNT, num_blocks as u16);
+
+            let mut mode = XFER_DMA_EN | XFER_BLOCK_COUNT_EN;
+            if read {
+                mode |= XFER_READ;
+            }
+            if num_blocks > 1 {
+                mode |= XFER_MULTI;
+            }
+
+            self.command(53, arg, Resp::R1, Some(mode))?;
+            self.wait_xfer_complete()?;
+
+            dma_rmb();
+
+            if read {
+                let dma_buf_ptr = self.dma.as_ref().unwrap().buf.as_ptr() as *const u8;
+                unsafe {
+                    ptr::copy_nonoverlapping(dma_buf_ptr, buf.as_mut_ptr(), bytes);
+                }
+            }
+            return Ok(());
+        }
+
+        // PIO path fallback
+        self.w16(BLOCK_SIZE, BLOCK as u16);
+        self.w16(BLOCK_COUNT, num_blocks as u16);
+
+        let mut mode = XFER_BLOCK_COUNT_EN;
+        if read {
+            mode |= XFER_READ;
+        }
+        if num_blocks > 1 {
+            mode |= XFER_MULTI;
+        }
+
+        self.command(53, arg, Resp::R1, Some(mode))?;
+
+        let words_per_block = BLOCK / 4;
+        let mut word_idx = 0;
+        let buf_words = buf.as_mut_ptr() as *mut u32;
+        for _ in 0..num_blocks {
+            self.wait_buffer(read)?;
+            for _ in 0..words_per_block {
+                unsafe {
+                    if read {
+                        ptr::write_unaligned(buf_words.add(word_idx), self.r32(BUFFER));
+                    } else {
+                        self.w32(BUFFER, ptr::read_unaligned(buf_words.add(word_idx)));
+                    }
+                    word_idx += 1;
+                }
+            }
+        }
+
+        self.wait_xfer_complete()?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    /// CMD53 IO_RW_EXTENDED read of arbitrary length (block + byte mode).
+    pub fn cmd53_read(&mut self, function: u32, addr: u32, inc: bool, buf: &mut [u8]) -> Result<()> {
+        let total = buf.len();
+        if total == 0 {
+            return Ok(());
+        }
+
+        let block_size = BLOCK;
+        let mut offset = 0;
+
+        while offset + block_size <= total {
+            let chunk_bytes = ((total - offset) / block_size * block_size).min(MAX_BLOCKS * block_size);
+            let num_blocks = chunk_bytes / block_size;
+            let dest_buf = &mut buf[offset..offset + chunk_bytes];
+
+            self.cmd53_transfer_blocks(function, addr, inc, dest_buf, num_blocks, true)?;
+            offset += chunk_bytes;
+        }
+
+        let rem = total - offset;
+        if rem > 0 {
+            let dest_buf = &mut buf[offset..total];
+            self.cmd53_transfer_bytes(function, addr, inc, dest_buf, true)?;
+        }
+
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    /// CMD53 IO_RW_EXTENDED write of arbitrary length (block + byte mode).
+    pub fn cmd53_write(&mut self, function: u32, addr: u32, inc: bool, buf: &[u8]) -> Result<()> {
+        let total = buf.len();
+        if total == 0 {
+            return Ok(());
+        }
+
+        let mut scratch = buf.to_vec();
+        let block_size = BLOCK;
+        let mut offset = 0;
+
+        while offset + block_size <= total {
+            let chunk_bytes = ((total - offset) / block_size * block_size).min(MAX_BLOCKS * block_size);
+            let num_blocks = chunk_bytes / block_size;
+            let src_buf = &mut scratch[offset..offset + chunk_bytes];
+
+            self.cmd53_transfer_blocks(function, addr, inc, src_buf, num_blocks, false)?;
+            offset += chunk_bytes;
+        }
+
+        let rem = total - offset;
+        if rem > 0 {
+            let src_buf = &mut scratch[offset..total];
+            self.cmd53_transfer_bytes(function, addr, inc, src_buf, false)?;
+        }
+
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    /// Initialize controller and SDIO card up to transfer state, 4-bit bus,
+    /// 512-byte blocks, and negotiated DMA.
+    pub fn init_sdio(base: *mut u8, dt_clock: Option<u32>, irq: Option<IrqWait>) -> Result<Self> {
+        let mut this = Self::controller(base, dt_clock, irq)?;
+        let caps = this.r32(CAPABILITIES);
+
+        // I/O reset (CCCR 0x06 RES): the card may already be initialised and
+        // selected (sdhcid's probe_sdio ran CMD5/CMD3/CMD7 before handing over),
+        // and CMD0 does not reset an SDIO card's I/O part. The card may not
+        // answer the write that resets it, so the result is ignored.
+        let _ = this.cmd52_write(0, 0x06, 0x08);
+        thread::sleep(Duration::from_millis(10));
+
+        // CMD0: reset card
+        let _ = this.command(0, 0, Resp::None, None);
+
+        // CMD5: query OCR (arg = 0)
+        let ocr = this.command(5, 0, Resp::R3, None)?[0];
+        let functions = ((ocr >> 28) & 0x7) as u8;
+        let start = Instant::now();
+        loop {
+            let r = this.command(5, ocr & 0x00FF_FF00, Resp::R3, None)?[0];
+            if r & (1 << 31) != 0 {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(2) {
+                log::warn!("sdhcid: SDIO card stays busy (CMD5 {:#010x})", r);
+                return Err(Error::new(ETIMEDOUT));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // CMD3: get RCA
+        this.rca = this.command(3, 0, Resp::R1, None)?[0] >> 16;
+        log::info!("sdhcid: SDIO card RCA {:#x}, {} function(s)", this.rca, functions);
+
+        // CMD7: select card
+        this.command(7, this.rca << 16, Resp::R1b, None)?;
+
+        // Set block size for Function 0 and Function 1 to 512 bytes
+        this.cmd52_write(0, 0x10, 0x00)?;
+        this.cmd52_write(0, 0x11, 0x02)?;
+        this.cmd52_write(0, 0x110, 0x00)?;
+        this.cmd52_write(0, 0x111, 0x02)?;
+
+        // Enable Function 1: CCCR 0x02 (IO Enable)
+        let io_en = this.cmd52_read(0, 0x02)?;
+        this.cmd52_write(0, 0x02, io_en | (1 << 1))?;
+        let io_start = Instant::now();
+        loop {
+            let io_ready = this.cmd52_read(0, 0x03)?;
+            if io_ready & (1 << 1) != 0 {
+                break;
+            }
+            if io_start.elapsed() > Duration::from_secs(1) {
+                log::error!("sdhcid: Function 1 failed to become ready");
+                return Err(Error::new(ETIMEDOUT));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // 4-bit bus mode: CCCR 0x07 bits [1:0] = 0b10
+        let bus_ctrl = this.cmd52_read(0, 0x07)?;
+        this.cmd52_write(0, 0x07, (bus_ctrl & !0x03) | 0x02)?;
+        this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 1));
+
+        // Switch to 25 MHz SDIO clock
+        this.set_clock(25_000_000)?;
+        log::info!("sdhcid: SDIO initialized (4-bit, 512-byte blocks, clock {} Hz)", this.sd_clock());
+
+        // Setup DMA/ADMA2
+        this.setup_dma(caps);
+
+        Ok(this)
+    }
+
+    #[allow(dead_code)]
+    /// Set Code Storage Area (CSA) pointer on Function 0 (registers 0x10C..0x10E).
+    pub fn wilc_set_csa_address(&mut self, addr: u32) -> Result<()> {
+        self.cmd52_write(0, 0x10C, addr as u8)?;
+        self.cmd52_write(0, 0x10D, (addr >> 8) as u8)?;
+        self.cmd52_write(0, 0x10E, (addr >> 16) as u8)?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    /// Read 32-bit register from WILC chip.
+    pub fn wilc_read_reg(&mut self, addr: u32) -> Result<u32> {
+        if addr >= 0xF0 && addr <= 0xFF {
+            let b = self.cmd52_read(0, addr)?;
+            return Ok(b as u32);
+        }
+        self.wilc_set_csa_address(addr)?;
+        let mut buf = [0u8; 4];
+        self.cmd53_read(0, 0x10F, true, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    #[allow(dead_code)]
+    /// Write 32-bit register to WILC chip.
+    pub fn wilc_write_reg(&mut self, addr: u32, val: u32) -> Result<()> {
+        if addr >= 0xF0 && addr <= 0xFF {
+            self.cmd52_write(0, addr, val as u8)?;
+            return Ok(());
+        }
+        self.wilc_set_csa_address(addr)?;
+        self.cmd53_write(0, 0x10F, true, &val.to_le_bytes())
+    }
+
+    #[allow(dead_code)]
+    /// Write contiguous data block to WILC internal memory.
+    pub fn wilc_write_block(&mut self, addr: u32, data: &[u8]) -> Result<()> {
+        let mut done = 0;
+        let total = data.len();
+        while done < total {
+            let chunk_sz = (total - done).min(4096);
+            self.wilc_set_csa_address(addr + done as u32)?;
+            self.cmd53_write(0, 0x10F, true, &data[done..done + chunk_sz])?;
+            done += chunk_sz;
+        }
+        Ok(())
     }
 
     /// CMD6 SWITCH_FUNC with a 64-byte status block read back.

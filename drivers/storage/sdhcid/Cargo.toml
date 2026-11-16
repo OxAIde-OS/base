@@ -5,7 +5,16 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[lib]
+name = "sdhcid"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sdhcid"
+path = "src/main.rs"
+
 [dependencies]
+libc.workspace = true
 log.workspace = true
 libredox.workspace = true
 redox_syscall = { workspace = true, features = ["std"] }

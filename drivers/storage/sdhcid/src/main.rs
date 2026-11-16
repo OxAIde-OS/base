@@ -40,14 +40,41 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         Err(err) => {
             // Not a memory card. An SDIO card (Wi-Fi module)? Identify it.
             match sdhci::Sdhci::probe_sdio(base, dt_clock) {
-                Ok(id) => log::info!(
-                    "sdhcid: {}: SDIO card, {} function(s), CCCR rev {:#x}, SDIO rev {:#x}, manufacturer/card {}",
-                    device.path,
-                    id.functions,
-                    id.cccr_rev & 0xF,
-                    id.sdio_rev,
-                    id.manfid.map_or("unknown".to_string(), |(m, c)| format!("{m:#06x}:{c:#06x}"))
-                ),
+                Ok(id) => {
+                    log::info!(
+                        "sdhcid: {}: SDIO card, {} function(s), CCCR rev {:#x}, SDIO rev {:#x}, manufacturer/card {}",
+                        device.path,
+                        id.functions,
+                        id.cccr_rev & 0xF,
+                        id.sdio_rev,
+                        id.manfid.map_or("unknown".to_string(), |(m, c)| format!("{m:#06x}:{c:#06x}"))
+                    );
+                    if id.manfid == Some((0x0296, 0x5347)) {
+                        log::info!("sdhcid: {}: Microchip WILC detected; launching wilcd", device.path);
+                        let wilcd_bin = if std::path::Path::new("/scheme/initfs/lib/drivers/wilcd").exists() {
+                            "/scheme/initfs/lib/drivers/wilcd"
+                        } else if std::path::Path::new("/usr/lib/drivers/wilcd").exists() {
+                            "/usr/lib/drivers/wilcd"
+                        } else {
+                            "wilcd"
+                        };
+
+                        let notify_fd = daemon.into_raw_fd();
+                        // Keep the readiness pipe open across exec. libc's fcntl, not the
+                        // raw syscall: relibc maps POSIX fds through its file table.
+                        if unsafe { libc::fcntl(notify_fd, libc::F_SETFD, 0) } == -1 {
+                            log::error!("sdhcid: cannot pass INIT_NOTIFY to wilcd: {}", std::io::Error::last_os_error());
+                        }
+
+                        use std::os::unix::process::CommandExt;
+                        let mut cmd = process::Command::new(wilcd_bin);
+                        cmd.env("INIT_NOTIFY", format!("{notify_fd}"));
+                        let err = cmd.exec();
+                        log::error!("sdhcid: failed to exec {wilcd_bin}: {err}");
+                        let _ = syscall::write(notify_fd as usize, &[0]);
+                        process::exit(1);
+                    }
+                }
                 Err(sdio) => log::error!(
                     "sdhcid: {}: no usable card: {} (not SDIO either: {})",
                     device.path,

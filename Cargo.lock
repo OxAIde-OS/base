@@ -2842,6 +2842,7 @@ dependencies = [
  "daemon",
  "driver-block",
  "dt-interface",
+ "libc",
  "libredox 0.2.0",
  "log",
  "redox_event",
@@ -3527,6 +3528,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81941cd78d0c92026c33e5e01312845a4cb1e9af3407f9134b100dd03144103e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wilcd"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "driver-network",
+ "dt-interface",
+ "libredox 0.2.0",
+ "log",
+ "redox_event",
+ "redox_syscall 0.9.5",
+ "sdhcid",
 ]
 
 [[package]]
