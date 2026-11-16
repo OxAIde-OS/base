@@ -1,0 +1,23 @@
+[package]
+name = "zynqmp-gpiod"
+description = "Xilinx ZynqMP GPIO driver and gpio.zynqmp scheme"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+redox-scheme.workspace = true
+scheme-utils = { path = "../../../scheme-utils" }
+serde = { workspace = true, features = ["derive"] }
+toml.workspace = true
+
+common = { path = "../../common" }
+config = { path = "../../../config" }
+daemon = { path = "../../../daemon" }
+dt-interface = { path = "../../dt-interface" }
+
+[lints]
+workspace = true

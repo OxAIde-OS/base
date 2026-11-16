@@ -1,0 +1,4 @@
+[[drivers]]
+name = "ZynqMP GPIO"
+compatible = ["xlnx,zynqmp-gpio-1.0"]
+command = ["zynqmp-gpiod"]
