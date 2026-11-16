@@ -43,6 +43,8 @@ pub struct EthernetLink {
     network_file: File,
     hardware_address: Option<EthernetAddress>,
     ip_address: Option<Ipv4Cidr>,
+    /// Consecutive read/write errors other than "would block".
+    errors: u32,
 }
 
 impl EthernetLink {
@@ -53,6 +55,16 @@ impl EthernetLink {
 
     const NEIGHBOR_LIVE_TIME: Duration = Duration::from_secs(60);
     const ARP_SILENCE_TIME: Duration = Duration::from_secs(1);
+    /// Consecutive I/O errors after which the device counts as gone.
+    const MAX_ERRORS: u32 = 8;
+
+    fn io_error(&mut self, what: &str, e: std::io::Error) {
+        self.errors += 1;
+        // Log the first one only: a vanished adapter fails every call.
+        if self.errors == 1 {
+            warn!("{}: {what} failed: {e}", self.name);
+        }
+    }
 
     pub fn new(name: &str, network_file: File) -> Self {
         let waiting_packets = PacketBuffer::new(
@@ -70,6 +82,7 @@ impl EthernetLink {
             output_buffer: Vec::with_capacity(Self::MTU),
             arp_state: Default::default(),
             neighbor_cache: Default::default(),
+            errors: 0,
         }
     }
 
@@ -94,11 +107,10 @@ impl EthernetLink {
 
         f(frame.payload_mut());
 
-        if let Err(_) = self.network_file.write_all(&self.output_buffer) {
-            error!(
-                "Dropped outboud packet on {} (failed to write to network file)",
-                self.name
-            )
+        match self.network_file.write_all(&self.output_buffer) {
+            Ok(()) => self.errors = 0,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => self.io_error("write", e),
         }
     }
 
@@ -350,7 +362,7 @@ impl LinkDevice for EthernetLink {
         loop {
             if let Err(e) = self.network_file.read(&mut input_buffer) {
                 if e.kind() != ErrorKind::WouldBlock {
-                    error!("Failed to read ethernet device on link {}", self.name);
+                    self.io_error("read", e);
                 } else {
                     // No packet to read but we check if we have arp to send
                     self.send_arp(now);
@@ -358,6 +370,7 @@ impl LinkDevice for EthernetLink {
                 self.input_buffer = input_buffer;
                 return None;
             }
+            self.errors = 0;
             let packet = EthernetFrame::new_unchecked(&input_buffer[..]);
             let Ok(repr) = EthernetRepr::parse(&packet) else {
                 debug!("Dropped incomming frame on {} (Malformed)", self.name);
@@ -408,5 +421,9 @@ impl LinkDevice for EthernetLink {
     fn set_ip_address(&mut self, addr: IpCidr) {
         let IpCidr::Ipv4(addr) = addr;
         self.ip_address = Some(addr);
+    }
+
+    fn failed(&self) -> bool {
+        self.errors >= Self::MAX_ERRORS
     }
 }

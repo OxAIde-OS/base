@@ -1,13 +1,13 @@
 #[macro_use]
 extern crate log;
 use std::process;
+use std::rc::Rc;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use event::{EventFlags, EventQueue};
-use libredox::flag::{O_NONBLOCK, O_RDWR};
+use libredox::flag::O_RDWR;
 use libredox::Fd;
 use redox_scheme::Socket;
-use smoltcp::wire::EthernetAddress;
 
 use crate::scheme::Smolnetd;
 
@@ -19,105 +19,19 @@ mod port_set;
 mod router;
 mod scheme;
 
-/// USB network adapters are enumerated by xhcid asynchronously and can show
-/// up a few seconds after netstack starts, and Wi-Fi registers its scheme
-/// only once it is associated, so keep looking for a while.
-const ADAPTER_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
-const ADAPTER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
-/// When only Wi-Fi is up, give a wired adapter this long to appear first.
-const WIRED_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
-
-fn is_wireless(scheme: &str) -> bool {
-    scheme.starts_with("network.wlan")
-}
-
-/// Prefer a wired adapter; fall back to Wi-Fi (`network.wlan*`) when no
-/// wired adapter has shown up within `WIRED_GRACE`.
-fn get_network_adapter() -> Result<String> {
-    let start = std::time::Instant::now();
-    loop {
-        let adapters = list_network_adapters().unwrap_or_default();
-        if let Some(wired) = adapters.iter().find(|a| !is_wireless(a)) {
-            if adapters.len() > 1 {
-                warn!("Multiple network adapters found ({adapters:?}); using {wired}");
-            }
-            return Ok(wired.clone());
-        }
-        if let Some(wireless) = adapters.first() {
-            if start.elapsed() >= WIRED_GRACE {
-                info!("No wired network adapter; using {wireless}");
-                return Ok(wireless.clone());
-            }
-        }
-        if start.elapsed() >= ADAPTER_WAIT {
-            bail!("no network adapter found");
-        }
-        std::thread::sleep(ADAPTER_POLL);
-    }
-}
-
-fn list_network_adapters() -> Result<Vec<String>> {
-    use std::fs;
-    let mut adapters = vec![];
-    for entry_res in fs::read_dir("/scheme")? {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let Ok(scheme) = entry.file_name().into_string() else {
-            continue;
-        };
-        if scheme.starts_with("network") {
-            adapters.push(scheme);
-        }
-    }
-    adapters.sort();
-    Ok(adapters)
-}
-
-#[allow(dead_code)]
-fn find_network_adapter() -> Result<String> {
-    use std::fs;
-
-    let mut adapters = vec![];
-
-    for entry_res in fs::read_dir("/scheme")? {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-
-        let Ok(scheme) = entry.file_name().into_string() else {
-            continue;
-        };
-
-        if !scheme.starts_with("network") {
-            continue;
-        }
-
-        adapters.push(scheme);
-    }
-
-    if adapters.is_empty() {
-        bail!("no network adapter found");
-    } else {
-        let adapter = adapters.remove(0);
-        if !adapters.is_empty() {
-            // FIXME allow using multiple network adapters at the same time
-            warn!("Multiple network adapters found. Only {adapter} will be used");
-        }
-        Ok(adapter)
+event::user_data! {
+    pub enum EventSource {
+        Network,
+        Time,
+        IpScheme,
+        UdpScheme,
+        TcpScheme,
+        IcmpScheme,
+        NetcfgScheme,
     }
 }
 
 fn run(daemon: daemon::Daemon) -> Result<()> {
-    let adapter = get_network_adapter()?;
-    trace!("opening {adapter}:");
-    let network_fd = Fd::open(&format!("/scheme/{adapter}"), O_RDWR | O_NONBLOCK, 0)
-        .map_err(|e| anyhow!("failed to open {adapter}: {e}"))?;
-
-    let hardware_addr = std::fs::read(format!("/scheme/{adapter}/mac"))
-        .map(|mac_address| EthernetAddress::from_bytes(&mac_address))
-        .context("failed to get mac address from network adapter")?;
-
     trace!("opening ip scheme socket");
     let ip_fd = Socket::nonblock()
         .map_err(|e| anyhow!("failed to open create ip scheme socket: {:?}", e))?;
@@ -141,26 +55,12 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
     let time_path = format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC);
     let time_fd = Fd::open(&time_path, O_RDWR, 0).context("failed to open /scheme/time")?;
 
-    event::user_data! {
-        enum EventSource {
-            Network,
-            Time,
-            IpScheme,
-            UdpScheme,
-            TcpScheme,
-            IcmpScheme,
-            NetcfgScheme,
-        }
-    }
-
-    let event_queue = EventQueue::<EventSource>::new()
-        .map_err(|e| anyhow!("failed to create event queue: {:?}", e))?;
+    let event_queue = Rc::new(
+        EventQueue::<EventSource>::new()
+            .map_err(|e| anyhow!("failed to create event queue: {:?}", e))?,
+    );
 
     daemon.ready();
-
-    event_queue
-        .subscribe(network_fd.raw(), EventSource::Network, EventFlags::READ)
-        .map_err(|e| anyhow!("failed to listen to network events: {:?}", e))?;
 
     event_queue
         .subscribe(time_fd.raw(), EventSource::Time, EventFlags::READ)
@@ -203,8 +103,7 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
         .context("failed to listen to netcfg scheme events")?;
 
     let mut smolnetd = Smolnetd::new(
-        network_fd,
-        hardware_addr,
+        Rc::clone(&event_queue),
         ip_fd,
         udp_fd,
         tcp_fd,
@@ -214,7 +113,9 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
     )
     .context("smolnetd: failed to initialize smolnetd")?;
 
-    libredox::call::setrens(0, 0).context("smolnetd: failed to enter null namespace")?;
+    // No null namespace: network adapters come and go (USB Ethernet, Wi-Fi
+    // registering once associated), and each new one is opened by path.
+    smolnetd.scan_adapters();
 
     let all = {
         use EventSource::*;
@@ -223,9 +124,10 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
 
     for event_res in all
         .into_iter()
-        .chain(event_queue.map(|r| r.map(|e| e.user_data)))
+        .chain(event_queue.iter().map(|r| r.map(|e| e.user_data)))
     {
-        match event_res.map_err(|e| anyhow!("event result is error: {:?}", e))? {
+        let ev = event_res.map_err(|e| anyhow!("event result is error: {:?}", e))?;
+        match ev {
             EventSource::Network => smolnetd.on_network_scheme_event(),
             EventSource::Time => smolnetd.on_time_event(),
             EventSource::IpScheme => smolnetd.on_ip_scheme_event(),

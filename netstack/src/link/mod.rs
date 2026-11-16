@@ -29,6 +29,12 @@ pub trait LinkDevice {
 
     fn ip_address(&self) -> Option<IpCidr>;
     fn set_ip_address(&mut self, addr: IpCidr);
+
+    /// The device keeps failing reads or writes (its driver is gone or
+    /// wedged): netstack drops it.
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -53,6 +59,14 @@ impl DeviceList {
             .iter_mut()
             .find(|dev| dev.name().as_ref() == device_name)
             .map(|device| device.as_mut())
+    }
+
+    pub fn remove(&mut self, device_name: &str) -> Option<Box<dyn LinkDevice>> {
+        let i = self
+            .inner
+            .iter()
+            .position(|dev| dev.name().as_ref() == device_name)?;
+        Some(self.inner.remove(i))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &(dyn LinkDevice + 'static)> {
