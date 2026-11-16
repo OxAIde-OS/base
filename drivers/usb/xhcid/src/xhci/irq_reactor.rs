@@ -318,6 +318,8 @@ impl<const N: usize> IrqReactor<N> {
             //hci_clone.event_handler_finished();
             return EventProcessResult::NoEvent;
         }
+        // The event is valid: read its other fields only after that.
+        super::barrier::dma_rmb();
 
         trace!(
             "Found event TRB at index {} with type {} and cycle bit {}: {:?}",

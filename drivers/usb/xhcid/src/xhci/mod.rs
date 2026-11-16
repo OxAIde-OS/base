@@ -31,6 +31,7 @@ use syscall::{EAGAIN, PAGE_SIZE};
 
 use crate::usb;
 
+mod barrier;
 mod capability;
 mod context;
 mod device_enumerator;
