@@ -151,6 +151,8 @@ impl Trb {
         self.data_low.write(data as u32);
         self.data_high.write((data >> 32) as u32);
         self.status.write(status);
+        // The cycle bit is in `control`: publish the other fields first.
+        super::barrier::dma_wmb();
         self.control.write(control);
     }
 
