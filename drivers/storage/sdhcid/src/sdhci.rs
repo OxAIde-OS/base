@@ -158,10 +158,17 @@ impl Sdhci {
         self.w16(CLOCK_CONTROL, ctrl);
         self.wait("clock stable", 100, |s| s.r16(CLOCK_CONTROL) & CLK_INTERNAL_STABLE != 0)?;
         self.w16(CLOCK_CONTROL, ctrl | CLK_SD_EN);
-        let actual = if div == 0 { self.base_clock } else { self.base_clock / (2 * div) };
+        let actual = self.sd_clock();
         log::debug!("sdhcid: SD clock {} Hz (base {}, div {})", actual, self.base_clock, div);
         thread::sleep(Duration::from_millis(1));
         Ok(())
+    }
+
+    /// The SD clock currently programmed in CLOCK_CONTROL.
+    fn sd_clock(&self) -> u32 {
+        let c = u32::from(self.r16(CLOCK_CONTROL));
+        let div = if self.version >= 2 { ((c >> 8) & 0xFF) | (((c >> 6) & 0x3) << 8) } else { (c >> 8) & 0xFF };
+        if div == 0 { self.base_clock } else { self.base_clock / (2 * div) }
     }
 
     fn command(&self, index: u16, arg: u32, resp: Resp, data: Option<u16>) -> Result<[u32; 4]> {
@@ -291,12 +298,15 @@ impl Sdhci {
         }
         // High speed (50 MHz) when the card, the host and the bus allow it.
         let host_hs = caps & (1 << 21) != 0;
-        if host_hs && this.enable_high_speed() {
+        let mode = if host_hs && this.enable_high_speed() {
             this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 2));
             this.set_clock(50_000_000)?;
+            "high speed"
         } else {
             this.set_clock(25_000_000)?;
-        }
+            "default speed"
+        };
+        log::info!("sdhcid: 4-bit {}, SD clock {} Hz", mode, this.sd_clock());
         log::info!(
             "sdhcid: card RCA {:#x}, {} ({} MiB)",
             this.rca,
