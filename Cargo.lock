@@ -2820,6 +2820,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sdhcid"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "driver-block",
+ "dt-interface",
+ "libredox 0.2.0",
+ "log",
+ "redox_event",
+ "redox_syscall 0.9.5",
+]
+
+[[package]]
 name = "sdl2"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

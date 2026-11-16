@@ -1,0 +1,414 @@
+//! SD Host Controller (SDHCI) and SD card protocol, PIO, polled.
+//!
+//! Register layout and command flow from the SD Association's "SD Host
+//! Controller Simplified Specification" (v3.00+) and "Physical Layer
+//! Simplified Specification". Works on standard SDHCI 3.0 hosts such as the
+//! Arasan 8.9a (Zynq UltraScale+) and the BCM2711 emmc2.
+
+use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use driver_block::Disk;
+use syscall::{Error, Result, EINVAL, EIO, ENODEV, ETIMEDOUT};
+
+// Registers
+const BLOCK_SIZE: usize = 0x04; // u16
+const BLOCK_COUNT: usize = 0x06; // u16
+const ARGUMENT: usize = 0x08; // u32
+const TRANSFER_MODE: usize = 0x0C; // u16, written with COMMAND as one u32
+const RESPONSE: usize = 0x10; // 4 x u32
+const BUFFER: usize = 0x20; // u32
+const PRESENT_STATE: usize = 0x24; // u32
+const HOST_CONTROL1: usize = 0x28; // u8
+const POWER_CONTROL: usize = 0x29; // u8
+const CLOCK_CONTROL: usize = 0x2C; // u16
+const TIMEOUT_CONTROL: usize = 0x2E; // u8
+const SOFTWARE_RESET: usize = 0x2F; // u8
+const INT_STATUS: usize = 0x30; // u32: normal (low) + error (high)
+const INT_STATUS_ENABLE: usize = 0x34; // u32
+const INT_SIGNAL_ENABLE: usize = 0x38; // u32
+const CAPABILITIES: usize = 0x40; // u32 (low half)
+const HOST_VERSION: usize = 0xFE; // u16
+
+// PRESENT_STATE
+const CMD_INHIBIT: u32 = 1 << 0;
+const DAT_INHIBIT: u32 = 1 << 1;
+const CARD_INSERTED: u32 = 1 << 16;
+
+// INT_STATUS
+const INT_CMD_COMPLETE: u32 = 1 << 0;
+const INT_XFER_COMPLETE: u32 = 1 << 1;
+const INT_BUF_WRITE_READY: u32 = 1 << 4;
+const INT_BUF_READ_READY: u32 = 1 << 5;
+const INT_ERROR: u32 = 1 << 15;
+
+// SOFTWARE_RESET
+const RESET_ALL: u8 = 1 << 0;
+const RESET_CMD: u8 = 1 << 1;
+const RESET_DAT: u8 = 1 << 2;
+
+// CLOCK_CONTROL
+const CLK_INTERNAL_EN: u16 = 1 << 0;
+const CLK_INTERNAL_STABLE: u16 = 1 << 1;
+const CLK_SD_EN: u16 = 1 << 2;
+
+// TRANSFER_MODE
+const XFER_BLOCK_COUNT_EN: u16 = 1 << 1;
+const XFER_AUTO_CMD12: u16 = 1 << 2;
+const XFER_READ: u16 = 1 << 4;
+const XFER_MULTI: u16 = 1 << 5;
+
+// COMMAND response/check bits
+#[derive(Clone, Copy)]
+enum Resp {
+    None,
+    R1,  // 48 bits, CRC + index (also R6, R7)
+    R1b, // 48 bits with busy
+    R2,  // 136 bits, CRC
+    R3,  // 48 bits, no CRC/index (OCR)
+}
+
+impl Resp {
+    fn bits(self) -> u16 {
+        match self {
+            Resp::None => 0,
+            Resp::R1 => 0x02 | 0x08 | 0x10,
+            Resp::R1b => 0x03 | 0x08 | 0x10,
+            Resp::R2 => 0x01 | 0x08,
+            Resp::R3 => 0x02,
+        }
+    }
+}
+
+const CMD_DATA_PRESENT: u16 = 1 << 5;
+
+const BLOCK: usize = 512;
+/// Blocks per read/write command (keeps a request's PIO loop short).
+const MAX_BLOCKS: usize = 128;
+
+pub struct Sdhci {
+    base: *mut u8,
+    base_clock: u32,
+    version: u16,
+    rca: u32,
+    /// SDHC/SDXC: block addressing (else byte addressing).
+    high_capacity: bool,
+    blocks: u64,
+}
+
+unsafe impl Send for Sdhci {}
+
+impl Sdhci {
+    fn r8(&self, reg: usize) -> u8 {
+        unsafe { ptr::read_volatile(self.base.add(reg)) }
+    }
+    fn w8(&self, reg: usize, v: u8) {
+        unsafe { ptr::write_volatile(self.base.add(reg), v) }
+    }
+    fn r16(&self, reg: usize) -> u16 {
+        unsafe { ptr::read_volatile(self.base.add(reg) as *const u16) }
+    }
+    fn w16(&self, reg: usize, v: u16) {
+        unsafe { ptr::write_volatile(self.base.add(reg) as *mut u16, v) }
+    }
+    fn r32(&self, reg: usize) -> u32 {
+        unsafe { ptr::read_volatile(self.base.add(reg) as *const u32) }
+    }
+    fn w32(&self, reg: usize, v: u32) {
+        unsafe { ptr::write_volatile(self.base.add(reg) as *mut u32, v) }
+    }
+
+    fn wait(&self, what: &str, timeout_ms: u64, mut done: impl FnMut(&Self) -> bool) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            if done(self) {
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_millis(timeout_ms) {
+                log::warn!("sdhcid: timeout waiting for {what}");
+                return Err(Error::new(ETIMEDOUT));
+            }
+            thread::yield_now();
+        }
+    }
+
+    fn reset(&self, bits: u8) -> Result<()> {
+        self.w8(SOFTWARE_RESET, bits);
+        self.wait("reset", 100, |s| s.r8(SOFTWARE_RESET) & bits == 0)
+    }
+
+    /// Set the SD clock to at most `hz`.
+    fn set_clock(&self, hz: u32) -> Result<()> {
+        self.w16(CLOCK_CONTROL, 0);
+        let div: u32 = if self.base_clock <= hz {
+            0
+        } else if self.version >= 2 {
+            // SDHCI 3.0 10-bit divided clock: f = base / (2 * N)
+            self.base_clock.div_ceil(2 * hz).min(0x3FF)
+        } else {
+            // SDHCI 2.0: N is a power of two, f = base / (2 * N)
+            let mut n = 1;
+            while n < 0x80 && self.base_clock / (2 * n) > hz {
+                n <<= 1;
+            }
+            n
+        };
+        let ctrl = (((div & 0xFF) << 8) | ((div >> 8) & 0x3) << 6) as u16 | CLK_INTERNAL_EN;
+        self.w16(CLOCK_CONTROL, ctrl);
+        self.wait("clock stable", 100, |s| s.r16(CLOCK_CONTROL) & CLK_INTERNAL_STABLE != 0)?;
+        self.w16(CLOCK_CONTROL, ctrl | CLK_SD_EN);
+        let actual = if div == 0 { self.base_clock } else { self.base_clock / (2 * div) };
+        log::debug!("sdhcid: SD clock {} Hz (base {}, div {})", actual, self.base_clock, div);
+        thread::sleep(Duration::from_millis(1));
+        Ok(())
+    }
+
+    fn command(&self, index: u16, arg: u32, resp: Resp, data: Option<u16>) -> Result<[u32; 4]> {
+        let mut inhibit = CMD_INHIBIT;
+        if data.is_some() || matches!(resp, Resp::R1b) {
+            inhibit |= DAT_INHIBIT;
+        }
+        self.wait("command line", 1000, |s| s.r32(PRESENT_STATE) & inhibit == 0)?;
+        self.w32(INT_STATUS, 0xFFFF_FFFF);
+        self.w32(ARGUMENT, arg);
+        let mut cmd = (index << 8) | resp.bits();
+        let mode = match data {
+            Some(mode) => {
+                cmd |= CMD_DATA_PRESENT;
+                mode
+            }
+            None => 0,
+        };
+        self.w32(TRANSFER_MODE, (u32::from(cmd) << 16) | u32::from(mode));
+
+        let mut status = 0;
+        let r = self.wait("command complete", 1000, |s| {
+            status = s.r32(INT_STATUS);
+            status & (INT_CMD_COMPLETE | INT_ERROR) != 0
+        });
+        if r.is_err() || status & INT_ERROR != 0 {
+            log::debug!("sdhcid: CMD{} arg {:#x}: status {:#010x}", index, arg, status);
+            self.w32(INT_STATUS, 0xFFFF_FFFF);
+            let _ = self.reset(RESET_CMD | RESET_DAT);
+            return Err(Error::new(EIO));
+        }
+        self.w32(INT_STATUS, INT_CMD_COMPLETE);
+        let out = [self.r32(RESPONSE), self.r32(RESPONSE + 4), self.r32(RESPONSE + 8), self.r32(RESPONSE + 12)];
+        if matches!(resp, Resp::R1b) {
+            self.wait_xfer_complete()?;
+        }
+        Ok(out)
+    }
+
+    fn wait_xfer_complete(&self) -> Result<()> {
+        let mut status = 0;
+        self.wait("transfer complete", 2000, |s| {
+            status = s.r32(INT_STATUS);
+            status & (INT_XFER_COMPLETE | INT_ERROR) != 0
+        })?;
+        if status & INT_ERROR != 0 {
+            log::warn!("sdhcid: data error, status {:#010x}", status);
+            self.w32(INT_STATUS, 0xFFFF_FFFF);
+            let _ = self.reset(RESET_CMD | RESET_DAT);
+            return Err(Error::new(EIO));
+        }
+        self.w32(INT_STATUS, INT_XFER_COMPLETE);
+        Ok(())
+    }
+
+    fn app_command(&self, index: u16, arg: u32, resp: Resp) -> Result<[u32; 4]> {
+        self.command(55, self.rca << 16, Resp::R1, None)?;
+        self.command(index, arg, resp, None)
+    }
+
+    /// Reset the controller, power the card at 3.3 V and run SD
+    /// identification up to 4-bit transfer mode.
+    pub fn new(base: *mut u8, dt_clock: Option<u32>) -> Result<Self> {
+        let mut this = Self { base, base_clock: 0, version: 0, rca: 0, high_capacity: false, blocks: 0 };
+        this.reset(RESET_ALL)?;
+        this.version = this.r16(HOST_VERSION) & 0xFF;
+        let caps = this.r32(CAPABILITIES);
+        let caps_clock = ((caps >> 8) & 0xFF) * 1_000_000;
+        this.base_clock = dt_clock.filter(|&c| c != 0).unwrap_or(caps_clock);
+        log::info!(
+            "sdhcid: SDHCI spec v{}, capabilities {:#010x}, base clock {} Hz",
+            this.version + 1,
+            caps,
+            this.base_clock
+        );
+        if this.base_clock == 0 {
+            log::error!("sdhcid: unknown base clock (no clock-frequency, capabilities say 0)");
+            return Err(Error::new(ENODEV));
+        }
+        if this.r32(PRESENT_STATE) & CARD_INSERTED == 0 {
+            log::warn!("sdhcid: no card detected (trying anyway)");
+        }
+
+        // 3.3 V, bus power on
+        this.w8(POWER_CONTROL, (0b111 << 1) | 1);
+        this.w8(TIMEOUT_CONTROL, 0x0E);
+        this.w32(INT_STATUS_ENABLE, 0xFFFF_FFFF);
+        this.w32(INT_SIGNAL_ENABLE, 0); // polled
+        this.w8(HOST_CONTROL1, 0); // 1-bit, default speed
+        this.set_clock(400_000)?;
+        thread::sleep(Duration::from_millis(10));
+
+        // Identification
+        this.command(0, 0, Resp::None, None)?;
+        let v2 = match this.command(8, 0x1AA, Resp::R1, None) {
+            Ok(r) if r[0] & 0xFFF == 0x1AA => true,
+            Ok(r) => {
+                log::warn!("sdhcid: CMD8 echo {:#x}", r[0]);
+                false
+            }
+            Err(_) => false,
+        };
+        let hcs = if v2 { 1 << 30 } else { 0 };
+        let start = Instant::now();
+        let ocr = loop {
+            let ocr = this.app_command(41, hcs | 0x00FF_8000, Resp::R3)?[0];
+            if ocr & (1 << 31) != 0 {
+                break ocr;
+            }
+            if start.elapsed() > Duration::from_secs(2) {
+                log::error!("sdhcid: card stays busy (ACMD41)");
+                return Err(Error::new(ETIMEDOUT));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        this.high_capacity = ocr & (1 << 30) != 0;
+        this.command(2, 0, Resp::R2, None)?; // CID
+        this.rca = this.command(3, 0, Resp::R1, None)?[0] >> 16;
+        let csd = this.command(9, this.rca << 16, Resp::R2, None)?;
+        this.blocks = csd_blocks(&csd);
+        this.command(7, this.rca << 16, Resp::R1b, None)?; // select: transfer state
+        // 4-bit bus
+        this.app_command(6, 2, Resp::R1)?;
+        this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 1));
+        if !this.high_capacity {
+            this.command(16, BLOCK as u32, Resp::R1, None)?;
+        }
+        this.set_clock(25_000_000)?;
+        log::info!(
+            "sdhcid: card RCA {:#x}, {} ({} MiB)",
+            this.rca,
+            if this.high_capacity { "SDHC/SDXC" } else { "SDSC" },
+            this.blocks * BLOCK as u64 / (1024 * 1024)
+        );
+        Ok(this)
+    }
+
+    fn card_address(&self, block: u64) -> u32 {
+        if self.high_capacity { block as u32 } else { (block * BLOCK as u64) as u32 }
+    }
+
+    fn transfer(&mut self, block: u64, buf: *mut u8, count: usize, read: bool) -> Result<()> {
+        self.w16(BLOCK_SIZE, BLOCK as u16);
+        self.w16(BLOCK_COUNT, count as u16);
+        let mut mode = XFER_BLOCK_COUNT_EN;
+        if read {
+            mode |= XFER_READ;
+        }
+        if count > 1 {
+            mode |= XFER_MULTI | XFER_AUTO_CMD12;
+        }
+        let index = match (read, count > 1) {
+            (true, false) => 17,
+            (true, true) => 18,
+            (false, false) => 24,
+            (false, true) => 25,
+        };
+        self.command(index, self.card_address(block), Resp::R1, Some(mode))?;
+
+        let ready = if read { INT_BUF_READ_READY } else { INT_BUF_WRITE_READY };
+        for b in 0..count {
+            let mut status = 0;
+            self.wait("buffer ready", 1000, |s| {
+                status = s.r32(INT_STATUS);
+                status & (ready | INT_ERROR) != 0
+            })?;
+            if status & INT_ERROR != 0 {
+                log::warn!("sdhcid: CMD{index} block {}: status {:#010x}", block + b as u64, status);
+                self.w32(INT_STATUS, 0xFFFF_FFFF);
+                let _ = self.reset(RESET_CMD | RESET_DAT);
+                return Err(Error::new(EIO));
+            }
+            self.w32(INT_STATUS, ready);
+            let words = unsafe { buf.add(b * BLOCK) } as *mut u32;
+            for w in 0..BLOCK / 4 {
+                unsafe {
+                    if read {
+                        ptr::write_unaligned(words.add(w), self.r32(BUFFER));
+                    } else {
+                        self.w32(BUFFER, ptr::read_unaligned(words.add(w)));
+                    }
+                }
+            }
+        }
+        self.wait_xfer_complete()
+    }
+}
+
+/// Card capacity in 512-byte blocks from the CSD register. The SDHCI R2
+/// response holds CSD bits 127:8 in RESPONSE bits 119:0.
+fn csd_blocks(r: &[u32; 4]) -> u64 {
+    let bit = |n: u32| -> u64 {
+        let n = n - 8;
+        u64::from((r[(n / 32) as usize] >> (n % 32)) & 1)
+    };
+    let field = |hi: u32, lo: u32| (lo..=hi).rev().fold(0u64, |acc, n| (acc << 1) | bit(n));
+    match field(127, 126) {
+        0 => {
+            // CSD 1.0
+            let c_size = field(73, 62);
+            let mult = field(49, 47);
+            let read_bl_len = field(83, 80);
+            ((c_size + 1) << (mult + 2)) << read_bl_len >> 9
+        }
+        _ => {
+            // CSD 2.0 (SDHC/SDXC): (C_SIZE + 1) * 512 KiB
+            (field(69, 48) + 1) * 1024
+        }
+    }
+}
+
+impl Disk for Sdhci {
+    fn block_size(&self) -> u32 {
+        BLOCK as u32
+    }
+
+    fn size(&self) -> u64 {
+        self.blocks * BLOCK as u64
+    }
+
+    async fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
+        if buffer.len() % BLOCK != 0 {
+            return Err(Error::new(EINVAL));
+        }
+        let total = buffer.len() / BLOCK;
+        let mut done = 0;
+        while done < total {
+            let n = (total - done).min(MAX_BLOCKS);
+            let ptr = buffer[done * BLOCK..].as_mut_ptr();
+            self.transfer(block + done as u64, ptr, n, true)?;
+            done += n;
+        }
+        Ok(buffer.len())
+    }
+
+    async fn write(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
+        if buffer.len() % BLOCK != 0 {
+            return Err(Error::new(EINVAL));
+        }
+        let total = buffer.len() / BLOCK;
+        let mut done = 0;
+        while done < total {
+            let n = (total - done).min(MAX_BLOCKS);
+            let ptr = buffer[done * BLOCK..].as_ptr() as *mut u8;
+            self.transfer(block + done as u64, ptr, n, false)?;
+            done += n;
+        }
+        Ok(buffer.len())
+    }
+}

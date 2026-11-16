@@ -43,6 +43,8 @@ ifeq ($(TARGET),aarch64-unknown-redox)
 	INITFS_BINS += bcm2835-sdhcid
 	# devicetree platform drivers (started by hwd from hwd.d/*.toml)
 	DRIVERS_BINS += pl061d
+	# SD card (root filesystem): from the initfs hwd.d (hwd-initfs.toml)
+	INITFS_DRIVERS_BINS += sdhcid
 endif
 
 # i915d links drivers/graphics/lkpi/out/liblkpi.a, built for x86_64 by
@@ -184,6 +186,11 @@ install-base: base $(SYSROOT)/bin/redoxfs
 	cp "$(SRC_DIR)/drivers/initfs.toml" "$(BUILD_DIR)/initfs/lib/pcid.d/initfs.toml"
 	@mkdir -p "$(BUILD_DIR)/initfs/lib/xhcid.d"
 	cp "$(SRC_DIR)/drivers/usb/xhcid/initfs.toml" "$(BUILD_DIR)/initfs/lib/xhcid.d/initfs.toml"
+	@mkdir -p "$(BUILD_DIR)/initfs/lib/hwd.d"
+	@find "$(SRC_DIR)/drivers" -maxdepth 3 -type f -name 'hwd-initfs.toml' | while read -r conf; do \
+		driver=$$(basename "$$(dirname "$$conf")"); \
+		case " $(INITFS_DRIVERS_BINS) " in *" $$driver "*) cp -v "$$conf" "$(BUILD_DIR)/initfs/lib/hwd.d/$$driver.toml";; esac; \
+	done
 # Build initfs
 	$(CARGO_HOST) run --manifest-path "$(SRC_DIR)/initfs/tools/Cargo.toml" --bin redox-initfs-ar -- \
 		"$(BUILD_DIR)/initfs" "$(TARGET_DIR)/bootstrap" -o "$(BUILD_DIR)/initfs.img"

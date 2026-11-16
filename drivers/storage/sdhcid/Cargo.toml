@@ -1,0 +1,20 @@
+[package]
+name = "sdhcid"
+description = "SD Host Controller (SDHCI 3.0) driver for SD cards on devicetree platforms"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+redox_event.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+driver-block = { path = "../driver-block" }
+dt-interface = { path = "../../dt-interface" }
+
+[lints]
+workspace = true

@@ -27,6 +27,7 @@ members = [
     "drivers/hwd",
     "drivers/dt-interface",
     "drivers/gpio/pl061d",
+    "drivers/storage/sdhcid",
     "drivers/pcid",
     "drivers/pcid-spawner",
     "drivers/pciprobe",
