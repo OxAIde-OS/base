@@ -128,6 +128,12 @@ fn main() {
     const MAX_ATTACH_ATTEMPTS: u32 = 5;
 
     impl PortState {
+        /// True once the port no longer needs the default address: attached,
+        /// or given up after MAX_ATTACH_ATTEMPTS.
+        pub fn settled(&self) -> bool {
+            self.attached || self.attach_failures >= MAX_ATTACH_ATTEMPTS
+        }
+
         pub fn ensure_attached(&mut self, attached: bool) {
             if attached == self.attached {
                 return;
@@ -199,10 +205,17 @@ fn main() {
         });
     }
 
+    // USB 2.0 9.1.2 / 11.5.1: only one device may be at the default address
+    // (0) at a time, so reset-then-address is serialised across ports. With
+    // two ports reset together both devices answered SET_ADDRESS and every
+    // Address Device failed with a transaction error (Ultra96-V2 USB2744).
+    let mut default_address_owner: Option<usize> = None;
+
     //TODO: use change flags?
     loop {
         for port in 1..=ports {
             let port_idx: usize = port.checked_sub(1).unwrap().into();
+            let owner_busy = default_address_owner.is_some_and(|o| o != port_idx);
             let state = states.get_mut(port_idx).unwrap();
 
             let port_sts = if usb_3 {
@@ -257,6 +270,10 @@ fn main() {
             // Ignore disconnected port
             if !port_sts.is_connected() {
                 state.ensure_attached(false);
+                state.attach_failures = 0;
+                if default_address_owner == Some(port_idx) {
+                    default_address_owner = None;
+                }
                 continue;
             }
 
@@ -268,6 +285,12 @@ fn main() {
 
             // Ensure port is enabled
             if !port_sts.is_enabled() {
+                if owner_busy || state.settled() {
+                    // Another device is at the default address, or this one
+                    // was given up on: wait.
+                    continue;
+                }
+                default_address_owner = Some(port_idx);
                 log::info!("reset port {port}");
                 handle
                     .device_request(
@@ -283,7 +306,24 @@ fn main() {
                 continue;
             }
 
+            if !state.attached && owner_busy {
+                // Enabled at the default address while another port owns it:
+                // disable this one, it gets reset again in its turn.
+                log::info!("port {port}: disable until port {} is addressed", default_address_owner.unwrap() + 1);
+                let _ = handle.device_request(
+                    PortReqTy::Class,
+                    PortReqRecipient::Other,
+                    usb::SetupReq::ClearFeature as u8,
+                    usb::HubPortFeature::PortEnable as u16,
+                    port as u16,
+                    DeviceReqData::NoData,
+                );
+                continue;
+            }
             state.ensure_attached(true);
+            if state.settled() && default_address_owner == Some(port_idx) {
+                default_address_owner = None;
+            }
         }
 
         //TODO: use interrupts or poll faster?
