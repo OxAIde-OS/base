@@ -255,7 +255,7 @@ impl EthernetLink {
 
     fn handle_missing_neighbor(&mut self, next_hop: IpAddress, packet: &[u8], now: Instant) {
         let Ok(buf) = self.waiting_packets.enqueue(packet.len(), next_hop) else {
-            warn!(
+            debug!(
                 "Dropped packet on {} because waiting queue was full",
                 self.name
             );

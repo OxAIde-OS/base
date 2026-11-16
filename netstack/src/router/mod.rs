@@ -15,6 +15,10 @@ pub mod route_table;
 pub type PacketBuffer = smoltcp::storage::PacketBuffer<'static, ()>;
 
 pub struct Router {
+    /// Unroutable packets since the last warning (at most one per 10 s:
+    /// a warning per packet fed back through netlogd, which sends every
+    /// log line over UDP, and flooded netstack before DHCP had run).
+    no_route: (u64, Option<std::time::Instant>),
     rx_buffer: PacketBuffer,
     tx_buffer: PacketBuffer,
     devices: Rc<RefCell<DeviceList>>,
@@ -32,6 +36,7 @@ impl Router {
             vec![0u8; Router::MTU * Smolnetd::SOCKET_BUFFER_SIZE],
         );
         Self {
+            no_route: (0, None),
             rx_buffer,
             tx_buffer,
             devices,
@@ -97,7 +102,18 @@ impl Router {
                     let route_table = self.route_table.borrow();
                     let src_addr = IpAddress::Ipv4(packet.src_addr());
                     let Some(rule) = route_table.lookup_rule_from(&dst_addr, &src_addr) else {
-                        warn!("No route found for destination: {}", dst_addr);
+                        self.no_route.0 += 1;
+                        if self
+                            .no_route
+                            .1
+                            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(10))
+                        {
+                            warn!(
+                                "No route for {} ({} unroutable packets dropped)",
+                                dst_addr, self.no_route.0
+                            );
+                            self.no_route = (0, Some(std::time::Instant::now()));
+                        }
                         continue;
                     };
 
