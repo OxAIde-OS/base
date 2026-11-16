@@ -313,7 +313,8 @@ impl DtDevice {
         let regs: Vec<String> =
             self.regs.iter().map(|(a, s)| format!("{a:#x}:{s:#x}")).collect();
         cmd.env(ENV_PATH, &self.path)
-            .env(ENV_COMPATIBLE, self.compatible.join(","))
+            // ';': compatible strings contain commas ("snps,dwc3")
+            .env(ENV_COMPATIBLE, self.compatible.join(";"))
             .env(ENV_REGS, regs.join(";"))
             .env(ENV_IRQS, self.irqs.join(";"));
     }
@@ -337,7 +338,7 @@ impl DtDevice {
                 Some((hex(a)?, hex(s)?))
             })
             .collect();
-        Some(Self { path, compatible: list(ENV_COMPATIBLE, ','), regs, irqs: list(ENV_IRQS, ';') })
+        Some(Self { path, compatible: list(ENV_COMPATIBLE, ';'), regs, irqs: list(ENV_IRQS, ';') })
     }
 
     /// Map register range `index` as device memory.
