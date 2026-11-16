@@ -289,7 +289,14 @@ impl Sdhci {
         if !this.high_capacity {
             this.command(16, BLOCK as u32, Resp::R1, None)?;
         }
-        this.set_clock(25_000_000)?;
+        // High speed (50 MHz) when the card, the host and the bus allow it.
+        let host_hs = caps & (1 << 21) != 0;
+        if host_hs && this.enable_high_speed() {
+            this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 2));
+            this.set_clock(50_000_000)?;
+        } else {
+            this.set_clock(25_000_000)?;
+        }
         log::info!(
             "sdhcid: card RCA {:#x}, {} ({} MiB)",
             this.rca,
@@ -347,6 +354,54 @@ impl Sdhci {
             }
         }
         self.wait_xfer_complete()
+    }
+}
+
+impl Sdhci {
+    /// CMD6 SWITCH_FUNC with a 64-byte status block read back.
+    fn switch_function(&self, arg: u32) -> Result<[u8; 64]> {
+        self.w16(BLOCK_SIZE, 64);
+        self.w16(BLOCK_COUNT, 1);
+        self.command(6, arg, Resp::R1, Some(XFER_BLOCK_COUNT_EN | XFER_READ))?;
+        let mut status = 0;
+        self.wait("CMD6 status", 1000, |s| {
+            status = s.r32(INT_STATUS);
+            status & (INT_BUF_READ_READY | INT_ERROR) != 0
+        })?;
+        if status & INT_ERROR != 0 {
+            self.w32(INT_STATUS, 0xFFFF_FFFF);
+            let _ = self.reset(RESET_CMD | RESET_DAT);
+            return Err(Error::new(EIO));
+        }
+        self.w32(INT_STATUS, INT_BUF_READ_READY);
+        let mut out = [0u8; 64];
+        for w in 0..16 {
+            out[w * 4..w * 4 + 4].copy_from_slice(&self.r32(BUFFER).to_le_bytes());
+        }
+        self.wait_xfer_complete()?;
+        Ok(out)
+    }
+
+    /// Switch the card to high speed (SDR25, 50 MHz) if it supports it.
+    /// CMD6 status: function group 1 support at bits 415:400 (bytes 12-13),
+    /// selected function at bits 379:376 (low nibble of byte 16).
+    fn enable_high_speed(&self) -> bool {
+        let Ok(query) = self.switch_function(0x00FF_FFF1) else { return false };
+        if query[13] & (1 << 1) == 0 {
+            log::info!("sdhcid: card has no high-speed mode");
+            return false;
+        }
+        match self.switch_function(0x80FF_FFF1) {
+            Ok(set) if set[16] & 0xF == 1 => true,
+            Ok(set) => {
+                log::warn!("sdhcid: high-speed switch refused ({:#x})", set[16]);
+                false
+            }
+            Err(err) => {
+                log::warn!("sdhcid: high-speed switch failed: {}", err);
+                false
+            }
+        }
     }
 }
 
