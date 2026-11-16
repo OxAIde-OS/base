@@ -1,10 +1,14 @@
-//! SD Host Controller (SDHCI) and SD card protocol, PIO, polled.
+//! SD Host Controller (SDHCI) and SD card protocol, PIO. Waits for
+//! controller status poll briefly, then sleep on the interrupt.
 //!
 //! Register layout and command flow from the SD Association's "SD Host
 //! Controller Simplified Specification" (v3.00+) and "Physical Layer
 //! Simplified Specification". Works on standard SDHCI 3.0 hosts such as the
 //! Arasan 8.9a (Zynq UltraScale+) and the BCM2711 emmc2.
 
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +46,14 @@ const INT_XFER_COMPLETE: u32 = 1 << 1;
 const INT_BUF_WRITE_READY: u32 = 1 << 4;
 const INT_BUF_READ_READY: u32 = 1 << 5;
 const INT_ERROR: u32 = 1 << 15;
+/// Interrupts signalled to the CPU: the completions the driver waits for and
+/// the standard error bits (16-25). Card insert/remove stay status-only.
+const INT_SIGNALS: u32 =
+    INT_CMD_COMPLETE | INT_XFER_COMPLETE | INT_BUF_WRITE_READY | INT_BUF_READ_READY | 0x03FF_0000;
+/// How long a wait polls before it sleeps on the interrupt. Covers command
+/// responses and a block's buffer at 50 MHz (~22 us), where an interrupt
+/// round trip through userspace would cost more than it saves.
+const POLL_BEFORE_IRQ: Duration = Duration::from_micros(200);
 
 // SOFTWARE_RESET
 const RESET_ALL: u8 = 1 << 0;
@@ -87,7 +99,55 @@ const BLOCK: usize = 512;
 /// Blocks per read/write command (keeps a request's PIO loop short).
 const MAX_BLOCKS: usize = 128;
 
+/// The controller's interrupt line plus a timer, so a wait can sleep with a
+/// deadline.
+pub struct IrqWait {
+    irq: File,
+    timer: File,
+    queue: event::RawEventQueue,
+}
+
+impl IrqWait {
+    /// Opens everything up front: the driver later enters the null namespace.
+    pub fn new(irq: File) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let timer = File::options()
+            .read(true)
+            .write(true)
+            .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))?;
+        let queue = event::RawEventQueue::new()?;
+        queue.subscribe(irq.as_raw_fd() as usize, 0, event::EventFlags::READ)?;
+        queue.subscribe(timer.as_raw_fd() as usize, 1, event::EventFlags::READ)?;
+        Ok(Self { irq, timer, queue })
+    }
+
+    /// Wake up no later than `after` from now (stale wake-ups are harmless).
+    fn arm(&mut self, after: Duration) {
+        let mut ts = syscall::TimeSpec::default();
+        let size = core::mem::size_of::<syscall::TimeSpec>();
+        let buf = unsafe { core::slice::from_raw_parts_mut(&mut ts as *mut _ as *mut u8, size) };
+        if self.timer.read(buf).is_err() {
+            return;
+        }
+        let nsec = ts.tv_nsec as i64 + after.subsec_nanos() as i64;
+        ts.tv_sec += after.as_secs() as i64 + nsec / 1_000_000_000;
+        ts.tv_nsec = (nsec % 1_000_000_000) as i32;
+        let out = unsafe { core::slice::from_raw_parts(&ts as *const _ as *const u8, size) };
+        let _ = self.timer.write(out);
+    }
+
+    /// Sleep until the interrupt or the timer fires; unmask the interrupt.
+    fn sleep(&mut self) {
+        let _ = self.queue.next_event();
+        let mut count = [0u8; 8];
+        if matches!(self.irq.read(&mut count), Ok(8)) {
+            let _ = self.irq.write(&count);
+        }
+    }
+}
+
 pub struct Sdhci {
+    irq: Option<RefCell<IrqWait>>,
     base: *mut u8,
     base_clock: u32,
     version: u16,
@@ -130,6 +190,34 @@ impl Sdhci {
                 return Err(Error::new(ETIMEDOUT));
             }
             thread::yield_now();
+        }
+    }
+
+    /// Wait for an INT_STATUS condition: poll briefly, then sleep on the
+    /// interrupt (or poll on, without one).
+    fn wait_irq(&self, what: &str, timeout_ms: u64, mut done: impl FnMut(&Self) -> bool) -> Result<()> {
+        let start = Instant::now();
+        while start.elapsed() < POLL_BEFORE_IRQ {
+            if done(self) {
+                return Ok(());
+            }
+            std::hint::spin_loop();
+        }
+        let Some(irq) = &self.irq else {
+            return self.wait(what, timeout_ms, done);
+        };
+        let mut irq = irq.borrow_mut();
+        let timeout = Duration::from_millis(timeout_ms);
+        irq.arm(timeout.saturating_sub(start.elapsed()));
+        loop {
+            if done(self) {
+                return Ok(());
+            }
+            if start.elapsed() > timeout {
+                log::warn!("sdhcid: timeout waiting for {what}");
+                return Err(Error::new(ETIMEDOUT));
+            }
+            irq.sleep();
         }
     }
 
@@ -190,7 +278,7 @@ impl Sdhci {
         self.w32(TRANSFER_MODE, (u32::from(cmd) << 16) | u32::from(mode));
 
         let mut status = 0;
-        let r = self.wait("command complete", 1000, |s| {
+        let r = self.wait_irq("command complete", 1000, |s| {
             status = s.r32(INT_STATUS);
             status & (INT_CMD_COMPLETE | INT_ERROR) != 0
         });
@@ -210,7 +298,7 @@ impl Sdhci {
 
     fn wait_xfer_complete(&self) -> Result<()> {
         let mut status = 0;
-        self.wait("transfer complete", 2000, |s| {
+        self.wait_irq("transfer complete", 2000, |s| {
             status = s.r32(INT_STATUS);
             status & (INT_XFER_COMPLETE | INT_ERROR) != 0
         })?;
@@ -231,8 +319,9 @@ impl Sdhci {
 
     /// Reset the controller, power the card at 3.3 V and run SD
     /// identification up to 4-bit transfer mode.
-    pub fn new(base: *mut u8, dt_clock: Option<u32>) -> Result<Self> {
-        let mut this = Self { base, base_clock: 0, version: 0, rca: 0, high_capacity: false, blocks: 0 };
+    pub fn new(base: *mut u8, dt_clock: Option<u32>, irq: Option<IrqWait>) -> Result<Self> {
+        let signals = if irq.is_some() { INT_SIGNALS } else { 0 };
+        let mut this = Self { irq: irq.map(RefCell::new), base, base_clock: 0, version: 0, rca: 0, high_capacity: false, blocks: 0 };
         this.reset(RESET_ALL)?;
         this.version = this.r16(HOST_VERSION) & 0xFF;
         let caps = this.r32(CAPABILITIES);
@@ -256,7 +345,7 @@ impl Sdhci {
         this.w8(POWER_CONTROL, (0b111 << 1) | 1);
         this.w8(TIMEOUT_CONTROL, 0x0E);
         this.w32(INT_STATUS_ENABLE, 0xFFFF_FFFF);
-        this.w32(INT_SIGNAL_ENABLE, 0); // polled
+        this.w32(INT_SIGNAL_ENABLE, signals);
         this.w8(HOST_CONTROL1, 0); // 1-bit, default speed
         this.set_clock(400_000)?;
         thread::sleep(Duration::from_millis(10));
@@ -341,7 +430,7 @@ impl Sdhci {
         let ready = if read { INT_BUF_READ_READY } else { INT_BUF_WRITE_READY };
         for b in 0..count {
             let mut status = 0;
-            self.wait("buffer ready", 1000, |s| {
+            self.wait_irq("buffer ready", 1000, |s| {
                 status = s.r32(INT_STATUS);
                 status & (ready | INT_ERROR) != 0
             })?;
@@ -374,7 +463,7 @@ impl Sdhci {
         self.w16(BLOCK_COUNT, 1);
         self.command(6, arg, Resp::R1, Some(XFER_BLOCK_COUNT_EN | XFER_READ))?;
         let mut status = 0;
-        self.wait("CMD6 status", 1000, |s| {
+        self.wait_irq("CMD6 status", 1000, |s| {
             status = s.r32(INT_STATUS);
             status & (INT_BUF_READ_READY | INT_ERROR) != 0
         })?;

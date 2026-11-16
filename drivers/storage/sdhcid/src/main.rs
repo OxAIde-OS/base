@@ -22,7 +22,19 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let base = unsafe { device.map_reg(0) }.expect("sdhcid: map registers");
     let addr = device.regs.first().map(|r| r.0).unwrap_or(0);
 
-    let card = match sdhci::Sdhci::new(base, dt_clock) {
+    // Without the interrupt the driver polls (and keeps a core busy).
+    let irq = match device.open_irq(0).map_err(|e| e.to_string()).and_then(|f| {
+        sdhci::IrqWait::new(f).map_err(|e| format!("{}: irq wait: {e}", device.path))
+    }) {
+        Ok(irq) => Some(irq),
+        Err(err) => {
+            log::warn!("sdhcid: {err}; polling");
+            None
+        }
+    };
+    log::info!("sdhcid: {}: {}", device.path, if irq.is_some() { "interrupt driven" } else { "polled" });
+
+    let card = match sdhci::Sdhci::new(base, dt_clock, irq) {
         Ok(card) => card,
         Err(err) => {
             log::error!("sdhcid: {}: no usable card: {}", device.path, err);

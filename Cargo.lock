@@ -2306,6 +2306,7 @@ dependencies = [
  "daemon",
  "dt-interface",
  "log",
+ "redox_event",
 ]
 
 [[package]]

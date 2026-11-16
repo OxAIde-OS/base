@@ -6,6 +6,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+redox_event.workspace = true
 log.workspace = true
 
 common = { path = "../../common" }

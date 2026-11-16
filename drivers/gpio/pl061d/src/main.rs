@@ -113,11 +113,21 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     gpio.write(GPIOIC, mask);
     gpio.modify(GPIOIE, mask, 0);
 
+    // IRQ file reads don't block: sleep on an event queue between them.
+    let queue = event::RawEventQueue::new().expect("pl061d: event queue");
+    {
+        use std::os::fd::AsRawFd;
+        queue
+            .subscribe(irq.as_raw_fd() as usize, 0, event::EventFlags::READ)
+            .expect("pl061d: subscribe irq");
+    }
+
     daemon.ready();
 
     loop {
         let mut count = [0u8; 8];
         if irq.read(&mut count).unwrap_or(0) == 0 {
+            let _ = queue.next_event();
             continue;
         }
         let pending = gpio.read(GPIOMIS) & mask;
