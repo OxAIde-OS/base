@@ -65,9 +65,13 @@ impl Router {
                     break;
                 }
 
+                let name = dev.name().clone();
                 let Some(buf) = dev.recv(now) else {
                     break;
                 };
+                if let Some((dst, len)) = dhcp_reply_dst(buf) {
+                    info!("{name}: DHCP reply ({len} bytes) to {dst}");
+                }
 
                 self.rx_buffer
                     .enqueue(buf.len(), ())
@@ -140,6 +144,20 @@ impl Router {
             }
         }
     }
+}
+
+/// Destination of an inbound DHCP server reply (IPv4/UDP to port 68).
+fn dhcp_reply_dst(ip: &[u8]) -> Option<(std::net::Ipv4Addr, usize)> {
+    let ihl = usize::from(*ip.first()? & 0x0f) * 4;
+    if *ip.get(9)? != 17 {
+        return None;
+    }
+    let udp = ip.get(ihl..)?;
+    if u16::from_be_bytes([*udp.get(2)?, *udp.get(3)?]) != 68 {
+        return None;
+    }
+    let d = ip.get(16..20)?;
+    Some((std::net::Ipv4Addr::new(d[0], d[1], d[2], d[3]), ip.len()))
 }
 
 /// The client hardware address (BOOTP `chaddr`) of a DHCP request: an
