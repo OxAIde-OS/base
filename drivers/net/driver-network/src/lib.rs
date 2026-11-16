@@ -65,14 +65,20 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
             NetworkResource::SchemeRoot(SchemeRoot::<T>(PhantomData)),
         );
 
-        let root_id = scheme.scheme_root;
         let mut registered_name = None;
         let mut last_error = None;
 
         for name in std::iter::once(scheme_name.clone())
             .chain((2..=16).map(|n| format!("{scheme_name}-{n}")))
         {
-            scheme.scheme_root = root_id;
+            // A failed attempt consumed the root handle: its capability fd
+            // was closed, and that close removes the handle. Each retry
+            // registers a fresh root (reusing the old id gave EBADF).
+            if scheme.scheme_root.is_none() {
+                scheme.scheme_root = Some(scheme.handles.insert(NetworkResource::SchemeRoot(
+                    SchemeRoot::<T>(PhantomData),
+                )));
+            }
             scheme.scheme_name = name.clone();
             match redox_scheme::scheme::register_sync_scheme(&socket, &name, &mut scheme) {
                 Ok(()) => {
