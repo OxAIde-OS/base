@@ -15,6 +15,7 @@ const CTRL_VME: u32 = 1 << 30;
 const CTRL_PHY_RST: u32 = 1 << 31;
 
 const STATUS: u32 = 0x08;
+const STATUS_LU: u32 = 1 << 1;
 
 const FCAL: u32 = 0x28;
 const FCAH: u32 = 0x2C;
@@ -118,6 +119,11 @@ fn wrap_ring(index: usize, ring_size: usize) -> usize {
 impl NetworkAdapter for Intel8254x {
     fn mac_address(&mut self) -> [u8; 6] {
         self.mac_address
+    }
+
+    fn link_up(&mut self) -> Option<bool> {
+        let status = unsafe { self.read_reg(STATUS) };
+        Some(status & STATUS_LU != 0)
     }
 
     fn available_for_read(&mut self) -> usize {

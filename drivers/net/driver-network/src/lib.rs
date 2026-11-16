@@ -8,9 +8,16 @@ use scheme_utils::{
     resource_scheme, FpathWriter, ReadinessBased, ResourceOpenResult, ResourceSync,
 };
 use syscall::schemev2::NewFdFlags;
-use syscall::{Error, EventFlags, Result, Stat, EACCES, EAGAIN, EINVAL, EWOULDBLOCK, MODE_FILE};
+use syscall::{
+    Error, EventFlags, Result, Stat, EACCES, EAGAIN, EEXIST, EINVAL, EWOULDBLOCK, MODE_FILE,
+};
 
 pub trait NetworkAdapter {
+    /// Link (carrier) state: Some(true) up, Some(false) down, None if the driver can't tell.
+    fn link_up(&mut self) -> Option<bool> {
+        None
+    }
+
     /// The [MAC address](https://en.wikipedia.org/wiki/MAC_address) of this
     /// network adapter.
     fn mac_address(&mut self) -> [u8; 6];
@@ -57,8 +64,42 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
             NetworkSchemeData::new(adapter),
             NetworkResource::SchemeRoot(SchemeRoot::<T>(PhantomData)),
         );
-        redox_scheme::scheme::register_sync_scheme(&socket, &scheme_name, &mut scheme)
-            .expect("failed to regitster network scheme");
+
+        let root_id = scheme.scheme_root;
+        let mut registered_name = None;
+        let mut last_error = None;
+
+        for name in std::iter::once(scheme_name.clone())
+            .chain((2..=16).map(|n| format!("{scheme_name}-{n}")))
+        {
+            scheme.scheme_root = root_id;
+            scheme.scheme_name = name.clone();
+            match redox_scheme::scheme::register_sync_scheme(&socket, &name, &mut scheme) {
+                Ok(()) => {
+                    registered_name = Some(name);
+                    break;
+                }
+                Err(err) if err.errno == EEXIST => {
+                    last_error = Some(err);
+                }
+                Err(err) => {
+                    panic!("failed to register network scheme: {err}");
+                }
+            }
+        }
+
+        let registered_name = match registered_name {
+            Some(name) => name,
+            None => {
+                let err = last_error.expect("no error recorded");
+                panic!("failed to register network scheme: {err}");
+            }
+        };
+
+        if registered_name != scheme_name {
+            eprintln!("driver-network: registered scheme {registered_name}");
+        }
+
         daemon.ready();
         Self {
             scheme,
@@ -122,6 +163,7 @@ resource_scheme! {
         SchemeRoot(SchemeRoot<T>),
         Data(Data<T>),
         Mac(Mac<T>),
+        Link(Link<T>),
     }
 }
 
@@ -166,6 +208,10 @@ impl<T: NetworkAdapter> ResourceSync for SchemeRoot<T> {
             ),
             "mac" => (
                 NetworkResource::Mac(Mac(PhantomData)),
+                NewFdFlags::POSITIONED,
+            ),
+            "link" => (
+                NetworkResource::Link(Link(PhantomData)),
                 NewFdFlags::POSITIONED,
             ),
             _ => return Err(Error::new(EINVAL)),
@@ -281,6 +327,63 @@ impl<T: NetworkAdapter> ResourceSync for Mac<T> {
     fn fstat(&mut self, _scheme_data: &mut Self::SchemeData, stat: &mut Stat) -> Result<()> {
         stat.st_mode = MODE_FILE | 0o400;
         stat.st_size = 6;
+        Ok(())
+    }
+}
+
+struct Link<T>(PhantomData<T>);
+
+impl<T> std::fmt::Debug for Link<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Link").finish()
+    }
+}
+
+impl<T: NetworkAdapter> ResourceSync for Link<T> {
+    type SchemeData = NetworkSchemeData<T>;
+    type ResourceEnum = NetworkResource<T>;
+
+    fn read(
+        &mut self,
+        scheme_data: &mut Self::SchemeData,
+        buf: &mut [u8],
+        offset: u64,
+        _fcntl_flags: u32,
+    ) -> Result<usize> {
+        let text: &[u8] = match scheme_data.adapter.link_up() {
+            Some(true) => b"up\n",
+            Some(false) => b"down\n",
+            None => b"unknown\n",
+        };
+        let data = text.get(offset as usize..).unwrap_or(&[]);
+        let i = cmp::min(buf.len(), data.len());
+        buf[..i].copy_from_slice(&data[..i]);
+        Ok(i)
+    }
+
+    fn write(
+        &mut self,
+        _scheme_data: &mut Self::SchemeData,
+        _buf: &[u8],
+        _offset: u64,
+        _fcntl_flags: u32,
+    ) -> Result<usize> {
+        Err(Error::new(EINVAL))
+    }
+
+    fn fpath(&mut self, _scheme_data: &mut Self::SchemeData, w: &mut FpathWriter) -> Result<()> {
+        w.push_str("link");
+        Ok(())
+    }
+
+    fn fstat(&mut self, scheme_data: &mut Self::SchemeData, stat: &mut Stat) -> Result<()> {
+        stat.st_mode = MODE_FILE | 0o400;
+        let text: &[u8] = match scheme_data.adapter.link_up() {
+            Some(true) => b"up\n",
+            Some(false) => b"down\n",
+            None => b"unknown\n",
+        };
+        stat.st_size = text.len() as u64;
         Ok(())
     }
 }
