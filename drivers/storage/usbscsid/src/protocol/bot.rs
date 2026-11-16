@@ -186,16 +186,31 @@ impl<'a> BulkOnlyTransport<'a> {
         csw_buffer: &mut [u8; 13],
         already: bool,
     ) -> Result<(), ProtocolError> {
-        match self.bulk_in.transfer_read(&mut csw_buffer[..])? {
+        // xhcid reports a stalled endpoint as an I/O error, not as
+        // `Stalled`: treat both the same (BOT 6.7: clear the halt, then read
+        // the CSW again; reset recovery if that fails too).
+        let status = match self.bulk_in.transfer_read(&mut csw_buffer[..]) {
+            Ok(status) => status,
+            Err(err) => {
+                eprintln!("usbscsid: CSW read failed ({err}), treating as stall");
+                PortTransferStatus { kind: PortTransferStatusKind::Stalled, bytes_transferred: 0 }
+            }
+        };
+        match status {
             PortTransferStatus {
                 kind: PortTransferStatusKind::Stalled,
                 ..
             } => {
                 if already {
                     self.reset_recovery()?;
+                    return Err(ProtocolError::RecoveryFailed);
                 }
                 println!("bulk in endpoint stalled when reading CSW");
-                self.clear_stall_in()?;
+                // Clear unconditionally: xhcid may not report the halt.
+                self.bulk_in.reset(false).ok();
+                self.handle
+                    .clear_feature(PortReqRecipient::Endpoint, u16::from(self.bulk_in_addr), FEATURE_ENDPOINT_HALT)
+                    .ok();
                 self.read_csw_raw(csw_buffer, true)?;
             }
             PortTransferStatus {
