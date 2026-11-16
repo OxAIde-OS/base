@@ -19,12 +19,46 @@ counters!(
     // IRQ reactor.
     WAKE_IRQ, WAKE_TIMER, EVENTS, XFER_EVENTS,
     XFER_MATCHED_WAITING, XFER_EARLY_BUFFERED, XFER_EARLY_CLAIMED,
-    // Transfer timing (ns): doorbell -> waker called, waker -> request resumed.
-    DB_TO_WAKE_N, DB_TO_WAKE_SUM, DB_TO_WAKE_MAX,
-    WAKE_TO_RUN_N, WAKE_TO_RUN_SUM, WAKE_TO_RUN_MAX,
     // Completions that finished before the doorbell time was recorded.
     TIMING_SKIPPED,
 );
+
+/// Transfer timing buckets: bulk/interrupt IN, OUT, and other (control).
+pub const DIR_IN: usize = 0;
+pub const DIR_OUT: usize = 1;
+pub const DIR_OTHER: usize = 2;
+const DIR_NAMES: [&str; 3] = ["in", "out", "other"];
+
+/// (count, sum ns, max ns) per direction: doorbell -> waker called, and
+/// waker called -> request thread resumed.
+struct Bucket {
+    n: AtomicU64,
+    sum: AtomicU64,
+    max: AtomicU64,
+}
+#[allow(clippy::declare_interior_mutable_const)]
+const BUCKET: Bucket = Bucket {
+    n: AtomicU64::new(0),
+    sum: AtomicU64::new(0),
+    max: AtomicU64::new(0),
+};
+static DB_TO_WAKE: [Bucket; 3] = [BUCKET; 3];
+static WAKE_TO_RUN: [Bucket; 3] = [BUCKET; 3];
+
+thread_local! {
+    /// Direction of the transfer being queued on this thread; set by
+    /// `Xhci::transfer` just before `execute_transfer`, consumed when the
+    /// transfer future is created. Control transfers leave it at DIR_OTHER.
+    static NEXT_DIR: std::cell::Cell<usize> = const { std::cell::Cell::new(DIR_OTHER) };
+}
+
+pub fn set_next_dir(dir: usize) {
+    NEXT_DIR.with(|d| d.set(dir));
+}
+
+pub fn take_next_dir() -> usize {
+    NEXT_DIR.with(|d| d.replace(DIR_OTHER))
+}
 
 #[inline]
 pub fn inc(c: &AtomicU64) {
@@ -43,16 +77,33 @@ pub fn now_ns() -> u64 {
 }
 
 /// Per-transfer timestamps shared between the request thread and the reactor.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct Timing {
     pub rung: AtomicU64,
     pub woken: AtomicU64,
+    pub dir: usize,
 }
 
-fn rec(n: &AtomicU64, sum: &AtomicU64, max: &AtomicU64, ns: u64) {
-    n.fetch_add(1, Relaxed);
-    sum.fetch_add(ns, Relaxed);
-    max.fetch_max(ns, Relaxed);
+impl Timing {
+    pub fn new(dir: usize) -> Self {
+        Self {
+            rung: AtomicU64::new(0),
+            woken: AtomicU64::new(0),
+            dir,
+        }
+    }
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self::new(DIR_OTHER)
+    }
+}
+
+fn rec(b: &Bucket, ns: u64) {
+    b.n.fetch_add(1, Relaxed);
+    b.sum.fetch_add(ns, Relaxed);
+    b.max.fetch_max(ns, Relaxed);
 }
 
 /// Called on the request thread when its transfer completion is picked up.
@@ -64,13 +115,8 @@ pub fn record_timing(t: &Timing) {
         inc(&TIMING_SKIPPED);
         return;
     }
-    rec(&DB_TO_WAKE_N, &DB_TO_WAKE_SUM, &DB_TO_WAKE_MAX, woken - rung);
-    rec(
-        &WAKE_TO_RUN_N,
-        &WAKE_TO_RUN_SUM,
-        &WAKE_TO_RUN_MAX,
-        resumed.saturating_sub(woken),
-    );
+    rec(&DB_TO_WAKE[t.dir], woken - rung);
+    rec(&WAKE_TO_RUN[t.dir], resumed.saturating_sub(woken));
 }
 
 /// Pass-through helpers for the data read/write results.
@@ -93,18 +139,27 @@ pub fn data_out(r: syscall::Result<usize>) -> syscall::Result<usize> {
 /// Log and reset (max values are per interval).
 pub fn report() {
     let t = |c: &AtomicU64| c.swap(0, Relaxed);
-    let (n1, s1, m1) = (t(&DB_TO_WAKE_N), t(&DB_TO_WAKE_SUM), t(&DB_TO_WAKE_MAX));
-    let (n2, s2, m2) = (t(&WAKE_TO_RUN_N), t(&WAKE_TO_RUN_SUM), t(&WAKE_TO_RUN_MAX));
     let avg = |s: u64, n: u64| if n == 0 { 0 } else { s / n / 1000 };
+    let mut timing = String::new();
+    for (name, set) in [("doorbell->wake", &DB_TO_WAKE), ("wake->run", &WAKE_TO_RUN)] {
+        for d in 0..3 {
+            let (n, sum, max) = (t(&set[d].n), t(&set[d].sum), t(&set[d].max));
+            timing += &format!(
+                "; {name} {} n {n} avg {} us max {} us",
+                DIR_NAMES[d],
+                avg(sum, n),
+                max / 1000
+            );
+        }
+    }
     log::info!(
-        "stats: requests xfer-in {} xfer-out {} nodata {} other-ctl {}; data reads {} ({} B) writes {} ({} B); json de {} ser {}; reactor wakes irq {} timer {}, events {} (transfer {}: matched waiting {}, buffered early {}, claimed early {}); doorbell->wake n {} avg {} us max {} us; wake->run n {} avg {} us max {} us (timing skipped {})",
+        "stats: requests xfer-in {} xfer-out {} nodata {} other-ctl {}; data reads {} ({} B) writes {} ({} B); json de {} ser {}; reactor wakes irq {} timer {}, events {} (transfer {}: matched waiting {}, buffered early {}, claimed early {}){} (timing skipped {})",
         t(&REQ_XFER_IN), t(&REQ_XFER_OUT), t(&REQ_XFER_NODATA), t(&REQ_CTL_OTHER),
         t(&DATA_READS), t(&BYTES_IN), t(&DATA_WRITES), t(&BYTES_OUT),
         t(&JSON_DE), t(&JSON_SER),
         t(&WAKE_IRQ), t(&WAKE_TIMER), t(&EVENTS), t(&XFER_EVENTS),
         t(&XFER_MATCHED_WAITING), t(&XFER_EARLY_BUFFERED), t(&XFER_EARLY_CLAIMED),
-        n1, avg(s1, n1), m1 / 1000,
-        n2, avg(s2, n2), m2 / 1000,
+        timing,
         t(&TIMING_SKIPPED),
     );
 }

@@ -332,6 +332,11 @@ pub struct Xhci<const N: usize> {
     /// endpoint; recovering from a STALL moves the ring's dequeue pointer to
     /// the enqueue pointer, which would silently drop a request another
     /// driver had queued behind the failed one.
+    /// Reusable DMA buffers for bulk/interrupt data transfers, one per
+    /// endpoint. A buffer is *taken out* of the map for the duration of a
+    /// transfer and put back after it completed normally, so two requests can
+    /// never share one. Dropped when the device is detached or reconfigured.
+    pub(crate) dma_pool: Mutex<std::collections::HashMap<(PortId, EndpNum), common::dma::Dma<[u8]>>>,
     pub(crate) control_locks: Mutex<std::collections::HashMap<PortId, Arc<Mutex<()>>>>,
     /// Slots enabled by an attach that has not finished yet. If the attach
     /// future is dropped (enumerator timeout), the enumerator disables the
@@ -589,6 +594,7 @@ impl<const N: usize> Xhci<N> {
             device_enumerator: Mutex::new(None),
             device_enumerator_sender,
             device_enumerator_receiver,
+            dma_pool: Mutex::new(std::collections::HashMap::new()),
             control_locks: Mutex::new(std::collections::HashMap::new()),
             attaching_slots: Mutex::new(std::collections::HashMap::new()),
         };
@@ -1122,6 +1128,7 @@ impl<const N: usize> Xhci<N> {
     }
 
     pub async fn detach_device(&self, port_id: PortId) -> Result<bool> {
+        self.free_dma_pool(port_id);
         if let Some(children) = self.drivers.remove(&port_id) {
             for mut child in children {
                 debug!("killing driver process {} for port {}", child.id(), port_id);

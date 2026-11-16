@@ -919,7 +919,7 @@ impl<const N: usize> Xhci<N> {
                     last_phys_ptr,
                 },
                 message: Arc::new(Mutex::new(None)),
-                timing: Arc::default(),
+                timing: Arc::new(crate::stats::Timing::new(crate::stats::take_next_dir())),
             },
             sender: self.irq_reactor_sender.clone(),
             doorbell_opt: Some(doorbell),

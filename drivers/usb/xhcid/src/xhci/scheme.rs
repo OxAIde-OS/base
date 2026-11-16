@@ -1349,7 +1349,40 @@ impl<const N: usize> Xhci<N> {
         Ok(())
     }
 
+    /// Drop the cached transfer buffers of a port (detach / reconfigure).
+    pub(crate) fn free_dma_pool(&self, port: PortId) {
+        self.dma_pool.lock().unwrap().retain(|(p, _), _| *p != port);
+    }
+
+    /// A buffer of at least `len` bytes for this endpoint. Taken out of the
+    /// pool (so it is exclusively ours), or newly allocated and zeroed. A
+    /// reused buffer is NOT zeroed: reads overwrite it and only the bytes
+    /// the device wrote are copied out; writes use only their own length.
+    fn take_dma(&self, port: PortId, endp: EndpNum, len: usize) -> Result<Dma<[u8]>> {
+        if let Some(buf) = self.dma_pool.lock().unwrap().remove(&(port, endp)) {
+            if buf.len() >= len {
+                return Ok(buf);
+            }
+            // Too small: drop it and grow.
+        }
+        unsafe { self.alloc_dma_zeroed_unsized(len) }
+    }
+
+    /// Return a buffer after its transfer completed normally. If another
+    /// request put one back meanwhile, keep the larger.
+    fn put_dma(&self, port: PortId, endp: EndpNum, buf: Dma<[u8]>) {
+        let mut pool = self.dma_pool.lock().unwrap();
+        match pool.get(&(port, endp)) {
+            Some(old) if old.len() >= buf.len() => {}
+            _ => {
+                pool.insert((port, endp), buf);
+            }
+        }
+    }
+
     async fn configure_endpoints(&self, port: PortId, json_buf: &[u8]) -> Result<()> {
+        // Endpoints are about to change; drop the cached buffers.
+        self.free_dma_pool(port);
         let mut req: ConfigureEndpointsReq =
             {
                 crate::stats::inc(&crate::stats::JSON_DE);
@@ -1408,18 +1441,24 @@ impl<const N: usize> Xhci<N> {
         if buf.is_empty() {
             return Err(Error::new(EINVAL));
         }
-        let dma_buffer = unsafe { self.alloc_dma_zeroed_unsized(buf.len())? };
+        let len = buf.len();
+        let dma_buffer = self.take_dma(port_num, endp_num, len)?;
 
         let (completion_code, bytes_transferred, dma_buffer) = self
             .transfer(
                 port_num,
                 endp_num,
                 Some(dma_buffer),
+                len,
                 PortReqDirection::DeviceToHost,
             )
             .await?;
 
-        buf.copy_from_slice(&*dma_buffer.as_ref().unwrap());
+        // Only what the device wrote (uncached memory is slow to read).
+        let dma_buffer = dma_buffer.unwrap();
+        let n = cmp::min(bytes_transferred as usize, len);
+        buf[..n].copy_from_slice(&dma_buffer[..n]);
+        self.put_dma(port_num, endp_num, dma_buffer);
         Ok((completion_code, bytes_transferred))
     }
     async fn transfer_write(
@@ -1431,8 +1470,8 @@ impl<const N: usize> Xhci<N> {
         if sbuf.is_empty() {
             return Err(Error::new(EINVAL));
         }
-        let mut dma_buffer = unsafe { self.alloc_dma_zeroed_unsized(sbuf.len()) }?;
-        dma_buffer.copy_from_slice(sbuf);
+        let mut dma_buffer = self.take_dma(port_num, endp_num, sbuf.len())?;
+        dma_buffer[..sbuf.len()].copy_from_slice(sbuf);
 
         trace!(
             "TRANSFER_WRITE port {} ep {}, buffer at {:p}, size {}, dma buffer {:?}",
@@ -1443,14 +1482,18 @@ impl<const N: usize> Xhci<N> {
             DmaSliceDbg(&dma_buffer)
         );
 
-        let (completion_code, bytes_transferred, _) = self
+        let (completion_code, bytes_transferred, dma_buffer) = self
             .transfer(
                 port_num,
                 endp_num,
                 Some(dma_buffer),
+                sbuf.len(),
                 PortReqDirection::HostToDevice,
             )
             .await?;
+        if let Some(dma_buffer) = dma_buffer {
+            self.put_dma(port_num, endp_num, dma_buffer);
+        }
         Ok((completion_code, bytes_transferred))
     }
     pub const fn def_control_endp_doorbell() -> u32 {
@@ -1468,6 +1511,8 @@ impl<const N: usize> Xhci<N> {
         port_num: PortId,
         endp_num: EndpNum,
         dma_buf: Option<Dma<[u8]>>,
+        // Bytes to transfer; the buffer may be larger (reused).
+        len: usize,
         direction: PortReqDirection,
     ) -> Result<(u8, u32, Option<Dma<[u8]>>)> {
         let mut port_state = self
@@ -1493,7 +1538,7 @@ impl<const N: usize> Xhci<N> {
         let max_transfer_size = 65536u32;
 
         let (buffer, idt, estimated_td_size) = {
-            let (buffer, idt) = if dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0) <= 8
+            let (buffer, idt) = if dma_buf.as_ref().map(|_| len).unwrap_or(0) <= 8
                 && max_packet_size >= 8
                 && direction != EndpDirection::In
             {
@@ -1501,7 +1546,7 @@ impl<const N: usize> Xhci<N> {
                     .as_ref()
                     .map(|sbuf| {
                         let mut bytes = [0u8; 8];
-                        bytes[..sbuf.len()].copy_from_slice(&sbuf);
+                        bytes[..len].copy_from_slice(&sbuf[..len]);
                         (u64::from_le_bytes(bytes), true)
                     })
                     .unwrap_or((0, false))
@@ -1514,7 +1559,7 @@ impl<const N: usize> Xhci<N> {
             let estimated_td_size = cmp::min(
                 u8::try_from(
                     div_round_up(
-                        dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0),
+                        len,
                         max_transfer_size as usize,
                     ) * size_of::<Trb>(),
                 )
@@ -1527,7 +1572,7 @@ impl<const N: usize> Xhci<N> {
 
         let stream_id = 1u16;
 
-        let mut bytes_left = dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0);
+        let mut bytes_left = len;
         let mut trb_addr: u64 = buffer;
         // Leave room for the link TRB and one transfer still in flight
         // (+1: splitting at 64 KiB boundaries can add a TRB).
@@ -1537,6 +1582,11 @@ impl<const N: usize> Xhci<N> {
 
         drop(port_state);
 
+        crate::stats::set_next_dir(if direction == EndpDirection::In {
+            crate::stats::DIR_IN
+        } else {
+            crate::stats::DIR_OUT
+        });
         let event = self
             .execute_transfer(
                 port_num,
@@ -1603,7 +1653,7 @@ impl<const N: usize> Xhci<N> {
 
         let bytes_transferred = dma_buf
             .as_ref()
-            .map(|buf| buf.len() as u32 - event.transfer_length())
+            .map(|_| (len as u32).saturating_sub(event.transfer_length()))
             .unwrap_or(0);
 
         Ok((event.completion_code(), bytes_transferred, dma_buf))
@@ -2935,7 +2985,7 @@ impl<const N: usize> Xhci<N> {
                         // Yield the result directly because no bytes have to be sent or received
                         // beforehand.
                         let (completion_code, bytes_transferred, _) = self
-                            .transfer(port_num, endp_num, None, PortReqDirection::DeviceToHost)
+                            .transfer(port_num, endp_num, None, 0, PortReqDirection::DeviceToHost)
                             .await?;
                         if bytes_transferred > 0 {
                             return Err(Error::new(EIO));
