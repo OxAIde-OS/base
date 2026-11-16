@@ -113,6 +113,11 @@ fn chip_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
         log::warn!("wilcd: clock status bit not set after 5 trials, proceeding anyway with chip probe");
     }
 
+    // Ensure Function 1 CSA is enabled after wakeup
+    if let Err(err) = sdhci.wilc_enable_csa() {
+        log::warn!("wilcd: failed to re-enable CSA after wakeup: {err}");
+    }
+
     Ok(())
 }
 
