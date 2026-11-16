@@ -14,7 +14,8 @@
 //!   wakes main through a pipe.
 //! * link: polls the PHY once a second and reprograms the MAC on changes.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::fs::File;
 use std::io::{PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,6 +45,13 @@ static TX_TRANSFERS: AtomicU64 = AtomicU64::new(0);
 static MAIN_EVENTS: AtomicU64 = AtomicU64::new(0);
 static MAIN_EVENTS_RX: AtomicU64 = AtomicU64::new(0);
 static RX_DELIVERED: AtomicU64 = AtomicU64::new(0);
+/// Pipelined rx order gate (see RxOrder): workers waiting for their turn,
+/// next sequence expected (0 = unknown), highest sequence completed, and
+/// deliveries that skipped a missing sequence number.
+static GATE_WAITING: AtomicU64 = AtomicU64::new(0);
+static GATE_NEXT: AtomicU64 = AtomicU64::new(0);
+static GATE_MAX_SEQ: AtomicU64 = AtomicU64::new(0);
+static GATE_FORCED: AtomicU64 = AtomicU64::new(0);
 
 mod device;
 mod framing;
@@ -251,30 +259,146 @@ fn rx_thread(
             }
         };
 
-        let mut new_frames = 0;
-        {
-            let mut q = queue.lock().unwrap();
-            let stats = framing::parse_rx(&buf[..len.min(buf.len())], |frame| {
-                if q.len() < RX_QUEUE_MAX {
-                    q.push_back(frame.to_vec());
-                    new_frames += 1;
+        rx_deliver(&buf[..len.min(buf.len())], &queue, &mut wake, &wake_pending);
+    }
+}
+
+/// Split one bulk-in transfer into frames, queue them and wake the main loop.
+fn rx_deliver(
+    data: &[u8],
+    queue: &Mutex<VecDeque<Vec<u8>>>,
+    wake: &mut PipeWriter,
+    wake_pending: &AtomicBool,
+) {
+    let len = data.len();
+    let mut new_frames = 0;
+    {
+        let mut q = queue.lock().unwrap();
+        let stats = framing::parse_rx(data, |frame| {
+            if q.len() < RX_QUEUE_MAX {
+                q.push_back(frame.to_vec());
+                new_frames += 1;
+            }
+        });
+        RX_FRAMES.fetch_add(stats.frames as u64, Ordering::Relaxed);
+        RX_BAD_FCS.fetch_add(stats.bad_fcs as u64, Ordering::Relaxed);
+        RX_ERRORS.fetch_add(stats.errors as u64, Ordering::Relaxed);
+        if stats.malformed {
+            RX_BAD.fetch_add(1, Ordering::Relaxed);
+            log::debug!("malformed rx transfer of {} bytes", len);
+        }
+    }
+    // Wake the scheme loop, at most one byte in flight so the pipe can
+    // never fill up and block this thread.
+    if new_frames > 0 && !wake_pending.swap(true, Ordering::AcqRel) {
+        if let Err(err) = wake.write_all(&[1]) {
+            log::error!("failed to wake main loop: {}", err);
+        }
+    }
+}
+
+/// Ordered delivery for the pipelined receive: transfers complete on the ring
+/// in order, but the threads that waited for them may wake in any order.
+/// Each carries xhcid's queue sequence number; frames are delivered in
+/// sequence. `next` is unknown at start and after an error (sequence numbers
+/// of failed transfers are lost); then the lowest completed one goes first.
+struct RxOrder {
+    state: Mutex<RxOrderState>,
+    cv: Condvar,
+    /// Number of workers: when all of them are waiting at the gate, the
+    /// missing sequence number can't be coming and the lowest goes ahead.
+    workers: usize,
+}
+
+struct RxOrderState {
+    /// Other workers wait until the first transfer has completed, so `next`
+    /// is known before more than one is in flight.
+    primed: bool,
+    next: Option<u64>,
+    ready: BTreeSet<u64>,
+}
+
+fn rx_pipeline_worker(
+    index: usize,
+    mut xfer: File,
+    ctl: Arc<Mutex<XhciEndpHandle>>,
+    order: Arc<RxOrder>,
+    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    mut wake: PipeWriter,
+    wake_pending: Arc<AtomicBool>,
+) {
+    if index > 0 {
+        let mut st = order.state.lock().unwrap();
+        while !st.primed {
+            st = order.cv.wait(st).unwrap();
+        }
+    }
+    let mut buf = vec![0u8; 8 + RX_BUF_SIZE];
+    let mut failures = 0u32;
+    loop {
+        let n = match xfer.read(&mut buf) {
+            Ok(n) if n >= 8 => {
+                failures = 0;
+                n
+            }
+            res => {
+                failures += 1;
+                match res {
+                    Ok(n) => log::warn!("rx short xfer read of {n} bytes ({}/{})", failures, RX_MAX_FAILURES),
+                    Err(err) => log::warn!("rx failed ({}/{}): {}", failures, RX_MAX_FAILURES, err),
                 }
-            });
-            RX_FRAMES.fetch_add(stats.frames as u64, Ordering::Relaxed);
-            RX_BAD_FCS.fetch_add(stats.bad_fcs as u64, Ordering::Relaxed);
-            RX_ERRORS.fetch_add(stats.errors as u64, Ordering::Relaxed);
-            if stats.malformed {
-                RX_BAD.fetch_add(1, Ordering::Relaxed);
-                log::debug!("malformed rx transfer of {} bytes", len);
+                if failures >= RX_MAX_FAILURES {
+                    log::error!("too many rx failures, assuming adapter was unplugged");
+                    process::exit(1);
+                }
+                {
+                    // Sequence numbers are lost with the failed transfer.
+                    let mut st = order.state.lock().unwrap();
+                    st.primed = true;
+                    st.next = None;
+                    GATE_NEXT.store(0, Ordering::Relaxed);
+                    order.cv.notify_all();
+                }
+                let _ = ctl.lock().unwrap().reset(false);
+                thread::sleep(Duration::from_millis(100));
+                continue;
             }
-        }
-        // Wake the scheme loop, at most one byte in flight so the pipe can
-        // never fill up and block this thread.
-        if new_frames > 0 && !wake_pending.swap(true, Ordering::AcqRel) {
-            if let Err(err) = wake.write_all(&[1]) {
-                log::error!("failed to wake main loop: {}", err);
+        };
+        let seq = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        let len = n - 8;
+        RX_XFERS.fetch_add(1, Ordering::Relaxed);
+        RX_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+
+        let mut st = order.state.lock().unwrap();
+        st.ready.insert(seq);
+        GATE_MAX_SEQ.fetch_max(seq, Ordering::Relaxed);
+        loop {
+            let lowest = st.ready.first() == Some(&seq);
+            let all_here = st.ready.len() >= order.workers;
+            let my_turn = match st.next {
+                Some(next) => seq <= next || (lowest && all_here),
+                None => lowest,
+            };
+            if my_turn {
+                if matches!(st.next, Some(next) if seq > next) {
+                    GATE_FORCED.fetch_add(1, Ordering::Relaxed);
+                    log::warn!("rx order gate: sequence {} missing, delivering {}", st.next.unwrap(), seq);
+                }
+                break;
             }
+            GATE_WAITING.fetch_add(1, Ordering::Relaxed);
+            st = order.cv.wait(st).unwrap();
+            GATE_WAITING.fetch_sub(1, Ordering::Relaxed);
         }
+        // Deliver while holding the order lock so the next one can't pass us.
+        rx_deliver(&buf[8..8 + len], &queue, &mut wake, &wake_pending);
+        st.ready.remove(&seq);
+        st.next = Some(seq + 1);
+        GATE_NEXT.store(seq + 1, Ordering::Relaxed);
+        st.primed = true;
+        drop(st);
+        // Wake everyone: only the thread holding `next` may go on.
+        order.cv.notify_all();
     }
 }
 
@@ -285,7 +409,7 @@ fn link_thread(dev: Lan75xx, link_up: Arc<AtomicBool>, initial: Option<device::L
         ticks += 1;
         if ticks % 30 == 0 {
             log::info!(
-                "stats: rx xfers {} bytes {} frames {} malformed {} bad-fcs {} errors {} delivered {}; tx calls {} dropped {} frames {} in {} transfers, errors {}; main events {} (rx pipe {}) link {}",
+                "stats: rx xfers {} bytes {} frames {} malformed {} bad-fcs {} errors {} delivered {}; tx calls {} dropped {} frames {} in {} transfers, errors {}; main events {} (rx pipe {}) link {}; rx gate: waiting {} next {} max seq {} forced {}",
                 RX_XFERS.load(Ordering::Relaxed),
                 RX_BYTES.load(Ordering::Relaxed),
                 RX_FRAMES.load(Ordering::Relaxed),
@@ -301,6 +425,10 @@ fn link_thread(dev: Lan75xx, link_up: Arc<AtomicBool>, initial: Option<device::L
                 MAIN_EVENTS.load(Ordering::Relaxed),
                 MAIN_EVENTS_RX.load(Ordering::Relaxed),
                 link_up.load(Ordering::Relaxed),
+                GATE_WAITING.load(Ordering::Relaxed),
+                GATE_NEXT.load(Ordering::Relaxed),
+                GATE_MAX_SEQ.load(Ordering::Relaxed),
+                GATE_FORCED.load(Ordering::Relaxed),
             );
         }
         match dev.poll_link() {
@@ -383,6 +511,32 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         .open_endpoint(eps.bulk_out)
         .expect("lan75xxd: failed to open bulk out endpoint");
 
+    // Pipelined receive: N bulk-in reads queued at once through xhcid's
+    // stateless `xfer` handles (the ctl/data pair allows one transfer at a
+    // time per endpoint). LAN75XX_RX_INFLIGHT=1 keeps the single ctl/data read.
+    let rx_inflight: usize = env::var("LAN75XX_RX_INFLIGHT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1usize)
+        .clamp(1, 8);
+    let mut rx_xfers: Vec<File> = Vec::new();
+    if rx_inflight > 1 {
+        for _ in 0..rx_inflight {
+            match handle.open_endpoint_xfer(eps.bulk_in) {
+                Ok(f) => rx_xfers.push(f),
+                Err(err) => {
+                    log::warn!("cannot open xfer handle ({err}); rx not pipelined");
+                    rx_xfers.clear();
+                    break;
+                }
+            }
+        }
+    }
+    log::info!(
+        "rx in flight: {}",
+        if rx_xfers.is_empty() { 1 } else { rx_xfers.len() }
+    );
+
     // The LAN7500 is a USB 2.0 device: always high speed when it works well.
     let dev = Lan75xx::new(handle, true);
     let mac = match dev.init() {
@@ -440,13 +594,33 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let (mut wake_rx, wake_tx) = std::io::pipe().expect("lan75xxd: failed to create pipe");
     let wake_pending = Arc::new(AtomicBool::new(false));
 
-    {
+    if rx_xfers.is_empty() {
         let q = rx_queue.clone();
         let pending = wake_pending.clone();
         thread::Builder::new()
             .name("lan75xxd-rx".into())
             .spawn(move || rx_thread(bulk_in, q, wake_tx, pending))
             .expect("lan75xxd: failed to spawn rx thread");
+    } else {
+        let ctl = Arc::new(Mutex::new(bulk_in));
+        let order = Arc::new(RxOrder {
+            state: Mutex::new(RxOrderState {
+                primed: false,
+                next: None,
+                ready: BTreeSet::new(),
+            }),
+            cv: Condvar::new(),
+            workers: rx_xfers.len(),
+        });
+        for (i, xfer) in rx_xfers.into_iter().enumerate() {
+            let (ctl, order) = (ctl.clone(), order.clone());
+            let (q, pending) = (rx_queue.clone(), wake_pending.clone());
+            let wake = wake_tx.try_clone().expect("lan75xxd: failed to clone wake pipe");
+            thread::Builder::new()
+                .name(format!("lan75xxd-rx{i}"))
+                .spawn(move || rx_pipeline_worker(i, xfer, ctl, order, q, wake, pending))
+                .expect("lan75xxd: failed to spawn rx thread");
+        }
     }
     {
         let up = link_up.clone();
