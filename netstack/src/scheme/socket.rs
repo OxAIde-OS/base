@@ -140,7 +140,7 @@ where
             let socket = socket_set.get_mut::<SocketT>(socket_handle);
 
             if events & syscall::EVENT_READ.bits() == syscall::EVENT_READ.bits()
-                && (socket.can_recv(data) || !socket.may_recv())
+                && (socket.can_recv(data) || socket.at_eof(data))
             {
                 if !*read_notified {
                     *read_notified = true;
@@ -185,6 +185,13 @@ where
     fn can_send(&self) -> bool;
     fn can_recv(&mut self, data: &Self::DataT) -> bool;
     fn may_recv(&self) -> bool;
+
+    /// Whether the handle should be reported readable because nothing
+    /// more can arrive (end of stream). Listening sockets never are: for
+    /// them readable means a connection to accept (`can_recv`).
+    fn at_eof(&self, _data: &Self::DataT) -> bool {
+        !self.may_recv()
+    }
 
     fn hop_limit(&self) -> u8;
     fn set_hop_limit(&mut self, hop_limit: u8);
