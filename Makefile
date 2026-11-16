@@ -173,6 +173,11 @@ install-base: base $(SYSROOT)/bin/redoxfs
 	cp "$(SRC_DIR)/drivers/initfs.toml" "$(BUILD_DIR)/initfs/lib/pcid.d/initfs.toml"
 	@mkdir -p "$(BUILD_DIR)/initfs/lib/xhcid.d"
 	cp "$(SRC_DIR)/drivers/usb/xhcid/initfs.toml" "$(BUILD_DIR)/initfs/lib/xhcid.d/initfs.toml"
+# xhcid single-threaded spawner (opt-in): enabled when the source tree has
+# drivers/usb/xhcid/spawner.enable; the initfs xhcid reads /scheme/initfs/etc.
+	if [ -f "$(SRC_DIR)/drivers/usb/xhcid/spawner.enable" ]; then \
+		mkdir -p "$(BUILD_DIR)/initfs/etc" && touch "$(BUILD_DIR)/initfs/etc/xhcid-spawner"; \
+	fi
 # Build initfs
 	$(CARGO_HOST) run --manifest-path "$(SRC_DIR)/initfs/tools/Cargo.toml" --bin redox-initfs-ar -- \
 		"$(BUILD_DIR)/initfs" "$(TARGET_DIR)/bootstrap" -o "$(BUILD_DIR)/initfs.img"
