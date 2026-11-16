@@ -37,7 +37,23 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let card = match sdhci::Sdhci::new(base, dt_clock, irq) {
         Ok(card) => card,
         Err(err) => {
-            log::error!("sdhcid: {}: no usable card: {}", device.path, err);
+            // Not a memory card. An SDIO card (Wi-Fi module)? Identify it.
+            match sdhci::Sdhci::probe_sdio(base, dt_clock) {
+                Ok(id) => log::info!(
+                    "sdhcid: {}: SDIO card, {} function(s), CCCR rev {:#x}, SDIO rev {:#x}, manufacturer/card {}",
+                    device.path,
+                    id.functions,
+                    id.cccr_rev & 0xF,
+                    id.sdio_rev,
+                    id.manfid.map_or("unknown".to_string(), |(m, c)| format!("{m:#06x}:{c:#06x}"))
+                ),
+                Err(sdio) => log::error!(
+                    "sdhcid: {}: no usable card: {} (not SDIO either: {})",
+                    device.path,
+                    err,
+                    sdio
+                ),
+            }
             daemon.ready();
             process::exit(0);
         }

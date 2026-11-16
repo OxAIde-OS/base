@@ -319,7 +319,9 @@ impl Sdhci {
 
     /// Reset the controller, power the card at 3.3 V and run SD
     /// identification up to 4-bit transfer mode.
-    pub fn new(base: *mut u8, dt_clock: Option<u32>, irq: Option<IrqWait>) -> Result<Self> {
+    /// Reset the controller, power the bus and run the 400 kHz
+    /// identification clock: everything before the first card command.
+    fn controller(base: *mut u8, dt_clock: Option<u32>, irq: Option<IrqWait>) -> Result<Self> {
         let signals = if irq.is_some() { INT_SIGNALS } else { 0 };
         let mut this = Self { irq: irq.map(RefCell::new), base, base_clock: 0, version: 0, rca: 0, high_capacity: false, blocks: 0 };
         this.reset(RESET_ALL)?;
@@ -349,6 +351,12 @@ impl Sdhci {
         this.w8(HOST_CONTROL1, 0); // 1-bit, default speed
         this.set_clock(400_000)?;
         thread::sleep(Duration::from_millis(10));
+        Ok(this)
+    }
+
+    pub fn new(base: *mut u8, dt_clock: Option<u32>, irq: Option<IrqWait>) -> Result<Self> {
+        let mut this = Self::controller(base, dt_clock, irq)?;
+        let caps = this.r32(CAPABILITIES);
 
         // Identification
         this.command(0, 0, Resp::None, None)?;
@@ -456,7 +464,88 @@ impl Sdhci {
     }
 }
 
+/// What an SDIO card says about itself (SDIO Simplified Specification:
+/// CMD5 OCR, CCCR, common CIS).
+#[derive(Debug)]
+pub struct SdioId {
+    pub functions: u8,
+    pub cccr_rev: u8,
+    pub sdio_rev: u8,
+    /// CISTPL_MANFID: (TPLMID_MANF, TPLMID_CARD)
+    pub manfid: Option<(u16, u16)>,
+}
+
 impl Sdhci {
+    /// Identify an SDIO card (Wi-Fi modules): CMD5 until ready, CMD3, CMD7,
+    /// then CMD52 reads of the CCCR and the common CIS. Polled; leaves the
+    /// card selected and idle.
+    pub fn probe_sdio(base: *mut u8, dt_clock: Option<u32>) -> Result<SdioId> {
+        let mut this = Self::controller(base, dt_clock, None)?;
+        // CMD0 is ignored by I/O-only cards but resets a combo card's memory part.
+        let _ = this.command(0, 0, Resp::None, None);
+        // CMD5 with argument 0 asks for the OCR (R4: no CRC, no index).
+        let ocr = this.command(5, 0, Resp::R3, None)?[0];
+        let functions = ((ocr >> 28) & 0x7) as u8;
+        let start = Instant::now();
+        loop {
+            let r = this.command(5, ocr & 0x00FF_FF00, Resp::R3, None)?[0];
+            if r & (1 << 31) != 0 {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(1) {
+                log::warn!("sdhcid: SDIO card stays busy (CMD5 {:#010x})", r);
+                return Err(Error::new(ETIMEDOUT));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        this.rca = this.command(3, 0, Resp::R1, None)?[0] >> 16;
+        this.command(7, this.rca << 16, Resp::R1b, None)?;
+
+        let cccr = this.cmd52_read(0, 0x00)?;
+        let sdio_rev = this.cmd52_read(0, 0x01)?;
+        let cis = u32::from(this.cmd52_read(0, 0x09)?)
+            | u32::from(this.cmd52_read(0, 0x0A)?) << 8
+            | u32::from(this.cmd52_read(0, 0x0B)?) << 16;
+        // Walk the tuple chain (code, link, body) for CISTPL_MANFID (0x20).
+        let mut manfid = None;
+        let mut at = cis;
+        for _ in 0..64 {
+            let code = this.cmd52_read(0, at)?;
+            if code == 0xFF {
+                break;
+            }
+            if code == 0x00 {
+                at += 1;
+                continue;
+            }
+            let link = this.cmd52_read(0, at + 1)?;
+            if code == 0x20 && link >= 4 {
+                let mut b = [0u8; 4];
+                for (i, v) in b.iter_mut().enumerate() {
+                    *v = this.cmd52_read(0, at + 2 + i as u32)?;
+                }
+                manfid = Some((u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]])));
+                break;
+            }
+            if link == 0xFF {
+                break;
+            }
+            at += 2 + u32::from(link);
+        }
+        Ok(SdioId { functions, cccr_rev: cccr, sdio_rev, manfid })
+    }
+
+    /// CMD52 IO_RW_DIRECT read of one byte (R5: flags in 15:8, data in 7:0).
+    fn cmd52_read(&self, function: u32, addr: u32) -> Result<u8> {
+        let arg = (function & 7) << 28 | (addr & 0x1_FFFF) << 9;
+        let r = self.command(52, arg, Resp::R1, None)?[0];
+        if r & 0xCB00 != 0 {
+            log::warn!("sdhcid: CMD52 {function}:{addr:#x} flags {:#04x}", (r >> 8) & 0xFF);
+            return Err(Error::new(EIO));
+        }
+        Ok(r as u8)
+    }
+
     /// CMD6 SWITCH_FUNC with a 64-byte status block read back.
     fn switch_function(&self, arg: u32) -> Result<[u8; 64]> {
         self.w16(BLOCK_SIZE, 64);
