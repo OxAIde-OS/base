@@ -78,12 +78,25 @@ impl Router {
                 let dst_addr = IpAddress::Ipv4(packet.dst_addr());
                 if packet.dst_addr().is_broadcast() {
                     let buf = packet.into_inner();
-                    for dev in self.devices.borrow_mut().iter_mut() {
+                    let mut devices = self.devices.borrow_mut();
+                    // A DHCP client broadcast belongs on the interface whose
+                    // MAC it carries, or another link's server answers it.
+                    if let Some(mac) = dhcp_client_mac(buf) {
+                        if let Some(dev) = devices
+                            .iter_mut()
+                            .find(|dev| dev.mac_address() == Some(mac))
+                        {
+                            dev.send(dst_addr, buf, now);
+                            continue;
+                        }
+                    }
+                    for dev in devices.iter_mut() {
                         dev.send(dst_addr, buf, now)
                     }
                 } else {
                     let route_table = self.route_table.borrow();
-                    let Some(rule) = route_table.lookup_rule(&dst_addr) else {
+                    let src_addr = IpAddress::Ipv4(packet.src_addr());
+                    let Some(rule) = route_table.lookup_rule_from(&dst_addr, &src_addr) else {
                         warn!("No route found for destination: {}", dst_addr);
                         continue;
                     };
@@ -111,6 +124,24 @@ impl Router {
             }
         }
     }
+}
+
+/// The client hardware address (BOOTP `chaddr`) of a DHCP request: an
+/// IPv4/UDP packet to port 67 with an Ethernet (htype 1, hlen 6) address.
+fn dhcp_client_mac(ip: &[u8]) -> Option<smoltcp::wire::EthernetAddress> {
+    let ihl = usize::from(*ip.first()? & 0x0f) * 4;
+    if *ip.get(9)? != 17 {
+        return None;
+    }
+    let udp = ip.get(ihl..)?;
+    if u16::from_be_bytes([*udp.get(2)?, *udp.get(3)?]) != 67 {
+        return None;
+    }
+    let bootp = udp.get(8..)?;
+    if bootp.get(0..3)? != [1, 1, 6] {
+        return None;
+    }
+    Some(smoltcp::wire::EthernetAddress::from_bytes(bootp.get(28..34)?))
 }
 
 impl Device for Router {

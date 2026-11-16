@@ -13,9 +13,7 @@ use smoltcp::iface::{Config, Interface as SmoltcpInterface};
 use smoltcp::phy::Tracer;
 use smoltcp::socket::AnySocket;
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{
-    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address,
-};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
 use syscall::data::TimeSpec;
 use syscall::{self, Error as SyscallError};
 
@@ -25,7 +23,8 @@ use self::netcfg::NetCfgScheme;
 use self::tcp::TcpScheme;
 use self::udp::UdpScheme;
 use crate::error::{Error, Result};
-use crate::link::ethernet::EthernetLink;
+use crate::EventSource;
+use event::EventQueue;
 use crate::link::loopback::LoopbackDevice;
 use crate::link::{DeviceList, LinkDevice};
 use crate::router::route_table::{RouteTable, Rule};
@@ -33,6 +32,7 @@ use crate::router::Router;
 use crate::scheme::smoltcp::iface::SocketSet as SmoltcpSocketSet;
 use crate::scheme::socket::{Handle, SchemeSocket, SocketScheme};
 
+mod adapters;
 mod icmp;
 mod ip;
 mod netcfg;
@@ -54,6 +54,10 @@ fn getcfg(key: &str) -> Result<String> {
 }
 
 pub struct Smolnetd {
+    event_queue: Rc<EventQueue<EventSource>>,
+    devices: Rc<RefCell<DeviceList>>,
+    route_table: Rc<RefCell<RouteTable>>,
+    adapters: adapters::Adapters,
     router_device: Tracer<Router>,
     iface: Interface,
     time_file: File,
@@ -75,8 +79,7 @@ impl Smolnetd {
     pub const MAX_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
     pub fn new(
-        network_file: Fd,
-        hardware_addr: EthernetAddress,
+        event_queue: Rc<EventQueue<EventSource>>,
         ip_file: Socket,
         udp_file: Socket,
         tcp_file: Socket,
@@ -119,15 +122,13 @@ impl Smolnetd {
             "127.0.0.1".parse().unwrap(),
         ));
 
-        let mut eth0 = EthernetLink::new("eth0", unsafe {
-            File::from_raw_fd(network_file.into_raw() as RawFd)
-        });
-        eth0.set_mac_address(hardware_addr);
-
         devices.borrow_mut().push(loopback);
-        devices.borrow_mut().push(eth0);
 
         Ok(Smolnetd {
+            event_queue,
+            devices: Rc::clone(&devices),
+            route_table: Rc::clone(&route_table),
+            adapters: adapters::Adapters::default(),
             iface: Rc::clone(&iface),
             router_device: network_device,
             socket_set: Rc::clone(&socket_set),
@@ -200,6 +201,9 @@ impl Smolnetd {
     }
 
     pub fn on_time_event(&mut self) -> Result<()> {
+        if self.adapters.scan_due() {
+            self.scan_adapters();
+        }
         let timeout = self.poll()?;
         self.schedule_time_event(timeout)?;
         //TODO: Fix network scheme to ensure events are not missed
@@ -273,6 +277,42 @@ impl Smolnetd {
         self.tcp_scheme.notify_sockets()?;
         self.icmp_scheme.notify_sockets()
     }
+}
+
+/// Order the interface addresses by preference: smoltcp uses the first one
+/// as the source of unconnected UDP sends, which should leave through the
+/// preferred interface (link up, then lowest metric, i.e. wired first).
+/// The DHCP placeholder 0.0.0.0/8 and loopback go last.
+pub fn order_iface_addrs(
+    iface: &Interface,
+    devices: &Rc<RefCell<DeviceList>>,
+    route_table: &Rc<RefCell<RouteTable>>,
+) {
+    let devices = devices.borrow();
+    let route_table = route_table.borrow();
+    let mut owned: Vec<((bool, u32), IpCidr)> = devices
+        .iter()
+        .filter_map(|dev| {
+            let addr = dev.ip_address()?;
+            let key = (
+                !route_table.link_up(dev.name()),
+                crate::router::route_table::default_metric(dev.name()),
+            );
+            Some((key, addr))
+        })
+        .collect();
+    owned.sort_by_key(|(key, _)| *key);
+    iface.borrow_mut().update_ip_addrs(|addrs| {
+        let rest: Vec<IpCidr> = addrs
+            .iter()
+            .copied()
+            .filter(|a| !owned.iter().any(|(_, o)| o == a))
+            .collect();
+        addrs.clear();
+        for addr in owned.iter().map(|(_, a)| *a).chain(rest) {
+            let _ = addrs.push(addr);
+        }
+    });
 }
 
 fn post_fevent(socket: &Socket, id: usize, flags: usize) -> syscall::error::Result<()> {
