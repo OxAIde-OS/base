@@ -9,6 +9,8 @@ impl Doorbell {
     }
 
     pub fn write(&mut self, data: u32) {
+        // TRBs and contexts must reach memory before the xHC is told.
+        super::barrier::wmb();
         self.0.write(data);
     }
 }
