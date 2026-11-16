@@ -289,7 +289,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
         let _sent = try_fmt!(socket.send(discover_data), "failed to send discover");
 
         if verbose {
-            println!("DHCP: Sent Discover");
+            println!("DHCP: {iface}: sent DISCOVER xid {tid:#x}");
         }
         discover_data.to_vec()
     };
@@ -334,11 +334,22 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
         };
 
         if n < 240 {
+            if verbose {
+                println!("DHCP: {iface}: skipped a short {n}-byte packet");
+            }
             continue;
         }
 
         let offer = unsafe { &*(offer_data.as_ptr() as *const Dhcp) };
         if offer.magic != 0x63825363u32.to_be() || offer.tid != tid {
+            if verbose {
+                println!(
+                    "DHCP: {iface}: skipped a {n}-byte packet (xid {:#x}, ours {:#x}, magic ok {})",
+                    { offer.tid },
+                    tid,
+                    offer.magic == 0x63825363u32.to_be()
+                );
+            }
             continue;
         }
 
@@ -365,7 +376,9 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
             hops: 0,
             tid,
             secs: 0,
-            flags: 0,
+            // Broadcast reply: the ACK is addressed to an IP we only take
+            // after it arrives (routers unicast it otherwise).
+            flags: 0x8000u16.to_be(),
             ciaddr: [0; 4],
             yiaddr: [0; 4],
             siaddr: [0; 4],
@@ -465,11 +478,22 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
         };
 
         if n < 240 {
+            if verbose {
+                println!("DHCP: {iface}: skipped a short {n}-byte packet");
+            }
             continue;
         }
 
         let ack = unsafe { &*(ack_data.as_ptr() as *const Dhcp) };
         if ack.magic != 0x63825363u32.to_be() || ack.tid != tid {
+            if verbose {
+                println!(
+                    "DHCP: {iface}: skipped a {n}-byte packet (xid {:#x}, ours {:#x}, magic ok {})",
+                    { ack.tid },
+                    tid,
+                    ack.magic == 0x63825363u32.to_be()
+                );
+            }
             continue;
         }
 

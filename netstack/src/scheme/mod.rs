@@ -290,8 +290,11 @@ pub fn order_iface_addrs(
 ) {
     let devices = devices.borrow();
     let route_table = route_table.borrow();
+    // Loopback stays out: with it first, DHCP DISCOVERs left with source
+    // 127.0.0.1, which real DHCP servers drop (QEMU's doesn't care).
     let mut owned: Vec<((bool, u32), IpCidr)> = devices
         .iter()
+        .filter(|dev| &**dev.name() != "loopback")
         .filter_map(|dev| {
             let addr = dev.ip_address()?;
             let key = (
