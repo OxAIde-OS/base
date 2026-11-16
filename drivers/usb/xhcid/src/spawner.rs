@@ -62,7 +62,10 @@ static HELPER: OnceLock<Mutex<Option<Helper>>> = OnceLock::new();
 
 /// Start the helper if enabled. Call while xhcid has only one thread.
 pub fn init() {
-    let enabled = std::path::Path::new("/etc/xhcid-spawner").exists();
+    // From the initfs (SP3: xhcid starts before the root is mounted) the
+    // flag lives in the initfs image; from the root, in /etc.
+    let enabled = std::path::Path::new("/etc/xhcid-spawner").exists()
+        || std::path::Path::new("/scheme/initfs/etc/xhcid-spawner").exists();
     if !enabled {
         log::info!("driver spawning: in process (no /etc/xhcid-spawner)");
         return;
