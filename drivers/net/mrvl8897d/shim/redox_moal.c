@@ -534,6 +534,7 @@ static mlan_status moal_recv_event(t_void *pmoal, pmlan_event pmevent)
 		g_link_state = 2;
 		break;
 	case MLAN_EVENT_ID_FW_DISCONNECTED:
+	case MLAN_EVENT_ID_FW_ADHOC_LINK_LOST:
 		logf_("event: disconnected");
 		g_link_state = -1;
 		break;
@@ -853,6 +854,11 @@ int redox_mlan_scan(void)
 int redox_mlan_state(void)
 {
 	return g_init_state;
+}
+
+int redox_mlan_link_state(void)
+{
+	return g_link_state > 0 ? 1 : 0;
 }
 
 /* Firmware version and MAC address, valid after init. */

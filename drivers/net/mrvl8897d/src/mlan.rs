@@ -206,6 +206,7 @@ extern "C" {
     fn redox_mlan_start(ctx: *mut c_void, fw: *const u8, fw_len: u32) -> c_int;
     fn redox_mlan_poll();
     fn redox_mlan_state() -> c_int;
+    fn redox_mlan_link_state() -> c_int;
     fn redox_mlan_info(fw_release: *mut u32, mac: *mut u8);
     fn redox_mlan_scan() -> c_int;
     fn redox_mlan_connect(ssid: *const u8, ssid_len: u32, pmk: *const u8) -> c_int;
@@ -227,6 +228,11 @@ pub fn txdiag() {
 /// Deauthenticate from the current BSS.
 pub fn disconnect() {
     unsafe { redox_mlan_disconnect() }
+}
+
+/// Link state: 1 if connected/associated, 0 if disconnected.
+pub fn link_state() -> c_int {
+    unsafe { redox_mlan_link_state() }
 }
 
 /// Run MLAN's interrupt handling and main process once.

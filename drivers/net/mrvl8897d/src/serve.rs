@@ -21,6 +21,10 @@ pub struct WlanAdapter {
 }
 
 impl NetworkAdapter for WlanAdapter {
+    fn link_up(&mut self) -> Option<bool> {
+        Some(mlan::link_state() != 0)
+    }
+
     fn mac_address(&mut self) -> [u8; 6] {
         self.mac
     }
