@@ -120,7 +120,12 @@ fn main() {
         port_sts: usb::HubPortStatus,
         handle: XhciClientHandle,
         attached: bool,
+        /// Failed attach attempts since the device was connected.
+        attach_failures: u32,
     }
+
+    /// Attempts per connected device before giving up on it.
+    const MAX_ATTACH_ATTEMPTS: u32 = 5;
 
     impl PortState {
         pub fn ensure_attached(&mut self, attached: bool) {
@@ -145,12 +150,32 @@ fn main() {
                         }
                     }
                 };
+                if self.attach_failures >= MAX_ATTACH_ATTEMPTS {
+                    return;
+                }
+                // USB 2.0 7.1.7.5: TRSTRCY (10 ms) of reset recovery before
+                // the device must accept SET_ADDRESS.
+                std::thread::sleep(std::time::Duration::from_millis(20));
                 log::info!("attaching {} with speed id {}", self.port_id, speed);
-                self.handle
-                    .attach_with_speed(speed)
-                    .expect("Failed to attach");
+                if let Err(err) = self.handle.attach_with_speed(speed) {
+                    self.attach_failures += 1;
+                    log::warn!(
+                        "attach {} failed ({}/{}): {:?}",
+                        self.port_id,
+                        self.attach_failures,
+                        MAX_ATTACH_ATTEMPTS,
+                        err
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    return;
+                }
             } else {
-                self.handle.detach().expect("Failed to detach");
+                self.attach_failures = 0;
+                if self.attached {
+                    if let Err(err) = self.handle.detach() {
+                        log::warn!("detach {} failed: {:?}", self.port_id, err);
+                    }
+                }
             }
 
             self.attached = attached;
@@ -170,6 +195,7 @@ fn main() {
             handle: XhciClientHandle::new(scheme.clone(), child_port_id)
                 .expect("Failed to open XhciClientHandle"),
             attached: false,
+            attach_failures: 0,
         });
     }
 
