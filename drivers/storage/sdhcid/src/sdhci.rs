@@ -326,7 +326,9 @@ impl Sdhci {
                 return Ok(());
             }
             if start.elapsed() > Duration::from_millis(timeout_ms) {
-                log::warn!("sdhcid: timeout waiting for {what}");
+                let status = self.r32(INT_STATUS);
+                let state = self.r32(PRESENT_STATE);
+                log::warn!("sdhcid: timeout waiting for {what}: INT_STATUS={status:#010x}, PRESENT_STATE={state:#010x}");
                 return Err(Error::new(ETIMEDOUT));
             }
             thread::yield_now();
@@ -354,7 +356,9 @@ impl Sdhci {
                 return Ok(());
             }
             if start.elapsed() > timeout {
-                log::warn!("sdhcid: timeout waiting for {what}");
+                let status = self.r32(INT_STATUS);
+                let state = self.r32(PRESENT_STATE);
+                log::warn!("sdhcid: timeout waiting for {what}: INT_STATUS={status:#010x}, PRESENT_STATE={state:#010x}");
                 return Err(Error::new(ETIMEDOUT));
             }
             irq.sleep();
@@ -438,19 +442,22 @@ impl Sdhci {
 
     fn wait_xfer_complete(&self) -> Result<()> {
         let mut status = 0;
-        self.wait_irq("transfer complete", 2000, |s| {
+        let r = self.wait_irq("transfer complete", 2000, |s| {
             status = s.r32(INT_STATUS);
             status & (INT_XFER_COMPLETE | INT_ERROR) != 0
-        })?;
-        if status & INT_ERROR != 0 {
+        });
+        if r.is_err() || status & INT_ERROR != 0 {
             let adma_err = self.r8(ADMA_ERROR_STATUS);
-            log::warn!("sdhcid: data error, status {:#010x}, adma error {:#02x}", status, adma_err);
+            let state = self.r32(PRESENT_STATE);
+            log::warn!(
+                "sdhcid: transfer complete failed, status {status:#010x}, state {state:#010x}, adma error {adma_err:#02x}"
+            );
             self.w32(INT_STATUS, 0xFFFF_FFFF);
             let _ = self.reset(RESET_CMD | RESET_DAT);
             if let Some(ref dma) = self.dma {
                 self.set_dma_select(dma.mode);
             }
-            return Err(Error::new(EIO));
+            return Err(r.err().unwrap_or_else(|| Error::new(EIO)));
         }
         self.w32(INT_STATUS, INT_XFER_COMPLETE);
         Ok(())
@@ -801,11 +808,14 @@ impl Sdhci {
     pub fn cmd52_read(&self, function: u32, addr: u32) -> Result<u8> {
         let arg = (function & 7) << 28 | (addr & 0x1_FFFF) << 9;
         let r = self.command(52, arg, Resp::R1, None)?[0];
+        let flags = (r >> 8) as u8;
+        let data = r as u8;
+        log::debug!("sdhcid: CMD52 read fn {function}:{addr:#x} (arg {arg:#010x}) -> data {data:#04x}, R5 flags {flags:#04x}");
         if r & 0xCB00 != 0 {
-            log::warn!("sdhcid: CMD52 {function}:{addr:#x} flags {:#04x}", (r >> 8) & 0xFF);
+            log::warn!("sdhcid: CMD52 {function}:{addr:#x} flags error {flags:#04x}");
             return Err(Error::new(EIO));
         }
-        Ok(r as u8)
+        Ok(data)
     }
 
     #[allow(dead_code)]
@@ -813,26 +823,30 @@ impl Sdhci {
     pub fn cmd52_write(&self, function: u32, addr: u32, val: u8) -> Result<u8> {
         let arg = (1 << 31) | (function & 7) << 28 | (addr & 0x1_FFFF) << 9 | (val as u32);
         let r = self.command(52, arg, Resp::R1, None)?[0];
+        let flags = (r >> 8) as u8;
+        let data = r as u8;
+        log::debug!("sdhcid: CMD52 write fn {function}:{addr:#x} val {val:#04x} (arg {arg:#010x}) -> flags {flags:#04x}");
         if r & 0xCB00 != 0 {
-            log::warn!("sdhcid: CMD52 write {function}:{addr:#x} flags {:#04x}", (r >> 8) & 0xFF);
+            log::warn!("sdhcid: CMD52 write {function}:{addr:#x} flags error {flags:#04x}");
             return Err(Error::new(EIO));
         }
-        Ok(r as u8)
+        Ok(data)
     }
 
     /// Wait for buffer read/write ready status.
     fn wait_buffer(&mut self, read: bool) -> Result<()> {
         let ready = if read { INT_BUF_READ_READY } else { INT_BUF_WRITE_READY };
         let mut status = 0;
-        self.wait_irq("buffer ready", 1000, |s| {
+        let r = self.wait_irq("buffer ready", 1000, |s| {
             status = s.r32(INT_STATUS);
             status & (ready | INT_ERROR) != 0
-        })?;
-        if status & INT_ERROR != 0 {
-            log::warn!("sdhcid: buffer ready error: status {:#010x}", status);
+        });
+        if r.is_err() || status & INT_ERROR != 0 {
+            let state = self.r32(PRESENT_STATE);
+            log::warn!("sdhcid: buffer ready failed: status {status:#010x}, state {state:#010x}");
             self.w32(INT_STATUS, 0xFFFF_FFFF);
             let _ = self.reset(RESET_CMD | RESET_DAT);
-            return Err(Error::new(EIO));
+            return Err(r.err().unwrap_or_else(|| Error::new(EIO)));
         }
         self.w32(INT_STATUS, ready);
         Ok(())
@@ -859,13 +873,111 @@ impl Sdhci {
             arg |= 1 << 26;
         }
 
+        log::debug!(
+            "sdhcid: CMD53 byte transfer: fn {function}:{addr:#x}, count {count}, read {read}, inc {inc}, arg {arg:#010x}"
+        );
+
+        if self.dma.is_some() {
+            if !read {
+                let dma_buf_ptr = self.dma.as_mut().unwrap().buf.as_mut_ptr() as *mut u8;
+                unsafe {
+                    ptr::copy_nonoverlapping(buf.as_ptr(), dma_buf_ptr, count);
+                }
+            }
+            let data_phys = self.dma.as_ref().unwrap().buf.physical();
+            let desc_len = count as u16;
+            let attr = ADMA2_VALID | ADMA2_END | ADMA2_ACT_TRAN;
+
+            let (desc_phys, dma_mode) = {
+                let dma = self.dma.as_mut().unwrap();
+                let desc_phys = match dma.mode {
+                    DmaMode::Adma32 => {
+                        let desc = &mut dma.desc32.as_mut().unwrap()[0];
+                        desc.set(attr, desc_len, data_phys as u32);
+                        dma.desc32.as_ref().unwrap().physical()
+                    }
+                    DmaMode::Adma64 => {
+                        let desc = &mut dma.desc64.as_mut().unwrap()[0];
+                        desc.set(attr, desc_len, data_phys as u64);
+                        dma.desc64.as_ref().unwrap().physical()
+                    }
+                };
+                (desc_phys, dma.mode)
+            };
+
+            dma_wmb();
+            wmb();
+
+            self.w32(ADMA_SYS_ADDR, (desc_phys & 0xFFFF_FFFF) as u32);
+            if dma_mode == DmaMode::Adma64 {
+                self.w32(ADMA_SYS_ADDR_HI, ((desc_phys >> 32) & 0xFFFF_FFFF) as u32);
+            }
+
+            self.w16(BLOCK_SIZE, count as u16);
+            self.w16(BLOCK_COUNT, 1);
+
+            let mut mode = XFER_DMA_EN;
+            if read {
+                mode |= XFER_READ;
+            }
+
+            let r = self.command(53, arg, Resp::R1, Some(mode));
+            if let Err(e) = r {
+                log::warn!("sdhcid: CMD53 DMA command failed: {e}");
+                self.w32(INT_STATUS, 0xFFFF_FFFF);
+                let _ = self.reset(RESET_CMD | RESET_DAT);
+                self.set_dma_select(dma_mode);
+                return Err(e);
+            }
+            let resp = r.unwrap();
+            log::debug!("sdhcid: CMD53 R5 flags: {:#04x}", (resp[0] >> 8) & 0xFF);
+
+            if let Err(e) = self.wait_xfer_complete() {
+                log::warn!("sdhcid: CMD53 DMA wait_xfer_complete failed: {e}");
+                self.w32(INT_STATUS, 0xFFFF_FFFF);
+                let _ = self.reset(RESET_CMD | RESET_DAT);
+                self.set_dma_select(dma_mode);
+                return Err(e);
+            }
+
+            dma_rmb();
+
+            if read {
+                let dma_buf_ptr = self.dma.as_ref().unwrap().buf.as_ptr() as *const u8;
+                unsafe {
+                    ptr::copy_nonoverlapping(dma_buf_ptr, buf.as_mut_ptr(), count);
+                }
+            }
+            return Ok(());
+        }
+
+        // PIO path fallback: temporarily clear DMA select in HOST_CONTROL1
+        let orig_host_ctrl = self.r8(HOST_CONTROL1);
+        self.w8(HOST_CONTROL1, orig_host_ctrl & !HOST_CTRL_DMA_MASK);
+
         self.w16(BLOCK_SIZE, count as u16);
         self.w16(BLOCK_COUNT, 1);
 
         let mode = if read { XFER_READ } else { 0 };
-        self.command(53, arg, Resp::R1, Some(mode))?;
+        let r = self.command(53, arg, Resp::R1, Some(mode));
+        if let Err(e) = r {
+            log::warn!("sdhcid: CMD53 PIO command failed: {e}");
+            self.w8(HOST_CONTROL1, orig_host_ctrl);
+            self.w32(INT_STATUS, 0xFFFF_FFFF);
+            let _ = self.reset(RESET_CMD | RESET_DAT);
+            return Err(e);
+        }
+        let resp = r.unwrap();
+        log::debug!("sdhcid: CMD53 R5 flags: {:#04x}", (resp[0] >> 8) & 0xFF);
 
-        self.wait_buffer(read)?;
+        if let Err(e) = self.wait_buffer(read) {
+            log::warn!("sdhcid: CMD53 wait_buffer failed: {e}");
+            self.w8(HOST_CONTROL1, orig_host_ctrl);
+            self.w32(INT_STATUS, 0xFFFF_FFFF);
+            let _ = self.reset(RESET_CMD | RESET_DAT);
+            return Err(e);
+        }
+
         let words = (count + 3) / 4;
         if read {
             for i in 0..words {
@@ -885,7 +997,15 @@ impl Sdhci {
             }
         }
 
-        self.wait_xfer_complete()?;
+        let res = self.wait_xfer_complete();
+        self.w8(HOST_CONTROL1, orig_host_ctrl);
+        if let Err(e) = res {
+            log::warn!("sdhcid: CMD53 PIO wait_xfer_complete failed: {e}");
+            self.w32(INT_STATUS, 0xFFFF_FFFF);
+            let _ = self.reset(RESET_CMD | RESET_DAT);
+            return Err(e);
+        }
+
         Ok(())
     }
 
@@ -1164,8 +1284,27 @@ impl Sdhci {
         }
         self.wilc_set_csa_address(addr)?;
         let mut buf = [0u8; 4];
-        self.cmd53_read(0, 0x10F, true, &mut buf)?;
-        Ok(u32::from_le_bytes(buf))
+        match self.cmd53_read(0, 0x10F, true, &mut buf) {
+            Ok(()) => Ok(u32::from_le_bytes(buf)),
+            Err(err) => {
+                log::warn!("sdhcid: CMD53 read of {addr:#010x} failed ({err}); attempting CMD52 fallback");
+                self.w32(INT_STATUS, 0xFFFF_FFFF);
+                let _ = self.reset(RESET_CMD | RESET_DAT);
+                if let Some(ref dma) = self.dma {
+                    self.set_dma_select(dma.mode);
+                }
+
+                // Fallback: Read 4 bytes individually via CMD52 to CSA window 0x10F
+                let mut bytes = [0u8; 4];
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    self.wilc_set_csa_address(addr + i as u32)?;
+                    *b = self.cmd52_read(0, 0x10F)?;
+                }
+                let val = u32::from_le_bytes(bytes);
+                log::info!("sdhcid: CMD52 fallback read of {addr:#010x} succeeded: {val:#010x}");
+                Ok(val)
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -1176,7 +1315,25 @@ impl Sdhci {
             return Ok(());
         }
         self.wilc_set_csa_address(addr)?;
-        self.cmd53_write(0, 0x10F, true, &val.to_le_bytes())
+        match self.cmd53_write(0, 0x10F, true, &val.to_le_bytes()) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                log::warn!("sdhcid: CMD53 write of {addr:#010x} failed ({err}); attempting CMD52 fallback");
+                self.w32(INT_STATUS, 0xFFFF_FFFF);
+                let _ = self.reset(RESET_CMD | RESET_DAT);
+                if let Some(ref dma) = self.dma {
+                    self.set_dma_select(dma.mode);
+                }
+
+                let bytes = val.to_le_bytes();
+                for (i, &b) in bytes.iter().enumerate() {
+                    self.wilc_set_csa_address(addr + i as u32)?;
+                    self.cmd52_write(0, 0x10F, b)?;
+                }
+                log::info!("sdhcid: CMD52 fallback write of {addr:#010x} succeeded");
+                Ok(())
+            }
+        }
     }
 
     #[allow(dead_code)]

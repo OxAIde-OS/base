@@ -14,8 +14,13 @@ pub const VMM_CORE_CFG_SDIO: u32 = 1 << 3;
 
 // SDIO Function 0 Vendor-Unique registers (accessed directly via CMD52)
 pub const WILC_SDIO_WAKEUP_REG: u32 = 0xF0;
-#[allow(dead_code)]
-pub const WILC_SDIO_CLK_STATUS_REG: u32 = 0xF1;
+pub const WILC_SDIO_WAKEUP_BIT: u8 = 1 << 0;
+
+pub const WILC3000_CLK_STATUS_REG: u32 = 0xF0;
+pub const WILC3000_CLK_STATUS_BIT: u8 = 1 << 4;
+
+pub const WILC1000_CLK_STATUS_REG: u32 = 0xF1;
+pub const WILC1000_CLK_STATUS_BIT: u8 = 1 << 0;
 
 // SDIO Function 1 Interrupt & Status registers (accessed directly via CMD52)
 pub const WILC3000_SDIO_IRQ_REG: u32 = 0xFE;

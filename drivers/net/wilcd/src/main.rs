@@ -59,6 +59,63 @@ fn find_firmware(chip: ChipModel, explicit_path: Option<&str>) -> Option<PathBuf
     None
 }
 
+fn chip_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
+    log::info!("wilcd: performing chip wakeup and clock stabilization handshake...");
+
+    let f0_init = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
+    let f1_init = sdhci.cmd52_read(0, regs::WILC1000_CLK_STATUS_REG).unwrap_or(0);
+    log::info!(
+        "wilcd: initial power state: 0xF0={:#04x}, 0xF1={:#04x}",
+        f0_init, f1_init
+    );
+
+    let mut awake = false;
+    for trial in 1..=5 {
+        // Assert wakeup bit in 0xF0 (bit 0)
+        if let Err(err) = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0_init | regs::WILC_SDIO_WAKEUP_BIT) {
+            log::warn!("wilcd: wakeup write (trial {trial}) failed: {err}");
+        }
+
+        // Check clock status: poll for up to 10 ms (1 ms per poll)
+        for poll in 1..=10 {
+            thread::sleep(Duration::from_millis(1));
+            let r_f0 = sdhci.cmd52_read(0, regs::WILC3000_CLK_STATUS_REG).unwrap_or(0);
+            let r_f1 = sdhci.cmd52_read(0, regs::WILC1000_CLK_STATUS_REG).unwrap_or(0);
+
+            let clk_3000 = (r_f0 & regs::WILC3000_CLK_STATUS_BIT) != 0;
+            let clk_1000 = (r_f1 & regs::WILC1000_CLK_STATUS_BIT) != 0;
+
+            log::debug!(
+                "wilcd: wakeup trial {trial}, poll {poll}: 0xF0={:#04x} (clk_3000={clk_3000}), 0xF1={:#04x} (clk_1000={clk_1000})",
+                r_f0, r_f1
+            );
+
+            if clk_3000 || clk_1000 {
+                log::info!(
+                    "wilcd: chip awake and clock stable (trial {trial}, poll {poll}): 0xF0={:#04x} (clk_3000={clk_3000}), 0xF1={:#04x} (clk_1000={clk_1000})",
+                    r_f0, r_f1
+                );
+                awake = true;
+                break;
+            }
+        }
+
+        if awake {
+            break;
+        }
+
+        log::warn!("wilcd: clock still OFF after trial {trial}, pulsing wakeup bit...");
+        let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0_init & !regs::WILC_SDIO_WAKEUP_BIT);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    if !awake {
+        log::warn!("wilcd: clock status bit not set after 5 trials, proceeding anyway with chip probe");
+    }
+
+    Ok(())
+}
+
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("net", "wilc", "wilcd", common::output_level(), common::file_level());
     log::info!("wilcd: starting Microchip WILC SDIO Wi-Fi driver (Milestone 1)");
@@ -98,16 +155,30 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     };
 
     // 2. Wake up chip and clock
-    if let Err(err) = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, 1) {
-        log::warn!("wilcd: wakeup write returned: {err}");
-    }
-    thread::sleep(Duration::from_millis(5));
+    let _ = chip_wakeup(&mut sdhci);
 
     // 3. Read Chip ID
     let chip_id_3000 = sdhci.wilc_read_reg(regs::WILC3000_CHIP_ID_REG);
     let chip = match chip_id_3000 {
         Ok(id) if ChipModel::from_id(id).is_some() => ChipModel::from_id(id).unwrap(),
-        _ => {
+        Ok(id) => {
+            log::warn!("wilcd: 0x3B0000 read {id:#010x}, trying 0x1000");
+            match sdhci.wilc_read_reg(regs::WILC1000_CHIP_ID_REG) {
+                Ok(id2) if ChipModel::from_id(id2).is_some() => ChipModel::from_id(id2).unwrap(),
+                Ok(id2) => {
+                    log::error!("wilcd: unrecognized chip id (0x3B0000={id:#010x}, 0x1000={id2:#010x})");
+                    daemon.ready();
+                    process::exit(1);
+                }
+                Err(err) => {
+                    log::error!("wilcd: failed to read WILC1000 chip id: {err}");
+                    daemon.ready();
+                    process::exit(1);
+                }
+            }
+        }
+        Err(err) => {
+            log::warn!("wilcd: 0x3B0000 read failed: {err}; trying 0x1000");
             let chip_id_1000 = sdhci.wilc_read_reg(regs::WILC1000_CHIP_ID_REG);
             match chip_id_1000 {
                 Ok(id) if ChipModel::from_id(id).is_some() => ChipModel::from_id(id).unwrap(),
