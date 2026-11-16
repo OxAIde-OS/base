@@ -83,6 +83,8 @@ impl Default for HubDescriptorV3 {
 #[repr(u8)]
 pub enum HubPortFeature {
     PortConnection = 0,
+    /// USB 2.0 11.24.2: ClearFeature(PORT_ENABLE) disables the port.
+    PortEnable = 1,
     PortOverCurrent = 3,
     PortReset = 4,
     PortLinkState = 5,
