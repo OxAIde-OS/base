@@ -13,8 +13,11 @@ use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use driver_block::Disk;
-use syscall::{Error, Result, EINVAL, EIO, ENODEV, ETIMEDOUT};
+use common::dma::Dma;
+use driver_block::{Disk, PhysAddr};
+use syscall::{Error, Result, EINVAL, EIO, ENODEV, EOPNOTSUPP, ETIMEDOUT};
+
+use crate::barrier::{dma_rmb, dma_wmb, wmb};
 
 // Registers
 const BLOCK_SIZE: usize = 0x04; // u16
@@ -33,6 +36,9 @@ const INT_STATUS: usize = 0x30; // u32: normal (low) + error (high)
 const INT_STATUS_ENABLE: usize = 0x34; // u32
 const INT_SIGNAL_ENABLE: usize = 0x38; // u32
 const CAPABILITIES: usize = 0x40; // u32 (low half)
+const ADMA_ERROR_STATUS: usize = 0x54; // u8
+const ADMA_SYS_ADDR: usize = 0x58; // u32 (low half)
+const ADMA_SYS_ADDR_HI: usize = 0x5C; // u32 (high half)
 const HOST_VERSION: usize = 0xFE; // u16
 
 // PRESENT_STATE
@@ -65,11 +71,140 @@ const CLK_INTERNAL_EN: u16 = 1 << 0;
 const CLK_INTERNAL_STABLE: u16 = 1 << 1;
 const CLK_SD_EN: u16 = 1 << 2;
 
+// HOST_CONTROL1 (0x28) DMA Select
+const HOST_CTRL_DMA_MASK: u8 = 0b11 << 3;
+const HOST_CTRL_DMA_32BIT: u8 = 0b10 << 3;
+const HOST_CTRL_DMA_64BIT: u8 = 0b11 << 3;
+
+// CAPABILITIES (0x40)
+const CAPS_ADMA2: u32 = 1 << 19;
+const CAPS_HIGH_SPEED: u32 = 1 << 21;
+const CAPS_64BIT: u32 = 1 << 28;
+
 // TRANSFER_MODE
+const XFER_DMA_EN: u16 = 1 << 0;
 const XFER_BLOCK_COUNT_EN: u16 = 1 << 1;
 const XFER_AUTO_CMD12: u16 = 1 << 2;
 const XFER_READ: u16 = 1 << 4;
 const XFER_MULTI: u16 = 1 << 5;
+
+// ADMA2 Descriptor attributes
+const ADMA2_VALID: u16 = 1 << 0;
+const ADMA2_END: u16 = 1 << 1;
+#[allow(dead_code)]
+const ADMA2_INT: u16 = 1 << 2;
+const ADMA2_ACT_TRAN: u16 = 2 << 4;
+#[allow(dead_code)]
+const ADMA2_ACT_LINK: u16 = 3 << 4;
+
+/// 32-bit ADMA2 Descriptor (64 bits, 8 bytes).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Adma2Desc32 {
+    pub attr: u16,
+    pub len: u16,
+    pub addr: u32,
+}
+
+impl Adma2Desc32 {
+    pub fn set(&mut self, attr: u16, len: u16, addr: u32) {
+        self.attr = attr.to_le();
+        self.len = len.to_le();
+        self.addr = addr.to_le();
+    }
+}
+
+/// 64-bit ADMA2 Descriptor (96 bits, 12 bytes per SDHCI 3.0).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Adma2Desc64 {
+    pub attr: u16,
+    pub len: u16,
+    pub addr_lo: u32,
+    pub addr_hi: u32,
+}
+
+impl Adma2Desc64 {
+    pub fn set(&mut self, attr: u16, len: u16, addr: u64) {
+        self.attr = attr.to_le();
+        self.len = len.to_le();
+        self.addr_lo = (addr as u32).to_le();
+        self.addr_hi = ((addr >> 32) as u32).to_le();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaMode {
+    Adma32,
+    Adma64,
+}
+
+impl DmaMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            DmaMode::Adma32 => "ADMA2 (32-bit)",
+            DmaMode::Adma64 => "ADMA2 (64-bit)",
+        }
+    }
+    pub fn select_bits(self) -> u8 {
+        match self {
+            DmaMode::Adma32 => HOST_CTRL_DMA_32BIT,
+            DmaMode::Adma64 => HOST_CTRL_DMA_64BIT,
+        }
+    }
+}
+
+pub struct AdmaState {
+    pub mode: DmaMode,
+    pub desc32: Option<Dma<[Adma2Desc32; 1]>>,
+    pub desc64: Option<Dma<[Adma2Desc64; 1]>>,
+    pub buf: Dma<[u8; MAX_BLOCKS * BLOCK]>,
+}
+
+impl AdmaState {
+    pub fn new(mode: DmaMode) -> Result<Self> {
+        let (desc32, desc64) = match mode {
+            DmaMode::Adma32 => {
+                let d: Dma<[Adma2Desc32; 1]> = unsafe {
+                    Dma::zeroed()
+                        .map_err(|e| {
+                            log::warn!("sdhcid: failed to allocate 32-bit ADMA2 descriptor: {e}");
+                            Error::new(EIO)
+                        })?
+                        .assume_init()
+                };
+                (Some(d), None)
+            }
+            DmaMode::Adma64 => {
+                let d: Dma<[Adma2Desc64; 1]> = unsafe {
+                    Dma::zeroed()
+                        .map_err(|e| {
+                            log::warn!("sdhcid: failed to allocate 64-bit ADMA2 descriptor: {e}");
+                            Error::new(EIO)
+                        })?
+                        .assume_init()
+                };
+                (None, Some(d))
+            }
+        };
+
+        let buf: Dma<[u8; MAX_BLOCKS * BLOCK]> = unsafe {
+            Dma::zeroed()
+                .map_err(|e| {
+                    log::warn!("sdhcid: failed to allocate DMA data buffer: {e}");
+                    Error::new(EIO)
+                })?
+                .assume_init()
+        };
+
+        Ok(Self {
+            mode,
+            desc32,
+            desc64,
+            buf,
+        })
+    }
+}
 
 // COMMAND response/check bits
 #[derive(Clone, Copy)]
@@ -155,11 +290,16 @@ pub struct Sdhci {
     /// SDHC/SDXC: block addressing (else byte addressing).
     high_capacity: bool,
     blocks: u64,
+    dma: Option<AdmaState>,
 }
 
 unsafe impl Send for Sdhci {}
 
 impl Sdhci {
+    fn set_dma_select(&self, mode: DmaMode) {
+        let ctrl = self.r8(HOST_CONTROL1) & !HOST_CTRL_DMA_MASK;
+        self.w8(HOST_CONTROL1, ctrl | mode.select_bits());
+    }
     fn r8(&self, reg: usize) -> u8 {
         unsafe { ptr::read_volatile(self.base.add(reg)) }
     }
@@ -303,9 +443,13 @@ impl Sdhci {
             status & (INT_XFER_COMPLETE | INT_ERROR) != 0
         })?;
         if status & INT_ERROR != 0 {
-            log::warn!("sdhcid: data error, status {:#010x}", status);
+            let adma_err = self.r8(ADMA_ERROR_STATUS);
+            log::warn!("sdhcid: data error, status {:#010x}, adma error {:#02x}", status, adma_err);
             self.w32(INT_STATUS, 0xFFFF_FFFF);
             let _ = self.reset(RESET_CMD | RESET_DAT);
+            if let Some(ref dma) = self.dma {
+                self.set_dma_select(dma.mode);
+            }
             return Err(Error::new(EIO));
         }
         self.w32(INT_STATUS, INT_XFER_COMPLETE);
@@ -323,7 +467,7 @@ impl Sdhci {
     /// identification clock: everything before the first card command.
     fn controller(base: *mut u8, dt_clock: Option<u32>, irq: Option<IrqWait>) -> Result<Self> {
         let signals = if irq.is_some() { INT_SIGNALS } else { 0 };
-        let mut this = Self { irq: irq.map(RefCell::new), base, base_clock: 0, version: 0, rca: 0, high_capacity: false, blocks: 0 };
+        let mut this = Self { irq: irq.map(RefCell::new), base, base_clock: 0, version: 0, rca: 0, high_capacity: false, blocks: 0, dma: None };
         this.reset(RESET_ALL)?;
         this.version = this.r16(HOST_VERSION) & 0xFF;
         let caps = this.r32(CAPABILITIES);
@@ -394,7 +538,7 @@ impl Sdhci {
             this.command(16, BLOCK as u32, Resp::R1, None)?;
         }
         // High speed (50 MHz) when the card, the host and the bus allow it.
-        let host_hs = caps & (1 << 21) != 0;
+        let host_hs = caps & CAPS_HIGH_SPEED != 0;
         let mode = if host_hs && this.enable_high_speed() {
             this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 2));
             this.set_clock(50_000_000)?;
@@ -410,6 +554,34 @@ impl Sdhci {
             if this.high_capacity { "SDHC/SDXC" } else { "SDSC" },
             this.blocks * BLOCK as u64 / (1024 * 1024)
         );
+
+        let dma_mode = if std::env::var("SDHCI_PIO").is_ok() || std::env::var("SDHCI_NO_DMA").is_ok() {
+            log::info!("sdhcid: DMA disabled by environment (SDHCI_PIO/SDHCI_NO_DMA); using PIO fallback");
+            None
+        } else if caps & CAPS_ADMA2 == 0 {
+            log::info!("sdhcid: controller lacks ADMA2 capability; using PIO fallback");
+            None
+        } else if caps & CAPS_64BIT != 0 && std::env::var("SDHCI_32BIT").is_err() {
+            Some(DmaMode::Adma64)
+        } else {
+            Some(DmaMode::Adma32)
+        };
+
+        this.dma = match dma_mode {
+            Some(mode) => match AdmaState::new(mode) {
+                Ok(dma_state) => {
+                    this.set_dma_select(mode);
+                    log::info!("sdhcid: using {} for transfers", mode.name());
+                    Some(dma_state)
+                }
+                Err(err) => {
+                    log::warn!("sdhcid: DMA allocation failed ({err}); falling back to PIO");
+                    None
+                }
+            },
+            None => None,
+        };
+
         Ok(this)
     }
 
@@ -417,7 +589,93 @@ impl Sdhci {
         if self.high_capacity { block as u32 } else { (block * BLOCK as u64) as u32 }
     }
 
+    fn transfer_adma2_phys(
+        &mut self,
+        block: u64,
+        data_phys: usize,
+        count: usize,
+        read: bool,
+    ) -> Result<()> {
+        let bytes = count * BLOCK;
+        let desc_len = if bytes == 65536 { 0 } else { bytes as u16 };
+        let attr = ADMA2_VALID | ADMA2_END | ADMA2_ACT_TRAN;
+
+        let (desc_phys, dma_mode) = {
+            let Some(ref mut dma) = self.dma else {
+                return Err(Error::new(EIO));
+            };
+            let desc_phys = match dma.mode {
+                DmaMode::Adma32 => {
+                    let desc = &mut dma.desc32.as_mut().unwrap()[0];
+                    desc.set(attr, desc_len, data_phys as u32);
+                    dma.desc32.as_ref().unwrap().physical()
+                }
+                DmaMode::Adma64 => {
+                    let desc = &mut dma.desc64.as_mut().unwrap()[0];
+                    desc.set(attr, desc_len, data_phys as u64);
+                    dma.desc64.as_ref().unwrap().physical()
+                }
+            };
+            (desc_phys, dma.mode)
+        };
+
+        // DMA write memory barrier: descriptor and payload must be committed before MMIO trigger
+        dma_wmb();
+        wmb();
+
+        self.w32(ADMA_SYS_ADDR, (desc_phys & 0xFFFF_FFFF) as u32);
+        if dma_mode == DmaMode::Adma64 {
+            self.w32(ADMA_SYS_ADDR_HI, ((desc_phys >> 32) & 0xFFFF_FFFF) as u32);
+        }
+
+        self.w16(BLOCK_SIZE, BLOCK as u16);
+        self.w16(BLOCK_COUNT, count as u16);
+
+        let mut mode = XFER_DMA_EN | XFER_BLOCK_COUNT_EN;
+        if read {
+            mode |= XFER_READ;
+        }
+        if count > 1 {
+            mode |= XFER_MULTI | XFER_AUTO_CMD12;
+        }
+
+        let index = match (read, count > 1) {
+            (true, false) => 17,
+            (true, true) => 18,
+            (false, false) => 24,
+            (false, true) => 25,
+        };
+
+        self.command(index, self.card_address(block), Resp::R1, Some(mode))?;
+        self.wait_xfer_complete()?;
+
+        // DMA read memory barrier: data written by DMA engine must be visible before CPU reads
+        dma_rmb();
+
+        Ok(())
+    }
+
     fn transfer(&mut self, block: u64, buf: *mut u8, count: usize, read: bool) -> Result<()> {
+        if self.dma.is_some() {
+            let bytes = count * BLOCK;
+            if !read {
+                let dma_buf_ptr = self.dma.as_mut().unwrap().buf.as_mut_ptr() as *mut u8;
+                unsafe {
+                    ptr::copy_nonoverlapping(buf, dma_buf_ptr, bytes);
+                }
+            }
+            let data_phys = self.dma.as_ref().unwrap().buf.physical();
+            self.transfer_adma2_phys(block, data_phys, count, read)?;
+            if read {
+                let dma_buf_ptr = self.dma.as_ref().unwrap().buf.as_ptr() as *const u8;
+                unsafe {
+                    ptr::copy_nonoverlapping(dma_buf_ptr, buf, bytes);
+                }
+            }
+            return Ok(());
+        }
+
+        // PIO fallback path
         self.w16(BLOCK_SIZE, BLOCK as u16);
         self.w16(BLOCK_COUNT, count as u16);
         let mut mode = XFER_BLOCK_COUNT_EN;
@@ -653,5 +911,93 @@ impl Disk for Sdhci {
             done += n;
         }
         Ok(buffer.len())
+    }
+
+    async unsafe fn read_dma(
+        &mut self,
+        block: u64,
+        physical_buffer: PhysAddr,
+        num_sectors: u32,
+    ) -> Result<()> {
+        if self.dma.is_some() {
+            let mut done = 0;
+            let total = num_sectors as usize;
+            while done < total {
+                let n = (total - done).min(MAX_BLOCKS);
+                let phys = physical_buffer.as_usize() + done * BLOCK;
+                self.transfer_adma2_phys(block + done as u64, phys, n, true)?;
+                done += n;
+            }
+            Ok(())
+        } else {
+            Err(Error::new(EOPNOTSUPP))
+        }
+    }
+
+    async unsafe fn write_dma(
+        &mut self,
+        block: u64,
+        physical_buffer: PhysAddr,
+        num_sectors: u32,
+    ) -> Result<()> {
+        if self.dma.is_some() {
+            let mut done = 0;
+            let total = num_sectors as usize;
+            while done < total {
+                let n = (total - done).min(MAX_BLOCKS);
+                let phys = physical_buffer.as_usize() + done * BLOCK;
+                self.transfer_adma2_phys(block + done as u64, phys, n, false)?;
+                done += n;
+            }
+            Ok(())
+        } else {
+            Err(Error::new(EOPNOTSUPP))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adma2_desc32_layout() {
+        assert_eq!(core::mem::size_of::<Adma2Desc32>(), 8);
+        let mut desc = Adma2Desc32::default();
+        desc.set(ADMA2_VALID | ADMA2_END | ADMA2_ACT_TRAN, 512, 0x1234_5678);
+
+        let bytes = unsafe {
+            core::slice::from_raw_parts(&desc as *const _ as *const u8, 8)
+        };
+        // Attr: 0x0023, Len: 0x0200, Addr: 0x12345678 in LE
+        assert_eq!(bytes, &[0x23, 0x00, 0x00, 0x02, 0x78, 0x56, 0x34, 0x12]);
+    }
+
+    #[test]
+    fn test_adma2_desc64_layout() {
+        assert_eq!(core::mem::size_of::<Adma2Desc64>(), 12);
+        let mut desc = Adma2Desc64::default();
+        desc.set(ADMA2_VALID | ADMA2_END | ADMA2_ACT_TRAN, 0, 0x0000_0001_8765_4321);
+
+        let bytes = unsafe {
+            core::slice::from_raw_parts(&desc as *const _ as *const u8, 12)
+        };
+        // Attr: 0x0023, Len: 0x0000 (64 KiB), Addr_lo: 0x87654321, Addr_hi: 0x00000001
+        assert_eq!(
+            bytes,
+            &[0x23, 0x00, 0x00, 0x00, 0x21, 0x43, 0x65, 0x87, 0x01, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn test_adma2_constants() {
+        assert_eq!(ADMA_SYS_ADDR, 0x58);
+        assert_eq!(ADMA_SYS_ADDR_HI, 0x5C);
+        assert_eq!(ADMA_ERROR_STATUS, 0x54);
+        assert_eq!(XFER_DMA_EN, 0x01);
+        assert_eq!(CAPS_ADMA2, 1 << 19);
+        assert_eq!(CAPS_64BIT, 1 << 28);
+        assert_eq!(HOST_CTRL_DMA_32BIT, 0x10);
+        assert_eq!(HOST_CTRL_DMA_64BIT, 0x18);
     }
 }

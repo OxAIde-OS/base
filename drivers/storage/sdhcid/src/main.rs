@@ -8,6 +8,7 @@ use driver_block::{DiskScheme, ExecutorTrait, TrivialExecutor};
 use dt_interface::{DtDevice, Tree};
 use event::{EventFlags, RawEventQueue};
 
+mod barrier;
 mod sdhci;
 
 fn daemon(daemon: daemon::Daemon) -> ! {
