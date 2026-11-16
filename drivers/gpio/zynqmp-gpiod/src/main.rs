@@ -46,7 +46,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
     }
 
-    let socket = Socket::nonblock().expect("zynqmp-gpiod: failed to create scheme socket");
+    // Blocking socket: process_requests_blocking panics on a non-blocking one.
+    let socket = Socket::create().expect("zynqmp-gpiod: failed to create scheme socket");
     let mut scheme = GpioScheme::new(gpio);
     let cap_id = scheme.scheme_root().expect("zynqmp-gpiod: scheme root");
     register_scheme_inner(&socket, "gpio.zynqmp", cap_id)
