@@ -328,18 +328,6 @@ unsafe impl Send for InterruptVectorKind {}
 unsafe impl Sync for InterruptVectorKind {}
 
 impl InterruptVector {
-    /// A level/edge interrupt line that did not come from PCI, e.g. a
-    /// devicetree interrupt opened through `/scheme/irq/phandle-...`
-    /// (platform xHCI on DWC3). Behaves like INTx: acknowledge by writing
-    /// back the count that was read.
-    pub fn from_irq_file(irq_handle: File) -> Self {
-        Self {
-            irq_handle,
-            vector: 0,
-            kind: InterruptVectorKind::Legacy,
-        }
-    }
-
     pub fn irq_handle(&self) -> &File {
         &self.irq_handle
     }
