@@ -45,6 +45,7 @@ pub mod driver_interface;
 
 mod executor;
 mod req_track;
+mod spawner;
 mod intel_quirks;
 mod usb;
 mod xhci;
@@ -113,6 +114,8 @@ fn daemon_with_context_size<const N: usize>(
 
     log::info!("XHCI {}", pci_config.func.display());
 
+    // While still single-threaded (see spawner.rs).
+    spawner::init();
     let scheme_name = format!("usb.{}", name);
     let socket = Arc::new(Socket::create().expect("xhcid: failed to create usb scheme"));
 
@@ -185,6 +188,10 @@ fn serve_requests<const N: usize>(socket: Arc<Socket>, hci: &Xhci<N>) -> ! {
 const SCHEME_WORKERS: usize = 32;
 
 fn main() {
+    // Driver-spawning helper (see spawner.rs); must run before anything else.
+    if std::env::args().nth(1).as_deref() == Some("--spawner") {
+        spawner::run_helper();
+    }
     // `xhcid --pci 0000--00--14.0`: start by hand (not from pcid-spawner), for
     // testing a new build on a running system after stopping the old xhcid.
     let mut args = std::env::args().skip(1);

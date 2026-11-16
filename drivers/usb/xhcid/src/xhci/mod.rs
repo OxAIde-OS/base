@@ -310,7 +310,7 @@ pub struct Xhci<const N: usize> {
     handles: CHashMap<usize, scheme::Handle>,
     next_handle: AtomicUsize,
     port_states: CHashMap<PortId, PortState<N>>,
-    drivers: CHashMap<PortId, Vec<process::Child>>,
+    drivers: CHashMap<PortId, Vec<crate::spawner::DriverProc>>,
     scheme_name: String,
 
     interrupt_method: InterruptMethod,
@@ -1595,26 +1595,21 @@ impl<const N: usize> Xhci<N> {
                 // attach then stalled behind it.
                 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
                 let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let process = process::Command::new(&command)
-                    .args(
-                        args.into_iter()
-                            .map(|arg| {
-                                arg.replace("$SCHEME", &self.scheme_name)
-                                    .replace("$PORT", &format!("{}", port))
-                                    .replace("$IF_NUM", &format!("{}", ifdesc.number))
-                                    .replace("$IF_PROTO", &format!("{}", ifdesc.protocol))
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    // Not Stdio::null(): that opens /dev/null, which only
-                    // exists once the root filesystem is mounted; from the
-                    // initfs the spawn failed with ENODEV.
-                    .stdin(
-                        fs::File::open("/scheme/null")
-                            .map(process::Stdio::from)
-                            .unwrap_or_else(|_| process::Stdio::inherit()),
-                    )
-                    .spawn();
+                let spawn_args: Vec<String> = args
+                    .iter()
+                    .map(|arg| {
+                        arg.replace("$SCHEME", &self.scheme_name)
+                            .replace("$PORT", &format!("{}", port))
+                            .replace("$IF_NUM", &format!("{}", ifdesc.number))
+                            .replace("$IF_PROTO", &format!("{}", ifdesc.protocol))
+                    })
+                    .collect();
+                // stdin is /scheme/null, not Stdio::null(): that opens
+                // /dev/null, which only exists once the root filesystem is
+                // mounted; from the initfs the spawn failed with ENODEV.
+                // (spawner::spawn does this; it forks in a helper process if
+                // /etc/xhcid-spawner exists.)
+                let process = crate::spawner::spawn(&command, &spawn_args);
                 drop(spawn_guard);
                 let process = match process {
                     Ok(p) => p,
