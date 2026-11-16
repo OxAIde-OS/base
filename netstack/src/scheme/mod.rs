@@ -171,6 +171,9 @@ impl Smolnetd {
     }
 
     pub fn on_network_scheme_event(&mut self) -> Result<()> {
+        // The driver signals readable when it has frames queued; also called
+        // from the timer as a safety net for a missed event (see rx gate).
+        crate::stats::RX_MAYBE_READY.store(true, std::sync::atomic::Ordering::Release);
         self.poll()?;
         Ok(())
     }
@@ -230,6 +233,8 @@ impl Smolnetd {
     }
 
     fn poll(&mut self) -> Result<Duration> {
+        let poll_start = ::std::time::Instant::now();
+        crate::stats::inc(&crate::stats::POLL_CALLS);
         let timeout = {
             let mut iter_limit = 10usize;
             let mut iface = self.iface.borrow_mut();
@@ -241,6 +246,7 @@ impl Smolnetd {
                     break MIN_DURATION;
                 }
                 iter_limit -= 1;
+                crate::stats::inc(&crate::stats::POLL_ITERS);
 
                 self.router_device.get_mut().poll(timestamp);
 
@@ -260,6 +266,13 @@ impl Smolnetd {
         };
 
         self.notify_sockets()?;
+
+        let spent = poll_start.elapsed().as_nanos() as u64;
+        let total = crate::stats::POLL_NANOS.load(::std::sync::atomic::Ordering::Relaxed);
+        crate::stats::POLL_NANOS.store(
+            total.wrapping_add(spent),
+            ::std::sync::atomic::Ordering::Relaxed,
+        );
 
         Ok(::std::cmp::min(
             ::std::cmp::max(Smolnetd::MIN_CHECK_TIMEOUT, timeout),

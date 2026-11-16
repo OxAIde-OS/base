@@ -18,6 +18,7 @@ mod logger;
 mod port_set;
 mod router;
 mod scheme;
+mod stats;
 
 /// USB network adapters are enumerated by xhcid asynchronously and can show
 /// up a few seconds after netstack starts, and Wi-Fi registers its scheme
@@ -214,6 +215,8 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
     )
     .context("smolnetd: failed to initialize smolnetd")?;
 
+    stats::init();
+
     libredox::call::setrens(0, 0).context("smolnetd: failed to enter null namespace")?;
 
     let all = {
@@ -221,20 +224,25 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
         [Network, Time, IpScheme, UdpScheme, IcmpScheme, NetcfgScheme].map(Ok)
     };
 
+    let mut stats_logger = stats::StatsLogger::new();
+
     for event_res in all
         .into_iter()
         .chain(event_queue.map(|r| r.map(|e| e.user_data)))
     {
-        match event_res.map_err(|e| anyhow!("event result is error: {:?}", e))? {
-            EventSource::Network => smolnetd.on_network_scheme_event(),
-            EventSource::Time => smolnetd.on_time_event(),
-            EventSource::IpScheme => smolnetd.on_ip_scheme_event(),
-            EventSource::UdpScheme => smolnetd.on_udp_scheme_event(),
-            EventSource::TcpScheme => smolnetd.on_tcp_scheme_event(),
-            EventSource::IcmpScheme => smolnetd.on_icmp_scheme_event(),
-            EventSource::NetcfgScheme => smolnetd.on_netcfg_scheme_event(),
-        }
-        .map_err(|e| error!("Received packet error: {:?}", e));
+        let source = event_res.map_err(|e| anyhow!("event result is error: {:?}", e))?;
+        let (counter, result) = match source {
+            EventSource::Network => (&stats::WAKE_NETWORK, smolnetd.on_network_scheme_event()),
+            EventSource::Time => (&stats::WAKE_TIME, smolnetd.on_time_event()),
+            EventSource::IpScheme => (&stats::WAKE_IP, smolnetd.on_ip_scheme_event()),
+            EventSource::UdpScheme => (&stats::WAKE_UDP, smolnetd.on_udp_scheme_event()),
+            EventSource::TcpScheme => (&stats::WAKE_TCP, smolnetd.on_tcp_scheme_event()),
+            EventSource::IcmpScheme => (&stats::WAKE_ICMP, smolnetd.on_icmp_scheme_event()),
+            EventSource::NetcfgScheme => (&stats::WAKE_NETCFG, smolnetd.on_netcfg_scheme_event()),
+        };
+        stats::inc(counter);
+        let _ = result.map_err(|e| error!("Received packet error: {:?}", e));
+        stats_logger.maybe_log();
     }
     Ok(())
 }

@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
+
+use crate::stats;
 
 use smoltcp::storage::PacketMetadata;
 use smoltcp::time::{Duration, Instant};
@@ -94,6 +97,7 @@ impl EthernetLink {
 
         f(frame.payload_mut());
 
+        crate::stats::inc(&crate::stats::FRAMES_SENT);
         if let Err(_) = self.network_file.write_all(&self.output_buffer) {
             error!(
                 "Dropped outboud packet on {} (failed to write to network file)",
@@ -346,18 +350,37 @@ impl LinkDevice for EthernetLink {
             return None;
         };
 
+        // Optional rx gate (/etc/net/rx_gate): only read the device when the
+        // network scheme signalled frames since the last "would block".
+        // Without it every poll costs an (often empty) round trip to the driver.
+        let gate = stats::RX_GATE_ENABLED.load(Ordering::Relaxed);
+        if gate && !stats::RX_MAYBE_READY.load(Ordering::Acquire) {
+            stats::inc(&stats::DEV_READ_SKIPPED_GATE);
+            self.send_arp(now);
+            return None;
+        }
+
         let mut input_buffer = std::mem::replace(&mut self.input_buffer, Vec::new());
         loop {
+            stats::inc(&stats::DEV_READS);
             if let Err(e) = self.network_file.read(&mut input_buffer) {
                 if e.kind() != ErrorKind::WouldBlock {
                     error!("Failed to read ethernet device on link {}", self.name);
                 } else {
+                    stats::inc(&stats::DEV_READ_WOULDBLOCK);
+                    // Drained: wait for the driver's next event. A frame that
+                    // arrives after this read posts a new event, which sets
+                    // the flag again before the next poll.
+                    if gate {
+                        stats::RX_MAYBE_READY.store(false, Ordering::Release);
+                    }
                     // No packet to read but we check if we have arp to send
                     self.send_arp(now);
                 }
                 self.input_buffer = input_buffer;
                 return None;
             }
+            stats::inc(&stats::DEV_READ_FRAMES);
             let packet = EthernetFrame::new_unchecked(&input_buffer[..]);
             let Ok(repr) = EthernetRepr::parse(&packet) else {
                 debug!("Dropped incomming frame on {} (Malformed)", self.name);
