@@ -15,6 +15,15 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("disk", "sdhci", "sdhcid", common::output_level(), common::file_level());
 
     let device = DtDevice::from_env().expect("sdhcid: not started by hwd (no HWD_DT_PATH)");
+    // BCM2711 emmc2: its bus maps DMA through dma-ranges (bus 0xc0000000 =
+    // CPU 0, 1 GiB only; read on a Pi 4 Rev 1.1). sdhcid's ADMA2 hands the
+    // controller CPU physical addresses from anywhere in RAM, so use PIO
+    // there until DMA addresses are translated through dma-ranges.
+    if device.compatible.iter().any(|c| c == "brcm,bcm2711-emmc2") {
+        log::info!("sdhcid: {}: bcm2711 emmc2, DMA limited by dma-ranges: PIO", device.path);
+        // Single-threaded here, before anything reads the environment.
+        unsafe { std::env::set_var("SDHCI_PIO", "1") };
+    }
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
         let tree = Tree::parse(&dtb).ok()?;
         let node = tree.find_path(&device.path)?;
