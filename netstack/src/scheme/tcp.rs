@@ -31,22 +31,12 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         self.can_send()
     }
 
-    fn can_recv(&mut self, data: &Self::DataT) -> bool {
-        // A listening handle (data = its listen endpoint) is readable when a
-        // connection can be accepted: `dup("listen")` succeeds once the
-        // socket is active (SYN received).
-        if data.is_some() {
-            return self.is_active();
-        }
+    fn can_recv(&mut self, _data: &Self::DataT) -> bool {
         smoltcp::socket::tcp::Socket::can_recv(self)
     }
 
     fn may_recv(&self) -> bool {
-        // smoltcp says false in Listen, and `!may_recv()` means "EOF, report
-        // readable": every listening socket polled readable forever, so
-        // sshd's accept loop spun (Ultra96: ~14,500 requests/s at idle, each
-        // a full netstack poll). A listener can still receive connections.
-        self.may_recv() || self.state() == smoltcp::socket::tcp::State::Listen
+        self.may_recv()
     }
 
     fn hop_limit(&self) -> u8 {
