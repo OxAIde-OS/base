@@ -7,8 +7,10 @@
 //! drivers.toml as `axged <scheme> <port> <interface>`.
 //!
 //! Threads:
-//! * main: serves the `network.*` scheme for netstack; TX is a synchronous
-//!   bulk-out write.
+//! * main: serves the `network.*` scheme for netstack; TX frames go into a
+//!   bounded queue (dropped when full), so a stalled USB transfer never
+//!   blocks netstack.
+//! * tx: bulk-out writes from that queue.
 //! * rx: blocking bulk-in reads, splits aggregated frames into a queue, then
 //!   wakes main through a pipe.
 //! * link: polls the PHY once a second and reprograms the MAC on changes.
@@ -55,16 +57,22 @@ const RX_QUEUE_MAX: usize = 1024;
 /// Consecutive bulk-in failures before assuming the device is gone.
 const RX_MAX_FAILURES: u32 = 50;
 
+/// TX frames queued for the tx thread before new ones are dropped.
+const TX_QUEUE_MAX: usize = 64;
+
 struct UsbEthernet {
     mac: [u8; 6],
-    bulk_out: XhciEndpHandle,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     out_max_packet: usize,
-    tx_buf: Vec<u8>,
     rx_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     link_up: Arc<AtomicBool>,
 }
 
 impl NetworkAdapter for UsbEthernet {
+    fn link_up(&mut self) -> Option<bool> {
+        Some(self.link_up.load(Ordering::Relaxed))
+    }
+
     fn mac_address(&mut self) -> [u8; 6] {
         self.mac
     }
@@ -90,19 +98,32 @@ impl NetworkAdapter for UsbEthernet {
             // No carrier: drop like a real NIC would.
             return Ok(buf.len());
         }
-        framing::build_tx(buf, self.out_max_packet, &mut self.tx_buf);
-        match self.bulk_out.transfer_write(&self.tx_buf) {
+        let mut frame = Vec::with_capacity(buf.len() + 8);
+        framing::build_tx(buf, self.out_max_packet, &mut frame);
+        match self.tx.try_send(frame) {
+            Ok(()) => Ok(buf.len()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                TX_DROPPED.fetch_add(1, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+            // The tx thread is gone: the device is.
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(Error::new(EIO)),
+        }
+    }
+}
+
+fn tx_thread(mut bulk_out: XhciEndpHandle, frames: std::sync::mpsc::Receiver<Vec<u8>>) {
+    for frame in frames {
+        match bulk_out.transfer_write(&frame) {
             Ok(_) => {
                 TX_FRAMES.fetch_add(1, Ordering::Relaxed);
-                Ok(buf.len())
             }
             Err(err) => {
                 TX_ERRORS.fetch_add(1, Ordering::Relaxed);
                 log::warn!("tx failed: {}", err);
-                if let Err(err) = self.bulk_out.reset(false) {
+                if let Err(err) = bulk_out.reset(false) {
                     log::warn!("tx endpoint reset failed: {}", err);
                 }
-                Err(Error::new(EIO))
             }
         }
     }
@@ -403,11 +424,16 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             .expect("axged: failed to spawn link thread");
     }
 
+    let (tx, tx_frames) = std::sync::mpsc::sync_channel(TX_QUEUE_MAX);
+    thread::Builder::new()
+        .name("axged-tx".into())
+        .spawn(move || tx_thread(bulk_out, tx_frames))
+        .expect("axged: failed to spawn tx thread");
+
     let adapter = UsbEthernet {
         mac,
-        bulk_out,
+        tx,
         out_max_packet: eps.out_max_packet,
-        tx_buf: Vec::with_capacity(2048),
         rx_queue,
         link_up,
     };
