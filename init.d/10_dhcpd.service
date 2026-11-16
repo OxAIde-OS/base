@@ -4,6 +4,9 @@ requires_weak = [
     "10_smolnetd.service",
 ]
 
+# Daemon mode: configures every interface netstack has (eth0, wlan0, ...),
+# again whenever a link comes back, and renews leases.
 [service]
 cmd = "dhcpd"
+args = ["-d"]
 type = "oneshot_async"

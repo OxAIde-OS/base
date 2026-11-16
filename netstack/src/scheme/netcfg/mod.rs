@@ -14,6 +14,7 @@ use redox_scheme::{CallerCtx, OpenResult, Socket};
 use scheme_utils::{Blocking, HandleMap};
 use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 use syscall::data::Stat;
+use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
 use syscall::flag::{MODE_DIR, MODE_FILE};
 use syscall::schemev2::NewFdFlags;
 use syscall::{
@@ -34,34 +35,69 @@ fn gateway_cidr() -> IpCidr {
     IpCidr::new(IpAddress::v4(0, 0, 0, 0), 0)
 }
 
-fn parse_route(value: &str, route_table: &RouteTable) -> SyscallResult<Rule> {
-    let mut parts = value.split_whitespace();
-    let cidr_str = parts.next().ok_or(SyscallError::new(syscall::EINVAL))?;
-    let cidr = match cidr_str {
-        "default" => gateway_cidr(),
-        cidr_str => cidr_str
-            .parse()
-            .map_err(|_| SyscallError::new(syscall::EINVAL))?,
-    };
+fn parse_cidr(s: &str) -> SyscallResult<IpCidr> {
+    match s {
+        "default" => Ok(gateway_cidr()),
+        s => s.parse().map_err(|_| SyscallError::new(syscall::EINVAL)),
+    }
+}
 
-    let via: IpAddress = match parts.next().ok_or(SyscallError::new(syscall::EINVAL))? {
+/// `CIDR|default via GATEWAY [dev IFACE] [metric N]`. Without `dev`, the
+/// interface is the one that currently reaches GATEWAY.
+fn parse_route(value: &str, route_table: &RouteTable) -> SyscallResult<Rule> {
+    let einval = || SyscallError::new(syscall::EINVAL);
+    let mut parts = value.split_whitespace();
+    let cidr = parse_cidr(parts.next().ok_or_else(einval)?)?;
+
+    let via: IpAddress = match parts.next().ok_or_else(einval)? {
         "via" => parts
             .next()
-            .ok_or(SyscallError::new(syscall::EINVAL))?
+            .ok_or_else(einval)?
             .parse()
-            .map_err(|_| SyscallError::new(syscall::EINVAL))?,
-        _ => return Err(SyscallError::new(syscall::EINVAL)),
+            .map_err(|_| einval())?,
+        _ => return Err(einval()),
     };
 
     if !via.is_unicast() {
-        return Err(SyscallError::new(syscall::EINVAL));
+        return Err(einval());
     }
 
-    let rule = route_table
-        .lookup_rule(&via)
-        .ok_or(SyscallError::new(syscall::EINVAL))?;
+    let mut dev = None;
+    let mut metric = None;
+    while let Some(key) = parts.next() {
+        let value = parts.next().ok_or_else(einval)?;
+        match key {
+            "dev" => dev = Some(value),
+            "metric" => metric = Some(value.parse::<u32>().map_err(|_| einval())?),
+            _ => return Err(einval()),
+        }
+    }
 
-    Ok(Rule::new(cidr, Some(via), rule.dev.clone(), rule.src))
+    // The on-link rule that reaches the gateway gives device and source.
+    let rule = match dev {
+        Some(dev) => route_table.lookup_rule_on(&via, dev),
+        None => route_table.lookup_rule(&via),
+    }
+    .ok_or_else(einval)?;
+
+    let mut new = Rule::new(cidr, Some(via), rule.dev.clone(), rule.src);
+    if let Some(metric) = metric {
+        new = new.with_metric(metric);
+    }
+    Ok(new)
+}
+
+/// `CIDR|default [dev IFACE]`
+fn parse_route_rm(value: &str) -> SyscallResult<(IpCidr, Option<String>)> {
+    let einval = || SyscallError::new(syscall::EINVAL);
+    let mut parts = value.split_whitespace();
+    let cidr = parse_cidr(parts.next().ok_or_else(einval)?)?;
+    let dev = match (parts.next(), parts.next()) {
+        (None, _) => None,
+        (Some("dev"), Some(dev)) => Some(dev.to_string()),
+        _ => return Err(einval()),
+    };
+    Ok((cidr, dev))
 }
 
 fn mk_root_node(
@@ -128,23 +164,18 @@ fn mk_root_node(
                 }
             },
             "rm" => {
-                wo [iface, notifier, route_table] (Option<IpCidr>, None)
+                wo [iface, notifier, route_table] (Option<(IpCidr, Option<String>)>, None)
                 |cur_value, line| {
                     if cur_value.is_none() {
-                        match line.parse() {
-                            Ok(cidr) => {
-                                *cur_value = Some(cidr);
-                                Ok(())
-                            }
-                            Err(_) => Err(SyscallError::new(syscall::EINVAL))
-                        }
+                        *cur_value = Some(parse_route_rm(line)?);
+                        Ok(())
                     } else {
                         Err(SyscallError::new(syscall::EINVAL))
                     }
                 }
                 |cur_value| {
-                    if let Some(cidr) = *cur_value {
-                        route_table.borrow_mut().remove_rule(cidr);
+                    if let Some((cidr, dev)) = cur_value.take() {
+                        route_table.borrow_mut().remove_rule(cidr, dev.as_deref());
                         notifier.borrow_mut().schedule_notify("route/list");
                         Ok(())
                     } else {
@@ -154,110 +185,173 @@ fn mk_root_node(
             },
         },
         "ifaces" => {
-            "eth0" => {
-                "mac" => {
-                    rw [iface, notifier, devices] (Option<EthernetAddress>, None)
-                    || {
-                        match devices.borrow().get("eth0") {
-                            Some(dev) => {
-                                match dev.mac_address() {
-                                    Some(addr) => format!("{addr}\n"),
-                                    None => "Not configured\n".into(),
-                                }
-                            }
-                            None => "Device not found\n".into(),
+            val IfacesNode::new_ref(iface, notifier, route_table, devices)
+        }
+    }
+}
+
+/// `ifaces/`: one directory per network device (not loopback), made on
+/// open, so adapters that appear later show up here too.
+struct IfacesNode {
+    iface: Interface,
+    notifier: NotifierRef,
+    route_table: Rc<RefCell<RouteTable>>,
+    devices: Rc<RefCell<DeviceList>>,
+}
+
+impl IfacesNode {
+    fn new_ref(
+        iface: Interface,
+        notifier: NotifierRef,
+        route_table: Rc<RefCell<RouteTable>>,
+        devices: Rc<RefCell<DeviceList>>,
+    ) -> CfgNodeRef {
+        Rc::new(RefCell::new(IfacesNode {
+            iface,
+            notifier,
+            route_table,
+            devices,
+        }))
+    }
+}
+
+impl CfgNode for IfacesNode {
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn read(&self) -> String {
+        let devices = self.devices.borrow();
+        let names: Vec<&str> = devices
+            .iter()
+            .map(|dev| dev.name().as_ref())
+            .filter(|name| *name != "loopback")
+            .collect();
+        names.join("\n")
+    }
+
+    fn open(&self, file: &str) -> Option<CfgNodeRef> {
+        let name: Rc<str> = self.devices.borrow().get(file)?.name().clone();
+        Some(mk_iface_node(
+            name,
+            self.iface.clone(),
+            self.notifier.clone(),
+            self.route_table.clone(),
+            self.devices.clone(),
+        ))
+    }
+}
+
+fn mk_iface_node(
+    name: Rc<str>,
+    iface: Interface,
+    notifier: NotifierRef,
+    route_table: Rc<RefCell<RouteTable>>,
+    devices: Rc<RefCell<DeviceList>>,
+) -> CfgNodeRef {
+    cfg_node! {
+        "link" => {
+            ro [route_table, name] || {
+                if route_table.borrow().link_up(&name) { "up\n".into() } else { "down\n".into() }
+            }
+        },
+        "mac" => {
+            rw [iface, notifier, devices, name] (Option<EthernetAddress>, None)
+            || {
+                match devices.borrow().get(&name) {
+                    Some(dev) => {
+                        match dev.mac_address() {
+                            Some(addr) => format!("{addr}\n"),
+                            None => "Not configured\n".into(),
                         }
                     }
-                    |cur_value, line| {
-                        if cur_value.is_none() {
-                            let mac = EthernetAddress::from_str(line).
-                                map_err(|_| SyscallError::new(syscall::EINVAL))?;
-                            if !mac.is_unicast() {
-                                return Err(SyscallError::new(syscall::EINVAL));
-                            }
-                            *cur_value = Some(mac);
-                            Ok(())
-                        } else {
-                            Err(SyscallError::new(syscall::EINVAL))
-                        }
-                    }
-                    |cur_value| {
-                        if let Some(mac) = *cur_value {
-                            if let Some(dev) = devices.borrow_mut().get_mut("eth0") {
-                                dev.set_mac_address(mac);
-                                notifier.borrow_mut().schedule_notify("ifaces/eth0/mac");
-                            }
-                        }
-                        Ok(())
-                    }
-                },
-                "addr" => {
-                    "list" => {
-                        ro [devices]
-                        || {
-                            let res = match devices.borrow().get("eth0") {
-                                Some(dev) => {
-                                    match dev.ip_address() {
-                                        Some(addr) => format!("{addr}\n"),
-                                        None => "Not configured\n".into(),
-                                    }
-                                }
-                                None => "Device not found\n".into(),
-                            };
-                            res
-                        }
-                    },
-                    "set" => {
-                        wo [iface, notifier, devices, route_table] (Option<IpCidr>, None)
-                        |cur_value, line| {
-                            if cur_value.is_none() {
-                                let cidr = IpCidr::from_str(line)
-                                    .map_err(|_| SyscallError::new(syscall::EINVAL))?;
-                                if !cidr.address().is_unicast() {
-                                    return Err(SyscallError::new(syscall::EINVAL));
-                                }
-                                *cur_value = Some(cidr);
-                                Ok(())
-                            } else {
-                                Err(SyscallError::new(syscall::EINVAL))
-                            }
-                        }
-                        |cur_value| {
-                            // TODO: Multiple IPs
-                            if let Some(cidr) = cur_value.take() {
-                                if let Some(dev) = devices.borrow_mut().get_mut("eth0") {
-
-                                    let mut route_table = route_table.borrow_mut();
-                                    if let Some(old_addr) = dev.ip_address() {
-                                        let IpCidr::Ipv4(old_v4_cidr) = old_addr;
-                                        let old_network = IpCidr::Ipv4(old_v4_cidr.network());
-
-                                        route_table.remove_rule(old_network);
-                                        route_table.change_src(old_addr.address(), cidr.address());
-                                        iface.borrow_mut().update_ip_addrs(|addrs| addrs.retain(|addr| *addr != old_addr))
-                                    }
-
-                                    dev.set_ip_address(cidr);
-                                    // FIXME: Here, the insert 0 is a workaround to let UDP sockets
-                                    // work with this interface only.
-                                    // Smoltcp takes the first ip address when looking for a source
-                                    // ip address when sending UDP packets.
-                                    // This behavior will have to be fixed as it's our route table
-                                    // job to find give this source.
-                                    iface.borrow_mut().update_ip_addrs(|addrs| addrs.insert(0, cidr).unwrap());
-
-                                    let IpCidr::Ipv4(v4_cidr) = cidr;
-                                    let network_cidr = IpCidr::Ipv4(v4_cidr.network());
-                                    route_table.insert_rule(Rule::new(network_cidr, None, dev.name().clone(), cidr.address()))
-                                }
-                                notifier.borrow_mut().schedule_notify("ifaces/eth0/addr/list");
-                                notifier.borrow_mut().schedule_notify("route/list");
-                            }
-                            Ok(())
-                        }
-                    },
+                    None => "Device not found\n".into(),
                 }
             }
+            |cur_value, line| {
+                if cur_value.is_none() {
+                    let mac = EthernetAddress::from_str(line).
+                        map_err(|_| SyscallError::new(syscall::EINVAL))?;
+                    if !mac.is_unicast() {
+                        return Err(SyscallError::new(syscall::EINVAL));
+                    }
+                    *cur_value = Some(mac);
+                    Ok(())
+                } else {
+                    Err(SyscallError::new(syscall::EINVAL))
+                }
+            }
+            |cur_value| {
+                if let Some(mac) = *cur_value {
+                    if let Some(dev) = devices.borrow_mut().get_mut(&name) {
+                        dev.set_mac_address(mac);
+                        notifier.borrow_mut().schedule_notify(&format!("ifaces/{name}/mac"));
+                    }
+                }
+                Ok(())
+            }
+        },
+        "addr" => {
+            "list" => {
+                ro [devices, name]
+                || {
+                    let res = match devices.borrow().get(&name) {
+                        Some(dev) => {
+                            match dev.ip_address() {
+                                Some(addr) => format!("{addr}\n"),
+                                None => "Not configured\n".into(),
+                            }
+                        }
+                        None => "Device not found\n".into(),
+                    };
+                    res
+                }
+            },
+            "set" => {
+                wo [iface, notifier, devices, route_table, name] (Option<IpCidr>, None)
+                |cur_value, line| {
+                    if cur_value.is_none() {
+                        let cidr = IpCidr::from_str(line)
+                            .map_err(|_| SyscallError::new(syscall::EINVAL))?;
+                        if !cidr.address().is_unicast() {
+                            return Err(SyscallError::new(syscall::EINVAL));
+                        }
+                        *cur_value = Some(cidr);
+                        Ok(())
+                    } else {
+                        Err(SyscallError::new(syscall::EINVAL))
+                    }
+                }
+                |cur_value| {
+                    // TODO: Multiple IPs
+                    if let Some(cidr) = cur_value.take() {
+                        if let Some(dev) = devices.borrow_mut().get_mut(&name) {
+
+                            let mut route_table = route_table.borrow_mut();
+                            if let Some(old_addr) = dev.ip_address() {
+                                let IpCidr::Ipv4(old_v4_cidr) = old_addr;
+                                let old_network = IpCidr::Ipv4(old_v4_cidr.network());
+
+                                route_table.remove_rule(old_network, Some(dev.name()));
+                                route_table.change_src(dev.name(), old_addr.address(), cidr.address());
+                                iface.borrow_mut().update_ip_addrs(|addrs| addrs.retain(|addr| *addr != old_addr))
+                            }
+
+                            dev.set_ip_address(cidr);
+                            // Placed by order_iface_addrs below.
+                            iface.borrow_mut().update_ip_addrs(|addrs| { let _ = addrs.push(cidr); });
+
+                            let IpCidr::Ipv4(v4_cidr) = cidr;
+                            let network_cidr = IpCidr::Ipv4(v4_cidr.network());
+                            route_table.insert_rule(Rule::new(network_cidr, None, dev.name().clone(), cidr.address()))
+                        }
+                        crate::scheme::order_iface_addrs(&iface, &devices, &route_table);
+                        notifier.borrow_mut().schedule_notify(&format!("ifaces/{name}/addr/list"));
+                        notifier.borrow_mut().schedule_notify("route/list");
+                    }
+                    Ok(())
+                }
+            },
         }
     }
 }
@@ -530,6 +624,43 @@ impl SchemeSync for NetCfgSchemeInner {
             file.pos += 1;
         }
         Ok(i)
+    }
+
+    fn getdents<'buf>(
+        &mut self,
+        fd: usize,
+        mut buf: DirentBuf<&'buf mut [u8]>,
+        opaque_offset: u64,
+    ) -> SyscallResult<DirentBuf<&'buf mut [u8]>> {
+        let Ok(offset) = usize::try_from(opaque_offset) else {
+            return Ok(buf);
+        };
+
+        let handle = self.handles.get(fd)?;
+
+        let file = match handle {
+            Handle::File(file) => file,
+            Handle::SchemeRoot => return Err(SyscallError::new(syscall::EBADF)),
+        };
+
+        if !file.is_dir {
+            return Err(SyscallError::new(syscall::ENOTDIR));
+        }
+
+        let Ok(content) = str::from_utf8(&file.read_buf) else {
+            return Ok(buf);
+        };
+
+        for (i, name) in content.lines().filter(|l| !l.is_empty()).enumerate().skip(offset) {
+            buf.entry(DirEntry {
+                inode: i as u64 + 1,
+                name,
+                kind: DirentKind::Unspecified,
+                next_opaque_id: i as u64 + 1,
+            })?;
+        }
+
+        Ok(buf)
     }
 
     fn fstat(&mut self, fd: usize, stat: &mut Stat, _ctx: &CallerCtx) -> SyscallResult<()> {
