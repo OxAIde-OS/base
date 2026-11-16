@@ -1351,7 +1351,10 @@ impl<const N: usize> Xhci<N> {
 
     async fn configure_endpoints(&self, port: PortId, json_buf: &[u8]) -> Result<()> {
         let mut req: ConfigureEndpointsReq =
-            serde_json::from_slice(json_buf).or(Err(Error::new(EBADMSG)))?;
+            {
+                crate::stats::inc(&crate::stats::JSON_DE);
+                serde_json::from_slice(json_buf).or(Err(Error::new(EBADMSG)))?
+            };
 
         debug!(
             "Running configure endpoints command, at port {}, request: {:?}",
@@ -2507,7 +2510,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
             // Waiting for device data (HID reports, hub status, NIC RX) is
             // expected to block indefinitely; don't report it.
             _t.stage(crate::req_track::EXPECTED_WAIT);
-            return block_on(self.on_read_endp_data(port_num, endp_num, buf));
+            return crate::stats::data_in(block_on(self.on_read_endp_data(port_num, endp_num, buf)));
         }
         trace!(
             "READ fd={}, handle={:?}, buf=(addr {:p}, length {})",
@@ -2536,7 +2539,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
 
             &mut Handle::Endpoint(port_num, endp_num, ref mut st) => match st {
                 EndpointHandleTy::Ctl => self.on_read_endp_ctl(port_num, endp_num, buf),
-                EndpointHandleTy::Data => block_on(self.on_read_endp_data(port_num, endp_num, buf)),
+                EndpointHandleTy::Data => crate::stats::data_in(block_on(self.on_read_endp_data(port_num, endp_num, buf))),
                 EndpointHandleTy::Root(_) => Err(Error::new(EBADF)),
             },
             &mut Handle::PortState(port_num) => self.read_port_state(port_num, buf, offset),
@@ -2595,7 +2598,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                     block_on(self.on_write_endp_ctl(port_num, endp_num, buf))
                 }
                 Op::Data(port_num, endp_num) => {
-                    block_on(self.on_write_endp_data(port_num, endp_num, buf))
+                    crate::stats::data_out(block_on(self.on_write_endp_data(port_num, endp_num, buf)))
                 }
             };
         }
@@ -2625,7 +2628,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
             &mut Handle::Endpoint(port_num, endp_num, ref ep_file_ty) => match ep_file_ty {
                 EndpointHandleTy::Ctl => block_on(self.on_write_endp_ctl(port_num, endp_num, buf)),
                 EndpointHandleTy::Data => {
-                    block_on(self.on_write_endp_data(port_num, endp_num, buf))
+                    crate::stats::data_out(block_on(self.on_write_endp_data(port_num, endp_num, buf)))
                 }
                 EndpointHandleTy::Root(_) => return Err(Error::new(EBADF)),
             },
@@ -2900,7 +2903,16 @@ impl<const N: usize> Xhci<N> {
             .ok_or(Error::new(EBADF))?
             .driver_if_state;
 
+        crate::stats::inc(&crate::stats::JSON_DE);
         let req = serde_json::from_slice::<XhciEndpCtlReq>(buf).or(Err(Error::new(EBADMSG)))?;
+        match &req {
+            XhciEndpCtlReq::Transfer { direction, .. } => crate::stats::inc(match direction {
+                XhciEndpCtlDirection::In => &crate::stats::REQ_XFER_IN,
+                XhciEndpCtlDirection::Out => &crate::stats::REQ_XFER_OUT,
+                XhciEndpCtlDirection::NoData => &crate::stats::REQ_XFER_NODATA,
+            }),
+            _ => crate::stats::inc(&crate::stats::REQ_CTL_OTHER),
+        }
         match req {
             XhciEndpCtlReq::Status => match ep_if_state {
                 state @ EndpIfState::Init => *state = EndpIfState::WaitingForStatus,
@@ -3096,6 +3108,7 @@ impl<const N: usize> Xhci<N> {
         };
 
         let mut cursor = io::Cursor::new(buf);
+        crate::stats::inc(&crate::stats::JSON_SER);
         serde_json::to_writer(&mut cursor, &res).or(Err(Error::new(EIO)))?;
         Ok(cursor.seek(io::SeekFrom::Current(0)).unwrap() as usize)
     }

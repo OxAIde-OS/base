@@ -26,11 +26,15 @@ pub struct State {
     kind: StateKind,
     message: Arc<Mutex<Option<NextEventTrb>>>,
     is_isoch_or_vf: bool,
+    timing: Arc<crate::stats::Timing>,
 }
 
 impl State {
     fn finish(self, message: Option<NextEventTrb>) {
         *self.message.lock().unwrap() = message;
+        self.timing
+            .woken
+            .store(crate::stats::now_ns(), std::sync::atomic::Ordering::Relaxed);
         trace!("Waking up future with waker: {:?}", self.waker);
         self.waker.wake();
     }
@@ -232,10 +236,15 @@ impl<const N: usize> IrqReactor<N> {
         loop {
             let event = event_queue.next_event().unwrap();
             if event.fd == timer_fd {
+                crate::stats::inc(&crate::stats::WAKE_TIMER);
                 let mut buf = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
                 let _ = timer.read(&mut buf);
                 let busy = !self.states.is_empty() || !self.early_events.is_empty();
                 arm_timer(&mut timer, if busy { 5 } else { 100 });
+            }
+
+            if event.fd != timer_fd {
+                crate::stats::inc(&crate::stats::WAKE_IRQ);
             }
 
             // Non-blocking: 8 bytes when an interrupt is pending, else 0.
@@ -304,6 +313,7 @@ impl<const N: usize> IrqReactor<N> {
             }
             if last_report.elapsed() >= std::time::Duration::from_secs(30) {
                 info!("IRQ reactor: {wakeups} wakeups, {irqs} interrupts in 30 s");
+                crate::stats::report();
                 wakeups = 0;
                 irqs = 0;
                 last_report = std::time::Instant::now();
@@ -365,6 +375,7 @@ impl<const N: usize> IrqReactor<N> {
             }
         }
 
+        crate::stats::inc(&crate::stats::EVENTS);
         event_trb.reserved(false);
 
         self.update_erdp(&*event_ring);
@@ -526,6 +537,7 @@ impl<const N: usize> IrqReactor<N> {
                     let (event_trb, _) = self.early_events.remove(i).unwrap();
                     let phys_ptr = event_trb.transfer_event_trb_pointer().unwrap();
                     let src_trb = self.hci.get_transfer_trb(phys_ptr, ring_id);
+                    crate::stats::inc(&crate::stats::XFER_EARLY_CLAIMED);
                     info!("xhcid: matched an early completion on {:?}", ring_id);
                     state.finish(Some(NextEventTrb {
                         src_trb,
@@ -539,6 +551,9 @@ impl<const N: usize> IrqReactor<N> {
     }
     fn acknowledge(&mut self, trb: Trb) {
         //TODO: handle TRBs without an attached state
+        if trb.trb_type() == TrbType::Transfer as u8 {
+            crate::stats::inc(&crate::stats::XFER_EVENTS);
+        }
 
         trace!("ACK TRB {:X?}", trb);
 
@@ -616,6 +631,7 @@ impl<const N: usize> IrqReactor<N> {
                                     let src_trb = self.hci.get_transfer_trb(phys_ptr, ring_id);
                                     // Give the source transfer TRB together with the event TRB, to the future.
                                     let state = self.states.remove(index);
+                                    crate::stats::inc(&crate::stats::XFER_MATCHED_WAITING);
                                     state.finish(Some(NextEventTrb {
                                         src_trb: src_trb,
                                         event_trb: trb.clone(),
@@ -672,6 +688,7 @@ impl<const N: usize> IrqReactor<N> {
                 let dropped = self.early_events.pop_front();
                 warn!("Lost event TRB (early-event buffer full): {:X?}", dropped);
             }
+            crate::stats::inc(&crate::stats::XFER_EARLY_BUFFERED);
             self.early_events.push_back((trb, std::time::Instant::now()));
             return;
         }
@@ -746,6 +763,7 @@ struct FutureState {
     message: Arc<Mutex<Option<NextEventTrb>>>,
     is_isoch_or_vf: bool,
     state_kind: StateKind,
+    timing: Arc<crate::stats::Timing>,
 }
 
 pub struct EventDoorbell {
@@ -811,6 +829,7 @@ impl Future for EventTrbFuture {
                             message: Arc::clone(&state.message),
                             is_isoch_or_vf: state.is_isoch_or_vf,
                             kind: state.state_kind,
+                            timing: Arc::clone(&state.timing),
                             waker: context.waker().clone(),
                         })
                         .expect("IRQ reactor thread unexpectedly stopped");
@@ -818,6 +837,10 @@ impl Future for EventTrbFuture {
                     // Doorbell must be rung after sending state
                     crate::req_track::set_stage("future: state sent, ringing doorbell");
                     if let Some(doorbell) = doorbell_opt.take() {
+                        state
+                            .timing
+                            .rung
+                            .store(crate::stats::now_ns(), std::sync::atomic::Ordering::Relaxed);
                         doorbell.ring();
                     }
                     crate::req_track::set_stage("future: doorbell rung, pending");
@@ -827,6 +850,11 @@ impl Future for EventTrbFuture {
             &mut Self::Finished => panic!("Polling finished EventTrbFuture again."),
         };
         trace!("finished!");
+        if let Self::Pending { state, .. } = &*this {
+            if matches!(state.state_kind, StateKind::Transfer { .. }) {
+                crate::stats::record_timing(&state.timing);
+            }
+        }
         *this = Self::Finished;
         task::Poll::Ready(message)
     }
@@ -891,6 +919,7 @@ impl<const N: usize> Xhci<N> {
                     last_phys_ptr,
                 },
                 message: Arc::new(Mutex::new(None)),
+                timing: Arc::default(),
             },
             sender: self.irq_reactor_sender.clone(),
             doorbell_opt: Some(doorbell),
@@ -918,6 +947,7 @@ impl<const N: usize> Xhci<N> {
                     phys_ptr: command_ring.trb_phys_ptr(self.cap.ac64(), trb),
                 },
                 message: Arc::new(Mutex::new(None)),
+                timing: Arc::default(),
             },
             sender: self.irq_reactor_sender.clone(),
             doorbell_opt: Some(doorbell),
@@ -944,6 +974,7 @@ impl<const N: usize> Xhci<N> {
                 is_isoch_or_vf: false,
                 state_kind: StateKind::Other(trb_type),
                 message: Arc::new(Mutex::new(None)),
+                timing: Arc::default(),
             },
             sender: self.irq_reactor_sender.clone(),
             doorbell_opt: None,

@@ -46,6 +46,7 @@ pub mod driver_interface;
 mod dwc3;
 mod executor;
 mod req_track;
+mod stats;
 mod intel_quirks;
 mod usb;
 mod xhci;
