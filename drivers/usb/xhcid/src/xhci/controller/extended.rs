@@ -4,6 +4,8 @@ use std::{fmt, mem, ptr, slice};
 
 use common::io::{Io, Mmio};
 
+use crate::xhci::{PortId, Xhci};
+
 pub struct ExtendedCapabilitiesIter {
     base: *const u8,
 }
@@ -284,5 +286,120 @@ impl fmt::Debug for SupportedProtoCap {
                 &self.protocol_speeds().to_owned()
             })
             .finish()
+    }
+}
+
+impl<const N: usize> Xhci<N> {
+    pub fn capabilities_iter(&self) -> ExtendedCapabilitiesIter {
+        unsafe {
+            ExtendedCapabilitiesIter::new(
+                (self.base as *mut u8).offset((self.cap.ext_caps_ptr_in_dwords() << 2) as isize),
+            )
+        }
+    }
+    pub fn supported_protocols_iter(&self) -> impl Iterator<Item = &'static SupportedProtoCap> {
+        self.capabilities_iter()
+            .filter_map(|(pointer, cap_num)| unsafe {
+                if cap_num == CapabilityId::SupportedProtocol as u8 {
+                    Some(&*pointer.cast::<SupportedProtoCap>().as_ptr())
+                } else {
+                    None
+                }
+            })
+    }
+    pub fn supported_protocol(&self, port: PortId) -> Option<&'static SupportedProtoCap> {
+        self.supported_protocols_iter().find(|supp_proto| {
+            supp_proto
+                .compat_port_range()
+                .contains(&port.root_hub_port_num)
+        })
+    }
+    pub fn supported_protocol_speeds(
+        &self,
+        port: PortId,
+    ) -> impl Iterator<Item = &'static ProtocolSpeed> {
+        const DEFAULT_SUPP_PROTO_SPEEDS: [ProtocolSpeed; 7] = [
+            // Full-speed
+            ProtocolSpeed::from_raw(
+                (Plt::Symmetric as u32) << PROTO_SPEED_PLT_SHIFT
+                    | (false as u32) << PROTO_SPEED_PFD_SHIFT
+                    | (Psie::Mbps as u32) << PROTO_SPEED_PSIE_SHIFT
+                    | 12 << PROTO_SPEED_PSIM_SHIFT
+                    | 1 << PROTO_SPEED_PSIV_SHIFT,
+            ),
+            // Low-speed
+            ProtocolSpeed::from_raw(
+                (Plt::Symmetric as u32) << PROTO_SPEED_PLT_SHIFT
+                    | (false as u32) << PROTO_SPEED_PFD_SHIFT
+                    | (Psie::Kbps as u32) << PROTO_SPEED_PSIE_SHIFT
+                    | 1500 << PROTO_SPEED_PSIM_SHIFT
+                    | 2 << PROTO_SPEED_PSIV_SHIFT,
+            ),
+            // High-speed
+            ProtocolSpeed::from_raw(
+                (Plt::Symmetric as u32) << PROTO_SPEED_PLT_SHIFT
+                    | (false as u32) << PROTO_SPEED_PFD_SHIFT
+                    | (Psie::Mbps as u32) << PROTO_SPEED_PSIE_SHIFT
+                    | 480 << PROTO_SPEED_PSIM_SHIFT
+                    | 3 << PROTO_SPEED_PSIV_SHIFT,
+            ),
+            // SuperSpeed Gen1 x1
+            ProtocolSpeed::from_raw(
+                (Plt::Symmetric as u32) << PROTO_SPEED_PLT_SHIFT
+                    | (true as u32) << PROTO_SPEED_PFD_SHIFT
+                    | (Psie::Gbps as u32) << PROTO_SPEED_PSIE_SHIFT
+                    | 5 << PROTO_SPEED_PSIM_SHIFT
+                    | (Lp::SuperSpeed as u32) << PROTO_SPEED_LP_SHIFT
+                    | 4 << PROTO_SPEED_PSIV_SHIFT,
+            ),
+            // SuperSpeedPlus Gen2 x1
+            ProtocolSpeed::from_raw(
+                (Plt::Symmetric as u32) << PROTO_SPEED_PLT_SHIFT
+                    | (true as u32) << PROTO_SPEED_PFD_SHIFT
+                    | (Psie::Gbps as u32) << PROTO_SPEED_PSIE_SHIFT
+                    | 10 << PROTO_SPEED_PSIM_SHIFT
+                    | (Lp::SuperSpeedPlus as u32) << PROTO_SPEED_LP_SHIFT
+                    | 5 << PROTO_SPEED_PSIV_SHIFT,
+            ),
+            // SuperSpeedPlus Gen1 x2
+            ProtocolSpeed::from_raw(
+                (Plt::Symmetric as u32) << PROTO_SPEED_PLT_SHIFT
+                    | (true as u32) << PROTO_SPEED_PFD_SHIFT
+                    | (Psie::Gbps as u32) << PROTO_SPEED_PSIE_SHIFT
+                    | 10 << PROTO_SPEED_PSIM_SHIFT
+                    | (Lp::SuperSpeedPlus as u32) << PROTO_SPEED_LP_SHIFT
+                    | 6 << PROTO_SPEED_PSIV_SHIFT,
+            ),
+            // SuperSpeedPlus Gen2 x2
+            ProtocolSpeed::from_raw(
+                (Plt::Symmetric as u32) << PROTO_SPEED_PLT_SHIFT
+                    | (true as u32) << PROTO_SPEED_PFD_SHIFT
+                    | (Psie::Gbps as u32) << PROTO_SPEED_PSIE_SHIFT
+                    | 20 << PROTO_SPEED_PSIM_SHIFT
+                    | (Lp::SuperSpeedPlus as u32) << PROTO_SPEED_LP_SHIFT
+                    | 7 << PROTO_SPEED_PSIV_SHIFT,
+            ),
+        ];
+
+        match self.supported_protocol(port) {
+            Some(supp_proto) => {
+                if supp_proto.psic() != 0 {
+                    unsafe { supp_proto.protocol_speeds().iter() }
+                } else {
+                    DEFAULT_SUPP_PROTO_SPEEDS.iter()
+                }
+            }
+            None => {
+                log::warn!(
+                    "falling back to default supported protocol speeds for port {}",
+                    port
+                );
+                DEFAULT_SUPP_PROTO_SPEEDS.iter()
+            }
+        }
+    }
+    pub fn lookup_psiv(&self, port: PortId, psiv: u8) -> Option<&'static ProtocolSpeed> {
+        self.supported_protocol_speeds(port)
+            .find(|speed| speed.psiv() == psiv)
     }
 }
