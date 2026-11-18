@@ -1,18 +1,14 @@
 use std::collections::HashMap;
-use std::{env, thread, time};
+use std::{env, time};
 
 use anyhow::{Context, Result};
 use inputd::ProducerHandle;
-use rehid::report_desc::{ReportTy, REPORT_DESC_TY};
+use rehid::report_desc::ReportTy;
 use rehid::report_handler::ReportHandler;
-use xhcid_interface::{
-    ConfigureEndpointsReq, DevDesc, EndpDirection, EndpointTy, PortId, PortReqRecipient,
-    XhciClientHandle,
-};
+use xhcid_interface::PortId;
 
-use crate::device::descriptors::HidDescriptor;
 use crate::device::profiles::xbox360;
-use crate::device::requests;
+use crate::device::{interface, report_reader};
 
 mod device;
 mod input;
@@ -60,118 +56,13 @@ fn main() -> Result<()> {
         interface_num
     );
 
-    let handle = XhciClientHandle::new(scheme, port).context("Failed to open XhciClientHandle")?;
-    let desc: DevDesc = handle
-        .get_standard_descs()
-        .context("Failed to get standard descriptors")?;
-
-    log::info!(
-        "USB HID driver: {:?} serial {:?}",
-        desc.product_str.as_ref().map(|s| s.as_str()).unwrap_or(""),
-        desc.serial_str.as_ref().map(|s| s.as_str()).unwrap_or(""),
-    );
-
-    log::debug!("{:X?}", desc);
-
-    let mut endp_count = 0;
-    let (conf_desc, (if_desc, endp_int_in_opt, endp_int_out_opt, hid_desc_opt)) = desc
-        .config_descs
-        .iter()
-        .find_map(|conf_desc| {
-            let if_desc = conf_desc.interface_descs.iter().find_map(|if_desc| {
-                if if_desc.number == interface_num {
-                    let mut endp_int_in_opt = None;
-                    let mut endp_int_out_opt = None;
-                    for endp_desc in if_desc.endpoints.iter() {
-                        endp_count += 1;
-                        match (endp_desc.ty(), endp_desc.direction()) {
-                            (EndpointTy::Interrupt, EndpDirection::In)
-                                if endp_int_in_opt.is_none() =>
-                            {
-                                log::warn!(
-                                    "using endpoint 0x{:x} {:?} {:?}",
-                                    endp_desc.address,
-                                    endp_desc.ty(),
-                                    endp_desc.direction()
-                                );
-                                endp_int_in_opt = Some((endp_count, endp_desc.clone()));
-                            }
-                            (EndpointTy::Interrupt, EndpDirection::Out)
-                                if endp_int_out_opt.is_none() =>
-                            {
-                                log::warn!(
-                                    "using endpoint 0x{:x} {:?} {:?}",
-                                    endp_desc.address,
-                                    endp_desc.ty(),
-                                    endp_desc.direction()
-                                );
-                                endp_int_out_opt = Some((endp_count, endp_desc.clone()));
-                            }
-                            _ => {
-                                log::warn!(
-                                    "ignoring endpoint 0x{:x} {:?} {:?}",
-                                    endp_desc.address,
-                                    endp_desc.ty(),
-                                    endp_desc.direction()
-                                );
-                            }
-                        }
-                    }
-                    let hid_desc_opt = if_desc.unknown_descs.iter().find_map(|unknown_desc| {
-                        //TODO: should we do any filtering?
-                        HidDescriptor::from_bytes(&unknown_desc.all_bytes).ok()
-                    });
-                    Some((
-                        if_desc.clone(),
-                        endp_int_in_opt,
-                        endp_int_out_opt,
-                        hid_desc_opt,
-                    ))
-                } else {
-                    endp_count += if_desc.endpoints.len();
-                    None
-                }
-            })?;
-            Some((conf_desc.clone(), if_desc))
-        })
-        .context("Failed to find suitable configuration")?;
-
-    handle
-        .configure_endpoints(&ConfigureEndpointsReq {
-            config_desc: conf_desc.configuration_value,
-            interface_desc: Some(interface_num),
-            alternate_setting: Some(if_desc.alternate_setting),
-            hub_ports: None,
-        })
-        .context("Failed to configure endpoints")?;
-
-    //TODO: do we need to set protocol to report? It fails for mice.
-
-    // Only set idle on actual HID devices (this driver also supports mapping some non-HID devices)
-    if if_desc.class == 3 {
-        //TODO: dynamically create good values, fix xhcid so it does not block on each request
-        // This sets all reports to a duration of 4ms
-        if let Err(err) = requests::set_idle(&handle, 1, 0, u16::from(interface_num)) {
-            log::warn!("failed to set idle: {}", err);
-        }
-    }
+    let (handle, desc) = interface::open(scheme, port)?;
+    let (conf_desc, (if_desc, endp_int_in_opt, endp_int_out_opt, hid_desc_opt)) =
+        interface::select(&desc, interface_num)?;
+    interface::configure(&handle, &conf_desc, &if_desc, interface_num)?;
 
     let report_desc_bytes = if let Some(hid_desc) = hid_desc_opt {
-        let report_desc_len = hid_desc.get_report_desc()?.desc_len;
-
-        let mut report_desc_bytes = vec![0u8; report_desc_len as usize];
-        handle
-            .get_descriptor(
-                PortReqRecipient::Interface,
-                REPORT_DESC_TY,
-                0,
-                //TODO: should this be an index into interface_descs?
-                u16::from(interface_num),
-                &mut report_desc_bytes,
-            )
-            .context("Failed to retrieve report descriptor")?;
-
-        report_desc_bytes
+        interface::get_report_descriptor(&handle, interface_num, hid_desc)?
     } else {
         report_desc_override.expect("failed to find report descriptor")
     };
@@ -179,10 +70,7 @@ fn main() -> Result<()> {
     let mut handler =
         ReportHandler::new(&report_desc_bytes).expect("failed to parse report descriptor");
 
-    let report_len = match endp_int_in_opt {
-        Some((_endp_num, endp_desc)) => endp_desc.max_packet_size as usize,
-        None => handler.total_byte_length as usize,
-    };
+    let report_len = report_reader::report_len(endp_int_in_opt, &handler);
 
     let report_collections = input::collect_report_collections(&handler);
 
@@ -211,30 +99,16 @@ fn main() -> Result<()> {
     let mut last_buttons = [false, false, false];
     let mut gamepad_state = HashMap::new();
     loop {
-        //TODO: get frequency from device
-        //TODO: use sleeps when accuracy is better: thread::sleep(time::Duration::from_millis(10));
         let timer = time::Instant::now();
-        while timer.elapsed() < time::Duration::from_millis(1) {
-            thread::yield_now();
-        }
-
-        if let Some(endpoint) = &mut endpoint_opt {
-            // interrupt transfer
-            endpoint
-                .transfer_read(&mut report_buffer)
-                .context("failed to get report")?;
-        } else {
-            // control transfer
-            requests::get_report(
-                &handle,
-                report_ty,
-                report_id,
-                //TODO: should this be an index into interface_descs?
-                u16::from(interface_num),
-                &mut report_buffer,
-            )
-            .context("failed to get report")?;
-        }
+        report_reader::read(
+            &timer,
+            &mut endpoint_opt,
+            &handle,
+            report_ty,
+            report_id,
+            interface_num,
+            &mut report_buffer,
+        )?;
 
         input::process_report(
             &mut handler,
