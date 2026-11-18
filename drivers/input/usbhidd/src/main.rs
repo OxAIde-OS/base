@@ -13,11 +13,11 @@ use xhcid_interface::{
     XhciClientHandle,
 };
 
-use crate::descs::HidDescriptor;
+use crate::device::descriptors::HidDescriptor;
+use crate::device::profiles::xbox360;
+use crate::device::requests;
 
-mod descs;
-mod overrides;
-mod reqs;
+mod device;
 
 fn send_key_event(display: &mut ProducerHandle, usage_page: u16, usage: u16, pressed: bool) {
     let scancode = match usage_page {
@@ -209,7 +209,7 @@ fn main() -> Result<()> {
     let mut report_desc_override = None;
     let override_name_opt = args.next();
     if let Some(override_name) = &override_name_opt {
-        for (name, bytes) in overrides::OVERRIDES.iter() {
+        for (name, bytes) in xbox360::OVERRIDES.iter() {
             if name == override_name {
                 report_desc_override = Some(bytes.to_vec());
                 break;
@@ -324,7 +324,7 @@ fn main() -> Result<()> {
     if if_desc.class == 3 {
         //TODO: dynamically create good values, fix xhcid so it does not block on each request
         // This sets all reports to a duration of 4ms
-        if let Err(err) = reqs::set_idle(&handle, 1, 0, u16::from(interface_num)) {
+        if let Err(err) = requests::set_idle(&handle, 1, 0, u16::from(interface_num)) {
             log::warn!("failed to set idle: {}", err);
         }
     }
@@ -376,36 +376,7 @@ fn main() -> Result<()> {
 
     let mut display = ProducerHandle::new().context("Failed to open input socket")?;
 
-    // Set LEDs on xbox 360 controller
-    //TODO: set based on controller ID
-    if override_name_opt.as_ref().map(|x| x.as_str()) == Some("xbox-360") {
-        match endp_int_out_opt {
-            Some((endp_num, _endp_desc)) => {
-                log::debug!("opening endpoint {}", endp_num);
-                match handle.open_endpoint(endp_num as u8) {
-                    Ok(mut endpoint) => {
-                        // First LED solid = 0x06
-                        let cmd = [0x01, 0x03, 0x06];
-                        log::debug!("sending LED packet {:X?}", cmd);
-                        match endpoint.transfer_write(&cmd) {
-                            Ok(status) => {
-                                log::debug!("sent LED packet: {:?}", status);
-                            }
-                            Err(err) => {
-                                log::warn!("failed to send LED packet: {}", err);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("failed to open endpoint {endp_num}: {err}");
-                    }
-                }
-            }
-            None => {
-                log::warn!("no endpoint to send LED packet");
-            }
-        }
-    }
+    xbox360::initialize_led(&handle, &override_name_opt, endp_int_out_opt);
 
     let mut endpoint_opt = match endp_int_in_opt {
         Some((endp_num, _endp_desc)) => match handle.open_endpoint(endp_num as u8) {
@@ -442,7 +413,7 @@ fn main() -> Result<()> {
                 .context("failed to get report")?;
         } else {
             // control transfer
-            reqs::get_report(
+            requests::get_report(
                 &handle,
                 report_ty,
                 report_id,
