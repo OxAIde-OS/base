@@ -1,3 +1,5 @@
+use xhcid_interface::{EndpDesc, XhciClientHandle};
+
 #[rustfmt::skip]
 pub const OVERRIDES: &[(&str, &[u8])] = &[
     // Adapted from https://marc.info/?l=openbsd-tech&m=138227720105805&w=2
@@ -88,3 +90,40 @@ pub const OVERRIDES: &[(&str, &[u8])] = &[
         ],
     ),
 ];
+
+pub(crate) fn initialize_led(
+    handle: &XhciClientHandle,
+    override_name_opt: &Option<String>,
+    endp_int_out_opt: Option<(usize, EndpDesc)>,
+) {
+    // Set LEDs on xbox 360 controller
+    //TODO: set based on controller ID
+    if override_name_opt.as_ref().map(|x| x.as_str()) == Some("xbox-360") {
+        match endp_int_out_opt {
+            Some((endp_num, _endp_desc)) => {
+                log::debug!("opening endpoint {}", endp_num);
+                match handle.open_endpoint(endp_num as u8) {
+                    Ok(mut endpoint) => {
+                        // First LED solid = 0x06
+                        let cmd = [0x01, 0x03, 0x06];
+                        log::debug!("sending LED packet {:X?}", cmd);
+                        match endpoint.transfer_write(&cmd) {
+                            Ok(status) => {
+                                log::debug!("sent LED packet: {:?}", status);
+                            }
+                            Err(err) => {
+                                log::warn!("failed to send LED packet: {}", err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("failed to open endpoint {endp_num}: {err}");
+                    }
+                }
+            }
+            None => {
+                log::warn!("no endpoint to send LED packet");
+            }
+        }
+    }
+}
