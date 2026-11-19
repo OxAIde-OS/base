@@ -31,11 +31,8 @@ use crate::usb;
 
 mod controller;
 mod device_enumerator;
-mod event;
-pub mod irq_reactor;
-mod ring;
 pub mod scheme;
-mod trb;
+mod transfer;
 
 pub use self::capability::CapabilityRegs;
 use self::context::{
@@ -53,6 +50,8 @@ use self::port::Port;
 use self::ring::Ring;
 use self::runtime::RuntimeRegs;
 use self::scheme::EndpIfState;
+pub use self::transfer::irq_reactor;
+use self::transfer::{event, ring, trb};
 use self::trb::{TransferKind, Trb, TrbCompletionCode};
 pub use crate::driver_interface::PortId;
 use crate::driver_interface::*;

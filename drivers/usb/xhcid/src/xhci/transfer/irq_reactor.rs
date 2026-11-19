@@ -11,12 +11,12 @@ use event::RawEventQueue;
 use log::{debug, error, info, trace, warn};
 use pcid_interface::irq_helpers::InterruptVector;
 
-use super::doorbell::Doorbell;
 use super::event::EventRing;
 use super::ring::Ring;
 use super::trb::{Trb, TrbCompletionCode, TrbType};
-use super::{EndpNum, PortId, Xhci};
 use crate::xhci::device_enumerator::DeviceEnumerationRequest;
+use crate::xhci::doorbell::Doorbell;
+use crate::xhci::{EndpNum, PortId, Xhci};
 
 /// Short-term states (as in, they are removed when the waker is consumed, but probably pushed back
 /// by the future unless it completed).
@@ -637,7 +637,7 @@ impl<const N: usize> Xhci<N> {
             .flatten()
     }
     pub fn with_ring<T, F: FnOnce(&Ring) -> T>(&self, id: RingId, function: F) -> Option<T> {
-        use super::RingOrStreams;
+        use crate::xhci::RingOrStreams;
 
         let slot_state = self.port_states.get(&id.port)?;
         let endpoint_state = slot_state.endpoint_states.get(&id.endpoint_num)?;
@@ -654,7 +654,7 @@ impl<const N: usize> Xhci<N> {
         id: RingId,
         function: F,
     ) -> Option<T> {
-        use super::RingOrStreams;
+        use crate::xhci::RingOrStreams;
 
         let mut slot_state = self.port_states.get_mut(&id.port)?;
         let mut endpoint_state = slot_state.endpoint_states.get_mut(&id.endpoint_num)?;

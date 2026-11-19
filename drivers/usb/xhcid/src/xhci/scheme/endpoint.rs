@@ -5,12 +5,13 @@ use syscall::{
     Error, Result, EBADF, EBADFD, EBADMSG, EINVAL, EIO, EISDIR, ENOENT, EPROTO, O_DIRECTORY, O_STAT,
 };
 
-use super::{handle_event_trb, usb, EndpNum, Handle, PortId, TrbCompletionCode, Xhci};
+use super::{handle_event_trb, usb, EndpNum, Handle, PortId, Xhci};
 use crate::driver_interface::{
     EndpDirection, EndpointStatus, PortReqDirection, PortTransferStatus, PortTransferStatusKind,
     XhciEndpCtlDirection, XhciEndpCtlReq, XhciEndpCtlRes,
 };
 use crate::xhci::context::{self, StreamContextType};
+use crate::xhci::trb::TrbCompletionCode;
 use crate::xhci::RingOrStreams;
 
 #[derive(Clone, Copy, Debug)]

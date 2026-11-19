@@ -4,7 +4,7 @@ use common::dma::Dma;
 use syscall::error::Result;
 
 use super::trb::Trb;
-use super::Xhci;
+use crate::xhci::Xhci;
 
 pub struct Ring {
     pub link: bool,

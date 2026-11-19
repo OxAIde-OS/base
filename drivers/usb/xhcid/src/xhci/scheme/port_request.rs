@@ -1,11 +1,12 @@
 use std::fmt;
-use std::ops::Deref;
 
 use common::dma::Dma;
 use syscall::{Error, Result, EBADF, EBADMSG, EINVAL, ENOTDIR, O_DIRECTORY, O_STAT};
 
-use super::{usb, ControlFlow, Handle, PortId, TransferKind, Xhci};
+use super::{usb, Handle, PortId, Xhci};
 use crate::driver_interface::PortReq;
+use crate::xhci::transfer::trb::TransferKind;
+use crate::xhci::transfer::{ControlFlow, DmaSliceDbg};
 
 pub enum PortReqState {
     Init,
@@ -13,21 +14,6 @@ pub enum PortReqState {
     WaitingForHostBytes(Dma<[u8]>, usb::Setup),   // buffer, setup params
     TmpSetup(usb::Setup),
     Tmp,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct DmaSliceDbg<'a, T>(pub(super) &'a Dma<[T]>);
-
-impl<'a, T> fmt::Debug for DmaSliceDbg<'a, T> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let DmaSliceDbg(dma) = self;
-
-        f.debug_struct("Dma")
-            .field("phys_ptr", &(dma.physical() as *const u8))
-            .field("virt_ptr", &(dma.deref().as_ptr() as *const u8))
-            .field("length", &(dma.len() * size_of::<T>()))
-            .finish()
-    }
 }
 
 impl fmt::Debug for PortReqState {
