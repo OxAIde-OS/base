@@ -14,7 +14,7 @@ use pcid_interface::irq_helpers::InterruptVector;
 use super::event::EventRing;
 use super::ring::Ring;
 use super::trb::{Trb, TrbCompletionCode, TrbType};
-use crate::xhci::device_enumerator::DeviceEnumerationRequest;
+use crate::xhci::device::enumerator::DeviceEnumerationRequest;
 use crate::xhci::doorbell::Doorbell;
 use crate::xhci::{EndpNum, PortId, Xhci};
 

@@ -23,11 +23,10 @@ use std::{cmp, str};
 
 use common::io::Io;
 use futures::executor::block_on;
-use log::{debug, error, info, trace, warn};
+use log::{debug, info, trace, warn};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
 use scheme_utils::FpathWriter;
-use smallvec::SmallVec;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error, Result, Stat, EACCES, EBADF, EBADFD, EBADMSG, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR,
@@ -42,6 +41,7 @@ use super::context::{
     SlotState, StreamContextArray, StreamContextType, CONTEXT_32, CONTEXT_64,
     SLOT_CONTEXT_STATE_MASK, SLOT_CONTEXT_STATE_SHIFT,
 };
+pub use super::device::descriptors::AnyDescriptor;
 use super::extended::ProtocolSpeed;
 use super::ring::Ring;
 pub use super::transfer::{div_round_up, handle_event_trb, handle_transfer_event_trb, ControlFlow};
@@ -197,116 +197,7 @@ impl Handle {
     }
 }
 
-// TODO: Even though the driver interface descriptors are originally intended for JSON, they should suffice... for
-// now.
-
-impl From<usb::EndpointDescriptor> for EndpDesc {
-    fn from(d: usb::EndpointDescriptor) -> Self {
-        Self {
-            kind: d.kind,
-            address: d.address,
-            attributes: d.attributes,
-            interval: d.interval,
-            max_packet_size: d.max_packet_size,
-            ssc: None,
-            sspc: None,
-        }
-    }
-}
-
-impl From<usb::SuperSpeedCompanionDescriptor> for SuperSpeedCmp {
-    fn from(d: usb::SuperSpeedCompanionDescriptor) -> Self {
-        Self {
-            kind: d.kind,
-            attributes: d.attributes,
-            bytes_per_interval: d.bytes_per_interval,
-            max_burst: d.max_burst,
-        }
-    }
-}
-impl From<usb::SuperSpeedPlusIsochCmpDescriptor> for SuperSpeedPlusIsochCmp {
-    fn from(r: usb::SuperSpeedPlusIsochCmpDescriptor) -> Self {
-        Self {
-            kind: r.kind,
-            bytes_per_interval: r.bytes_per_interval,
-        }
-    }
-}
-
-/// Any descriptor that can be stored in the config desc "data" area.
-#[derive(Debug)]
-pub enum AnyDescriptor {
-    // These are the ones that I have found, but there are more.
-    Device(usb::DeviceDescriptor),
-    Config(usb::ConfigDescriptor),
-    Interface(usb::InterfaceDescriptor),
-    Endpoint(usb::EndpointDescriptor),
-    SuperSpeedCompanion(usb::SuperSpeedCompanionDescriptor),
-    SuperSpeedPlusCompanion(usb::SuperSpeedPlusIsochCmpDescriptor),
-    Unknown(Vec<u8>),
-}
-
-impl AnyDescriptor {
-    fn parse(bytes: &[u8]) -> Option<(Self, usize)> {
-        if bytes.len() < 2 {
-            return None;
-        }
-
-        let len = bytes[0];
-        let kind = bytes[1];
-
-        if bytes.len() < len.into() {
-            error!("Parsed length is bigger than buffer len");
-            return None;
-        }
-
-        Some((
-            match kind {
-                1 => Self::Device(*plain::from_bytes(bytes).ok()?),
-                2 => Self::Config(*plain::from_bytes(bytes).ok()?),
-                4 => Self::Interface(*plain::from_bytes(bytes).ok()?),
-                5 => Self::Endpoint(*plain::from_bytes(bytes).ok()?),
-                48 => Self::SuperSpeedCompanion(*plain::from_bytes(bytes).ok()?),
-                49 => Self::SuperSpeedPlusCompanion(*plain::from_bytes(bytes).ok()?),
-                _ => Self::Unknown(bytes[..len as usize].iter().cloned().collect()),
-            },
-            len.into(),
-        ))
-    }
-}
-
 impl<const N: usize> Xhci<N> {
-    async fn new_if_desc(
-        &self,
-        port_id: PortId,
-        slot: u8,
-        desc: usb::InterfaceDescriptor,
-        endps: impl IntoIterator<Item = EndpDesc>,
-        unknown_descs: impl IntoIterator<Item = UnknownDesc>,
-        lang_id: u16,
-    ) -> Result<IfDesc> {
-        Ok(IfDesc {
-            alternate_setting: desc.alternate_setting,
-            class: desc.class,
-            interface_str: if desc.interface_str > 0 {
-                /*TODO: broken on some devices
-                Some(
-                    self.fetch_string_desc(port_id, slot, desc.interface_str, lang_id)
-                        .await?,
-                )
-                */
-                None
-            } else {
-                None
-            },
-            kind: desc.kind,
-            number: desc.number,
-            protocol: desc.protocol,
-            sub_class: desc.sub_class,
-            endpoints: endps.into_iter().collect(),
-            unknown_descs: unknown_descs.into_iter().collect(),
-        })
-    }
     async fn set_configuration(&self, port: PortId, config: u8) -> Result<()> {
         debug!("Setting configuration value {} to port {}", config, port);
         self.device_req_no_data(port, usb::Setup::set_configuration(config))
@@ -729,239 +620,6 @@ impl<const N: usize> Xhci<N> {
         }
 
         Ok(())
-    }
-    pub async fn get_desc(&self, port_id: PortId, slot: u8) -> Result<DevDesc> {
-        let ports = self.ports.lock().unwrap();
-        let port = ports
-            .get(port_id.root_hub_port_index())
-            .ok_or(Error::new(ENOENT))?;
-        if !port.flags().contains(port::PortFlags::CCS) {
-            return Err(Error::new(ENOENT));
-        }
-
-        let raw_dd = self.fetch_dev_desc(port_id, slot).await?;
-        log::debug!("port {} slot {} desc {:X?}", port_id, slot, raw_dd);
-
-        // Only fetch language IDs if we need to. Some devices will fail to return this descriptor
-        //TODO: also check configurations and interfaces for defined strings?
-        let lang_id =
-            if raw_dd.manufacturer_str > 0 || raw_dd.product_str > 0 || raw_dd.serial_str > 0 {
-                let lang_ids = self.fetch_lang_ids_desc(port_id, slot).await?;
-                // Prefer US English, but fall back to first language ID, or zero
-                let en_us_id = 0x409;
-                if lang_ids.contains(&en_us_id) {
-                    en_us_id
-                } else {
-                    match lang_ids.first() {
-                        Some(some) => *some,
-                        None => 0,
-                    }
-                }
-            } else {
-                0
-            };
-        log::debug!("port {} using language ID 0x{:04x}", port_id, lang_id);
-
-        let (manufacturer_str, product_str, serial_str) = (
-            if raw_dd.manufacturer_str > 0 {
-                Some(
-                    self.fetch_string_desc(port_id, slot, raw_dd.manufacturer_str, lang_id)
-                        .await?,
-                )
-            } else {
-                None
-            },
-            if raw_dd.product_str > 0 {
-                Some(
-                    self.fetch_string_desc(port_id, slot, raw_dd.product_str, lang_id)
-                        .await?,
-                )
-            } else {
-                None
-            },
-            if raw_dd.serial_str > 0 {
-                Some(
-                    self.fetch_string_desc(port_id, slot, raw_dd.serial_str, lang_id)
-                        .await?,
-                )
-            } else {
-                None
-            },
-        );
-        log::debug!(
-            "manufacturer {:?} product {:?} serial {:?}",
-            manufacturer_str,
-            product_str,
-            serial_str
-        );
-
-        //TODO let (bos_desc, bos_data) = self.fetch_bos_desc(port_id, slot).await?;
-
-        let supports_superspeed = false;
-        //TODO usb::bos_capability_descs(bos_desc, &bos_data).any(|desc| desc.is_superspeed());
-        let supports_superspeedplus = false;
-        //TODO usb::bos_capability_descs(bos_desc, &bos_data).any(|desc| desc.is_superspeedplus());
-
-        let mut config_descs = SmallVec::new();
-
-        for index in 0..raw_dd.configurations {
-            debug!("Fetching the config descriptor at index {}", index);
-            let (desc, data) = self.fetch_config_desc(port_id, slot, index).await?;
-            log::debug!(
-                "port {} slot {} config {} desc {:X?}",
-                port_id,
-                slot,
-                index,
-                desc
-            );
-
-            let extra_length = desc.total_length as usize - size_of_val(&desc);
-            let data = &data[..extra_length];
-
-            let mut i = 0;
-            let mut descriptors = Vec::new();
-
-            while let Some((descriptor, len)) = AnyDescriptor::parse(&data[i..]) {
-                descriptors.push(descriptor);
-                i += len;
-            }
-
-            let mut interface_descs = SmallVec::new();
-            let mut unknown_descs = SmallVec::new();
-            let mut iface_unknown_descs = SmallVec::<[UnknownDesc; 1]>::new();
-            let mut iter = descriptors.into_iter().peekable();
-
-            let mut cur_iface = None;
-            let mut cur_endpoint = None;
-            let mut endpoints = SmallVec::<[EndpDesc; 4]>::new();
-
-            while let Some(item) = iter.next() {
-                debug!("Processing descriptor {item:?}");
-
-                match item {
-                    AnyDescriptor::Interface(idesc) => {
-                        if let Some(cur_idesc) = cur_iface.take() {
-                            if let Some(endp) = cur_endpoint.take() {
-                                if !endpoints.contains(&endp) {
-                                    endpoints.push(endp);
-                                }
-                            }
-                            interface_descs.push(
-                                self.new_if_desc(
-                                    port_id,
-                                    slot,
-                                    cur_idesc,
-                                    endpoints,
-                                    iface_unknown_descs,
-                                    lang_id,
-                                )
-                                .await?,
-                            );
-                        }
-                        cur_iface = Some(idesc);
-                        endpoints = SmallVec::new();
-                        iface_unknown_descs = SmallVec::new();
-                    }
-                    AnyDescriptor::Endpoint(endpdesc) => {
-                        if let Some(desc) = cur_endpoint.take() {
-                            endpoints.push(desc);
-                        }
-                        cur_endpoint = Some(EndpDesc::from(endpdesc));
-                    }
-                    AnyDescriptor::SuperSpeedCompanion(ssc) => {
-                        if let Some(endp) = cur_endpoint.as_mut() {
-                            endp.ssc = Some(SuperSpeedCmp::from(ssc.clone()));
-                        } else {
-                            error!("Found a superspeedcompanion descriptor before encountering any endpoint descriptor.");
-                        }
-                    }
-                    AnyDescriptor::SuperSpeedPlusCompanion(sscp) => {
-                        if let Some(endp) = cur_endpoint.as_mut() {
-                            endp.sspc = Some(SuperSpeedPlusIsochCmp::from(sscp.clone()));
-                        } else {
-                            error!("Found a superspeedpluscompanion descriptor before encountering any endpoint descriptor.");
-                        }
-                    }
-                    AnyDescriptor::Unknown(bytes) => {
-                        // If we're processing an interface, add the desc to it, otherwise add it to the configuration
-                        if cur_iface.is_none() {
-                            unknown_descs.push(UnknownDesc {
-                                len: bytes[0],
-                                kind: bytes[1],
-                                all_bytes: bytes,
-                            });
-                        } else {
-                            iface_unknown_descs.push(UnknownDesc {
-                                len: bytes[0],
-                                kind: bytes[1],
-                                all_bytes: bytes,
-                            });
-                        }
-                    }
-                    _ => {
-                        error!("Found unexpected descriptor {item:?} while parsing config descriptors, skipping");
-                        continue;
-                    }
-                }
-            }
-
-            // Push the last endpoint
-            if let Some(endp) = cur_endpoint.take() {
-                if !endpoints.contains(&endp) {
-                    endpoints.push(endp);
-                }
-            }
-
-            // Push the last interface
-            if let Some(idesc) = cur_iface {
-                let new_if_desc = self
-                    .new_if_desc(
-                        port_id,
-                        slot,
-                        idesc,
-                        endpoints,
-                        iface_unknown_descs,
-                        lang_id,
-                    )
-                    .await?;
-                if !interface_descs.contains(&new_if_desc) {
-                    interface_descs.push(new_if_desc);
-                }
-            }
-
-            config_descs.push(ConfDesc {
-                kind: desc.kind,
-                configuration: if desc.configuration_str > 0 {
-                    Some(
-                        self.fetch_string_desc(port_id, slot, desc.configuration_str, lang_id)
-                            .await?,
-                    )
-                } else {
-                    None
-                },
-                configuration_value: desc.configuration_value,
-                attributes: desc.attributes,
-                max_power: desc.max_power,
-                interface_descs,
-                unknown_descs,
-            });
-        }
-
-        Ok(DevDesc {
-            kind: raw_dd.kind,
-            usb: raw_dd.usb,
-            class: raw_dd.class,
-            sub_class: raw_dd.sub_class,
-            protocol: raw_dd.protocol,
-            packet_size: raw_dd.packet_size,
-            vendor: raw_dd.vendor,
-            product: raw_dd.product,
-            release: raw_dd.release,
-            manufacturer_str,
-            product_str,
-            serial_str,
-            config_descs,
-        })
     }
     fn port_desc_json(&self, port_id: PortId) -> Result<Vec<u8>> {
         let dev_desc = &self
@@ -1423,11 +1081,5 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
 
     fn on_close(&mut self, fd: usize) {
         self.handles.remove(&fd);
-    }
-}
-
-impl<const N: usize> Xhci<N> {
-    pub fn slot(&self, port_num: PortId) -> Result<u8> {
-        Ok(self.port_states.get(&port_num).ok_or(Error::new(EIO))?.slot)
     }
 }
