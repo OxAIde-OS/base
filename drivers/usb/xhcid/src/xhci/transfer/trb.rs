@@ -3,8 +3,8 @@ use std::{fmt, mem};
 use common::io::{Io, Mmio};
 use log::trace;
 
-use super::context::StreamContextType;
 use crate::usb;
+use crate::xhci::context::StreamContextType;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
