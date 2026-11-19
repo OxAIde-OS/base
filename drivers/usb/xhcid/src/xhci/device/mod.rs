@@ -14,7 +14,9 @@ use super::port::{self, PortFlags};
 use super::scheme::EndpIfState;
 use super::{EndpNum, EndpointState, PortId, PortState, RingOrStreams, Xhci};
 
+mod configuration;
 pub(super) mod descriptors;
+pub(super) mod drivers;
 pub(super) mod enumerator;
 mod slot;
 

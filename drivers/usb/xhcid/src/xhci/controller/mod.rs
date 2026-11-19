@@ -18,10 +18,11 @@ use self::operational::{
 };
 use self::port::Port;
 use self::runtime::RuntimeRegs;
+use super::device::drivers::DriversConfig;
 use super::event::EventRing;
 use super::ring::Ring;
 use super::trb::Trb;
-use super::{DriversConfig, InterruptMethod, PortId, Xhci};
+use super::{InterruptMethod, PortId, Xhci};
 
 pub(super) mod capability;
 pub(super) mod context;
