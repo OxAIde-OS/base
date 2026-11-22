@@ -22,6 +22,7 @@
 //! - M2: ARM CR4 halt, RAM sizing, firmware & NVRAM download, CR4 startup, HT clock, F2 enable,
 //!       SDPCM/BCDC control channel, CLM blob upload, firmware version & MAC address query.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,12 +64,32 @@ fn find_firmware_file(filename: &str) -> Option<PathBuf> {
     None
 }
 
+/// Poll the SDIO device core INTSTATUS register.
+/// Acknowledges any active HMB SW interrupt bits by writing them back.
+/// Returns (raw intstat, has_frame).
+fn poll_sdio_intstatus(
+    bp: &mut Backplane,
+    sdhci: &mut Sdhci,
+    sdio_dev_base: u32,
+) -> (u32, bool) {
+    let intstat = bp
+        .read_reg32(sdhci, sdio_dev_base + BWFM_SDPCMD_INTSTATUS)
+        .unwrap_or(0);
+    let active = intstat & (SDPCMD_INTSTATUS_HMB_SW_MASK | SDPCMD_INTSTATUS_CHIPACTIVE);
+    if active != 0 {
+        let _ = bp.write_reg32(sdhci, sdio_dev_base + BWFM_SDPCMD_INTSTATUS, active);
+    }
+    let has_frame = (intstat & SDPCMD_INTSTATUS_HMB_SW_MASK) != 0;
+    (intstat, has_frame)
+}
+
 /// Send a BCDC control command over SDPCM on Function 2 and return the response payload.
 fn bcdc_transceive(
     sdhci: &mut Sdhci,
     cc_base: u32,
     tx_seq: &mut u8,
     msg: &[u8],
+    mut event_sink: Option<&mut Vec<Vec<u8>>>,
 ) -> Result<Vec<u8>> {
     let frame = sdpcm::pack_control_frame(*tx_seq, msg);
     *tx_seq = tx_seq.wrapping_add(1);
@@ -94,6 +115,10 @@ fn bcdc_transceive(
                             return Err(Error::new(EIO));
                         }
                         return Ok(data);
+                    } else if chan == sdpcm::SDPCM_CHANNEL_EVENT {
+                        if let Some(sink) = event_sink.as_mut() {
+                            sink.push(payload);
+                        }
                     }
                 }
             }
@@ -578,7 +603,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         let clm_msg = bcdc::create_clmload_chunk(reqid, chunk, is_first, is_last);
         reqid = reqid.wrapping_add(1);
 
-        if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &clm_msg) {
+        if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &clm_msg, None) {
             log::error!("bwfmd: clmload chunk at offset {clm_off} failed: {err}");
             process::exit(1);
         }
@@ -590,7 +615,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     // Query firmware version
     let ver_req = bcdc::create_iovar_get("ver", reqid, 256);
     reqid = reqid.wrapping_add(1);
-    match bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &ver_req) {
+    match bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &ver_req, None) {
         Ok(ver_data) => {
             let ver_str = String::from_utf8_lossy(&ver_data);
             let cleaned = ver_str.trim_matches(char::from(0)).trim();
@@ -603,7 +628,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     // Query MAC address
     let mac_req = bcdc::create_iovar_get("cur_etheraddr", reqid, 6);
-    match bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mac_req) {
+    match bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mac_req, None) {
         Ok(mac_data) if mac_data.len() >= 6 => {
             log::info!(
                 "bwfmd: MAC address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -620,7 +645,288 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     log::info!("bwfmd: M2 complete");
 
-    // Driver parked waiting for future M3/M4 events
+    // =========================================================================
+    // MILESTONE 3: Broadcom Wi-Fi Scan (escan)
+    // =========================================================================
+    log::info!("bwfmd: [M3] Initializing firmware for scan...");
+
+    let mut early_events: Vec<Vec<u8>> = Vec::new();
+
+    // 1. Disable MPC (Minimum Power Consumption) to keep radio awake during scan
+    log::info!("bwfmd: [M3] Disabling MPC (mpc=0)...");
+    let mpc_req = bcdc::create_iovar_set_u32("mpc", reqid, 0);
+    reqid = reqid.wrapping_add(1);
+    if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mpc_req, Some(&mut early_events)) {
+        log::warn!("bwfmd: failed to set mpc=0: {err}");
+    }
+
+    // 2. Disable TX glomming
+    log::info!("bwfmd: [M3] Disabling TX glomming (bus:txglom=0)...");
+    let txglom_req = bcdc::create_iovar_set_u32("bus:txglom", reqid, 0);
+    reqid = reqid.wrapping_add(1);
+    if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &txglom_req, Some(&mut early_events)) {
+        log::warn!("bwfmd: failed to set bus:txglom=0: {err}");
+    }
+
+    // 3. Set event mask to enable ESCAN_RESULT (69) and standard events
+    log::info!("bwfmd: [M3] Setting event mask for escan results...");
+    let evmask = bcdc::build_event_mask(&[
+        bcdc::BWFM_E_IF,
+        bcdc::BWFM_E_LINK,
+        bcdc::BWFM_E_AUTH,
+        bcdc::BWFM_E_ASSOC,
+        bcdc::BWFM_E_DEAUTH,
+        bcdc::BWFM_E_DISASSOC,
+        bcdc::BWFM_E_EAPOL_MSG,
+        bcdc::BWFM_E_ESCAN_RESULT,
+    ]);
+    let evmask_req = bcdc::create_iovar_set("event_msgs", reqid, &evmask);
+    reqid = reqid.wrapping_add(1);
+    if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &evmask_req, Some(&mut early_events)) {
+        log::warn!("bwfmd: failed to set event_msgs: {err}");
+    }
+
+    // 4. Configure scan timing and power management
+    log::info!("bwfmd: [M3] Configuring scan timing parameters...");
+    let scan_time_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_SCAN_CHANNEL_TIME, reqid, 40);
+    reqid = reqid.wrapping_add(1);
+    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &scan_time_req, Some(&mut early_events));
+
+    let unassoc_time_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_SCAN_UNASSOC_TIME, reqid, 40);
+    reqid = reqid.wrapping_add(1);
+    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &unassoc_time_req, Some(&mut early_events));
+
+    let passive_time_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_SCAN_PASSIVE_TIME, reqid, 110);
+    reqid = reqid.wrapping_add(1);
+    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &passive_time_req, Some(&mut early_events));
+
+    let pm_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_PM, reqid, 0); // BWFM_PM_CAM
+    reqid = reqid.wrapping_add(1);
+    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &pm_req, Some(&mut early_events));
+
+    // 5. Query and optionally set country
+    let country_req = bcdc::create_iovar_get("country", reqid, 16);
+    reqid = reqid.wrapping_add(1);
+    if let Ok(cdata) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &country_req, Some(&mut early_events)) {
+        let cstr = String::from_utf8_lossy(&cdata);
+        let cleaned = cstr.trim_matches(char::from(0)).trim();
+        log::info!("bwfmd: [M3] Current country code: {cleaned}");
+    }
+    if let Ok(target_country) = env::var("BWFM_COUNTRY") {
+        log::info!("bwfmd: [M3] Setting country to {target_country}...");
+        let country_set_req = bcdc::create_iovar_set("country", reqid, target_country.as_bytes());
+        reqid = reqid.wrapping_add(1);
+        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &country_set_req, Some(&mut early_events));
+    }
+
+    // Optional: enable txbf
+    let txbf_req = bcdc::create_iovar_set_u32("txbf", reqid, 1);
+    reqid = reqid.wrapping_add(1);
+    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &txbf_req, Some(&mut early_events));
+
+    // 6. Bring interface UP
+    log::info!("bwfmd: [M3] Bringing interface UP (BWFM_C_UP=0)...");
+    let up_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_UP, reqid, 0);
+    reqid = reqid.wrapping_add(1);
+    if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &up_req, Some(&mut early_events)) {
+        log::warn!("bwfmd: BWFM_C_UP returned error: {err}");
+    }
+
+    let infra_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_INFRA, reqid, 1);
+    reqid = reqid.wrapping_add(1);
+    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &infra_req, Some(&mut early_events));
+
+    let ap_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_AP, reqid, 0);
+    reqid = reqid.wrapping_add(1);
+    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &ap_req, Some(&mut early_events));
+
+    thread::sleep(Duration::from_millis(50));
+
+    // 7. Query scan_ver
+    let mut scan_ver = 0u32;
+    let scan_ver_req = bcdc::create_iovar_get("scan_ver", reqid, 4);
+    reqid = reqid.wrapping_add(1);
+    if let Ok(vdata) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &scan_ver_req, Some(&mut early_events)) {
+        if vdata.len() >= 4 {
+            scan_ver = u32::from_le_bytes(vdata[..4].try_into().unwrap());
+            log::info!("bwfmd: [M3] Firmware scan_ver = {scan_ver}");
+        }
+    }
+
+    // 8. Issue all-channel escan
+    let scan_type = match env::var("BWFM_SCAN_TYPE").as_deref() {
+        Ok("active") => bcdc::BWFM_SCANTYPE_ACTIVE,
+        _ => bcdc::BWFM_SCANTYPE_PASSIVE,
+    };
+    log::info!(
+        "bwfmd: [M3] Initiating all-channel escan (scan_ver={}, scan_type={})...",
+        scan_ver,
+        if scan_type == bcdc::BWFM_SCANTYPE_ACTIVE { "active" } else { "passive" }
+    );
+
+    let escan_bytes: Vec<u8> = if scan_ver == 2 {
+        bcdc::BwfmEscanParamsV2::new_all_channel(0x1234, scan_type).to_bytes().to_vec()
+    } else {
+        bcdc::BwfmEscanParamsV0::new_all_channel(0x1234, scan_type).to_bytes().to_vec()
+    };
+
+    let escan_req = bcdc::create_iovar_set("escan", reqid, &escan_bytes);
+    if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &escan_req, Some(&mut early_events)) {
+        log::error!("bwfmd: failed to issue escan: {err}");
+        process::exit(1);
+    }
+    log::info!("bwfmd: [M3] Escan request accepted, waiting for scan events...");
+
+    // 9. Event reception loop
+    let scan_start = Instant::now();
+    let scan_timeout = Duration::from_secs(15);
+    let mut found_channels = BTreeSet::new();
+    let mut network_count = 0usize;
+    let mut scan_completed = false;
+    let mut rx_buf = vec![0u8; 2048];
+
+    let mut handle_event_payload = |payload: &[u8]| -> bool {
+        match bcdc::parse_event_payload(payload) {
+            Ok((hdr, body)) => {
+                log::debug!(
+                    "bwfmd: [M3] Event type={}, status={}, datalen={}",
+                    hdr.event_type,
+                    hdr.status,
+                    hdr.datalen
+                );
+                if hdr.event_type == bcdc::BWFM_E_ESCAN_RESULT {
+                    if hdr.status == bcdc::BWFM_E_STATUS_PARTIAL {
+                        match bcdc::parse_escan_channels(body) {
+                            Ok(chans) => {
+                                let count = chans.len();
+                                for ch in chans {
+                                    found_channels.insert(ch);
+                                    network_count += 1;
+                                }
+                                log::info!(
+                                    "bwfmd: [M3] Escan partial result: {} network(s) in batch (total so far: {})",
+                                    count,
+                                    network_count
+                                );
+                            }
+                            Err(e) => {
+                                log::debug!("bwfmd: parse_escan_channels: {e}");
+                            }
+                        }
+                        false
+                    } else if hdr.status == bcdc::BWFM_E_STATUS_SUCCESS {
+                        if let Ok(chans) = bcdc::parse_escan_channels(body) {
+                            for ch in chans {
+                                found_channels.insert(ch);
+                                network_count += 1;
+                            }
+                        }
+                        log::info!("bwfmd: [M3] Escan completed (status SUCCESS)");
+                        true
+                    } else if hdr.status == bcdc::BWFM_E_STATUS_NO_NETWORKS {
+                        log::info!("bwfmd: [M3] Escan completed (status NO_NETWORKS)");
+                        true
+                    } else if hdr.status == bcdc::BWFM_E_STATUS_ABORT {
+                        log::warn!("bwfmd: [M3] Escan aborted by card");
+                        true
+                    } else {
+                        log::warn!("bwfmd: [M3] Escan event with status {}", hdr.status);
+                        false
+                    }
+                } else {
+                    log::debug!("bwfmd: [M3] Non-scan event type {}", hdr.event_type);
+                    false
+                }
+            }
+            Err(e) => {
+                log::debug!("bwfmd: parse_event_payload error: {e}");
+                false
+            }
+        }
+    };
+
+    // Drain early events buffered during command dispatch
+    for ev in early_events {
+        if handle_event_payload(&ev) {
+            scan_completed = true;
+            break;
+        }
+    }
+
+    // 9. Poll SDIO core INTSTATUS until scan finishes or times out
+    let mut idle_poll_count = 0usize;
+    while !scan_completed && scan_start.elapsed() < scan_timeout {
+        let (intstat, has_frame) = if let Some(sdio_dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
+            poll_sdio_intstatus(&mut bp, &mut sdhci, sdio_dev.base)
+        } else {
+            (0, true)
+        };
+
+        if has_frame {
+            idle_poll_count = 0;
+            log::debug!("bwfmd: [M3] INTSTATUS={intstat:#010x} signals pending frame");
+            // Drain all available frames from Function 2 FIFO
+            loop {
+                match sdhci.cmd53_read(2, cc_core.base, false, &mut rx_buf) {
+                    Ok(()) => {
+                        match sdpcm::unpack_frame(&rx_buf) {
+                            Ok((chan, _seq, payload)) => {
+                                if chan == sdpcm::SDPCM_CHANNEL_EVENT {
+                                    if handle_event_payload(&payload) {
+                                        scan_completed = true;
+                                        break;
+                                    }
+                                }
+                                // Drained a frame successfully, check for another
+                                continue;
+                            }
+                            Err(_) => {
+                                // No more valid frames in FIFO
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        break;
+                    }
+                }
+            }
+        } else {
+            idle_poll_count += 1;
+            // Every ~100 ms (10 idle polls), do a periodic fallback check on Function 2
+            if idle_poll_count >= 10 {
+                idle_poll_count = 0;
+                match sdhci.cmd53_read(2, cc_core.base, false, &mut rx_buf) {
+                    Ok(()) => {
+                        if let Ok((chan, _seq, payload)) = sdpcm::unpack_frame(&rx_buf) {
+                            if chan == sdpcm::SDPCM_CHANNEL_EVENT {
+                                if handle_event_payload(&payload) {
+                                    scan_completed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    if !scan_completed {
+        log::warn!("bwfmd: [M3] Escan timed out after 15s");
+    }
+
+    // 10. Privacy rule: Log ONLY network count and channel list
+    let channels: Vec<u8> = found_channels.into_iter().collect();
+    log::info!(
+        "bwfmd: [M3] Scan complete: found {} networks across channels: {:?}",
+        network_count,
+        channels
+    );
+
+    // Driver parked waiting for future M4 events
     loop {
         thread::park();
     }

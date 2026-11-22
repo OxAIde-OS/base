@@ -155,14 +155,15 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
 
     // 3. Initiate SOURCED VMM Handshake with firmware:
     // Source: Microchip Harmony 3 wireless_wifi (wilc_wlan.c in wilc_wlan_handle_txq):
-    //   1. Request buffer credits: write 0x0000_0002 to WILC_HOST_VMM_CTL (0x1078)
-    //   2. Poll WILC_HOST_VMM_CTL until bit 2 (valid) is set: entries = (reg >> 3) & 0x3F
-    //   3. Acknowledge/clear: write 0x0000_0000 to WILC_HOST_VMM_CTL (0x1078)
-    //
-    // CRITICAL (STOP GUESSING AUDIT):
-    // No Cortus doorbell (0x10A8 / 0x10B8) write or polling is part of the VMM protocol.
-    // Microchip driver code does not ring or poll 0x10A8/0x10B8 during TX credit negotiation;
-    // firmware never clears those registers, which caused the 500 ms timeouts in rev2-rev7.
+    //   For ATWILC1000:
+    //     1. Request buffer credits: write 0x0000_0002 to WILC_HOST_VMM_CTL (0x1078)
+    //     2. Poll WILC_HOST_VMM_CTL until bit 2 (valid) is set: entries = (reg >> 3) & 0x3F
+    //     3. Acknowledge/clear: write 0x0000_0000 to WILC_HOST_VMM_CTL (0x1078)
+    //   For ATWILC3000:
+    //     1. Reset WILC_HOST_VMM_CTL (0x1078) to 0x0000_0000
+    //     2. Interrupt Cortus processor via WILC3000_INTERRUPT_CORTUS_0 (0x10B8) = 1
+    //     3. Poll WILC3000_INTERRUPT_CORTUS_0 until firmware clears it to 0
+    //     4. Read granted buffer entries from WILC_HOST_VMM_CTL (0x1078): entries = (reg >> 3) & 0x3F
 
     // DIAGNOSTIC SNAPSHOT BEFORE HANDSHAKE (Attempt 1, warn level)
     let rb_150400 = sdhci.wilc_read_reg(regs::WILC_VMM_TX_TBL_BASE).unwrap_or(0xDEAD_BEEF);
@@ -183,47 +184,86 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
     let max_retries = 5;
     let mut attempt = 0;
     let mut entries = 0;
-    let mut last_vmm_val = 0;
     let mut granted = false;
 
     while attempt < max_retries {
         attempt += 1;
 
-        // Step 1: Write 0x0000_0002 to HOST_VMM_CTL (0x1078) to request buffer credits
-        sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0002)?;
+        if chip.is_wilc3000() {
+            // SOURCED FACT (WILC3000 VMM Handshake):
+            // Reference: Microchip Harmony 3 wireless_wifi (wilc_wlan.c in wilc_wlan_handle_txq):
+            //   For ATWILC3000:
+            //   1. Reset WILC_HOST_VMM_CTL (0x1078) to 0x0000_0000
+            //   2. Signal Cortus processor via WILC3000_INTERRUPT_CORTUS_0 (0x10B8) = 1
+            //   3. Poll WILC3000_INTERRUPT_CORTUS_0 until firmware clears it to 0
+            //   4. Read granted buffer entries from WILC_HOST_VMM_CTL (0x1078):
+            //      entries = (reg >> 3) & 0x3F
+            sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0000)?;
 
-        // Step 2: Poll HOST_VMM_CTL for firmware grant (bit 2 = valid)
-        let poll_start = Instant::now();
-        let poll_timeout = Duration::from_millis(50);
-        let mut poll_count = 0;
+            let cortus_db = chip.interrupt_cortus_0_reg();
+            sdhci.wilc_write_reg(cortus_db, 1)?;
 
-        while poll_start.elapsed() < poll_timeout {
-            poll_count += 1;
-            last_vmm_val = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0);
+            let poll_start = Instant::now();
+            let poll_timeout = Duration::from_millis(50);
+            let mut poll_count = 0;
+            let mut db_cleared = false;
 
-            // Sourced check: bit 2 indicates valid grant response
-            if (last_vmm_val >> 2) & 1 != 0 {
-                entries = (last_vmm_val >> 3) & 0x3F;
-                granted = true;
-                break;
+            while poll_start.elapsed() < poll_timeout {
+                poll_count += 1;
+                let db_val = sdhci.wilc_read_reg(cortus_db).unwrap_or(1);
+                if db_val == 0 {
+                    db_cleared = true;
+                    let vmm_ctl = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0);
+                    entries = (vmm_ctl >> 3) & 0x3F;
+                    granted = entries > 0 || (vmm_ctl & 0x4) != 0;
+                    log::info!(
+                        "wilcd: WILC3000 VMM doorbell acked (attempt {attempt}, poll {poll_count}, in {:?}): CORTUS_0=0, HOST_VMM_CTL={vmm_ctl:#010x} -> entries={entries}",
+                        poll_start.elapsed()
+                    );
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
             }
 
-            // Also check if entries field is directly non-zero
-            if ((last_vmm_val >> 3) & 0x3F) > 0 {
-                entries = (last_vmm_val >> 3) & 0x3F;
-                granted = true;
-                break;
+            if !db_cleared {
+                let db_val = sdhci.wilc_read_reg(cortus_db).unwrap_or(0xDEAD_BEEF);
+                let vmm_ctl = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0xDEAD_BEEF);
+                log::warn!(
+                    "wilcd: DIAG POST-HANDSHAKE attempt {attempt}/{max_retries} (polls={poll_count}): CORTUS_0(0x10B8)={db_val:#010x}, HOST_VMM_CTL={vmm_ctl:#010x}"
+                );
+            }
+        } else {
+            // SOURCED FACT (WILC1000 VMM Handshake):
+            // Reference: Microchip Harmony 3 wireless_wifi (wilc_wlan.c in wilc_wlan_handle_txq):
+            //   For ATWILC1000:
+            //   1. Request buffer credits: write 0x0000_0002 to WILC_HOST_VMM_CTL (0x1078)
+            //   2. Poll WILC_HOST_VMM_CTL until bit 2 (valid) is set:
+            //      entries = (reg >> 3) & 0x3F
+            sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0002)?;
+
+            let poll_start = Instant::now();
+            let poll_timeout = Duration::from_millis(50);
+            let mut poll_count = 0;
+            let mut last_vmm_val = 0;
+
+            while poll_start.elapsed() < poll_timeout {
+                poll_count += 1;
+                last_vmm_val = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0);
+
+                if (last_vmm_val >> 2) & 1 != 0 || ((last_vmm_val >> 3) & 0x3F) > 0 {
+                    entries = (last_vmm_val >> 3) & 0x3F;
+                    granted = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
             }
 
-            thread::sleep(Duration::from_millis(1));
+            let _ = sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0000);
+
+            log::warn!(
+                "wilcd: DIAG POST-HANDSHAKE attempt {attempt}/{max_retries} (granted={granted}, polls={poll_count}): HOST_VMM_CTL={last_vmm_val:#010x} -> entries={entries}"
+            );
         }
-
-        // Step 3: Clear HOST_VMM_CTL back to 0
-        let _ = sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0000);
-
-        log::warn!(
-            "wilcd: DIAG POST-HANDSHAKE attempt {attempt}/{max_retries} (granted={granted}, polls={poll_count}): HOST_VMM_CTL={last_vmm_val:#010x} -> entries={entries}"
-        );
 
         if granted && entries > 0 {
             break;
@@ -236,7 +276,7 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
         // Fallback for configuration packets: if firmware in Full-MAC offload mode
         // accepts packets without explicit credit grant, log warning and proceed with 1 entry.
         log::warn!(
-            "wilcd: HOST_VMM_CTL credit request returned 0 entries after {max_retries} attempts (last={last_vmm_val:#010x}); proceeding with config transmission"
+            "wilcd: VMM credit negotiation returned 0 entries after {max_retries} attempts; proceeding with fallback 1 entry"
         );
         entries = 1;
     }
@@ -252,6 +292,9 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
     // CRITICAL: Immediately clear Function 0 VMM Table Control back to 0x00
     // so CSA window (0x10C..0x10F) is restored for all subsequent AHB register access!
     let _ = sdhci.cmd52_write(0, vmm_ctrl_reg, 0x00);
+
+    // Clear HOST_VMM_CTL back to 0
+    let _ = sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0000);
 
     tx_res?;
     log::info!(

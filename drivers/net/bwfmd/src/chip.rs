@@ -167,6 +167,14 @@ pub const BWFM_SDPCMD_HOSTINTMASK: u32 = 0x0024;
 pub const BWFM_SDPCMD_TOSBMAILBOXDATA: u32 = 0x0048;
 pub const BWFM_SDPCMD_TOHOSTMAILBOXDATA: u32 = 0x004C;
 pub const SDPCMD_INTSTATUS_HMB_SW_MASK: u32 = 0x0000_00F0;
+#[allow(dead_code)]
+pub const SDPCMD_INTSTATUS_HMB_DATA_AVAIL: u32 = 1 << 4;
+#[allow(dead_code)]
+pub const SDPCMD_INTSTATUS_HMB_FC_CHANGE: u32 = 1 << 5;
+#[allow(dead_code)]
+pub const SDPCMD_INTSTATUS_HMB_FRAME_IND: u32 = 1 << 6;
+#[allow(dead_code)]
+pub const SDPCMD_INTSTATUS_HMB_HOST_INT: u32 = 1 << 7;
 pub const SDPCMD_INTSTATUS_CHIPACTIVE: u32 = 1 << 29;
 
 #[derive(Clone, Copy, Debug)]

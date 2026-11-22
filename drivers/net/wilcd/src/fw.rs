@@ -493,10 +493,18 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
                         "wilcd: post-startup sync: MISC={post_misc:#010x}, INTR={post_intr:#010x}, notified {notify_reg:#06x}; state: RESET={glb_reset:#010x}, BOOTROM={bootrom_status:#010x}, NMI_STATE={nmi_state:#010x} (init_finished={init_finished}), GP0={gp_reg0:#010x}, GP1={gp_reg1:#010x}, VMM_CTL={vmm_core:#010x}, VMM_STAT={vmm_status:#010x}, Fn1: FE={fn1_stat:#04x}, 04={fn1_04:#04x}"
                     );
 
-                    if fn1_stat != 0 && fn1_stat != 0xFF {
+                    // Drain any pending packets that arrived during post-startup sync
+                    let drained = crate::transport::drain_rx(sdhci, chip);
+                    if drained > 0 {
+                        log::info!("wilcd: post-startup sync drained {drained} additional packet(s)");
+                    }
+
+                    // Acknowledge any remaining interrupt flags
+                    let post_stat = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+                    if post_stat != 0 && post_stat != 0xFF {
                         let _ = sdhci.cmd52_write(1, irq_reg, 0x00);
                         let post_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
-                        log::info!("wilcd: post-startup sync cleared Fn1 0xFE: {fn1_stat:#04x} -> {post_fe:#04x}");
+                        log::info!("wilcd: post-startup sync cleared Fn1 0xFE: {post_stat:#04x} -> {post_fe:#04x}");
                     }
                 }
                 return Ok(());

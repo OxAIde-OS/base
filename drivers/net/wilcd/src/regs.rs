@@ -200,6 +200,10 @@ impl ChipModel {
         }
     }
 
+    pub fn interrupt_cortus_0_reg(self) -> u32 {
+        self.doorbell_reg()
+    }
+
     pub fn host_wakeup_notify_reg(self) -> u32 {
         match self {
             ChipModel::Wilc1000(_) => WILC1000_HOST_WAKEUP_NOTIFY,
