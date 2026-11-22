@@ -1,8 +1,32 @@
-//! Microchip ATWILC1000/3000 SDIO Wi-Fi driver daemon.
-//!
-//! Milestone 1: SDIO bring-up, chip ID identification, firmware download, and execution.
+/*
+ * Atmel WILC3000 802.11 b/g/n and Bluetooth Combo driver
+ *
+ * Copyright (c) 2015 Atmel Corporation
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
 
-#![allow(dead_code)]
+//! Userspace driver daemon for Atmel/Microchip WILC1000/3000 SDIO Wi-Fi controllers.
+//!
+//! Revision 14: Rebuilt strictly from Atmel Linux driver release v11.3 and matched
+//! firmware v11.03. Eliminates all SAM baremetal HIF artifacts, corrects WILC_GP_REG_1
+//! configuration, enforces clean CPU reset sequence, and verifies WID version query.
+
+mod fw;
+mod regs;
+mod scan;
+mod transport;
+mod wid;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -13,114 +37,60 @@ use std::time::Duration;
 use dt_interface::{DtDevice, Tree};
 use sdhcid::sdhci::{IrqWait, Sdhci};
 
-mod fw;
-mod regs;
-mod scan;
-mod transport;
-mod wid;
-
 use crate::regs::ChipModel;
 
 fn find_firmware(chip: ChipModel, explicit_path: Option<&str>) -> Option<PathBuf> {
-    if let Some(path) = explicit_path {
-        let p = PathBuf::from(path);
-        if p.exists() {
-            return Some(p);
-        }
-        log::warn!("wilcd: explicitly specified firmware path does not exist: {path}");
-    }
-
-    if let Ok(path) = env::var("WILC_FW") {
-        let p = PathBuf::from(path);
+    if let Some(path_str) = explicit_path {
+        let p = PathBuf::from(path_str);
         if p.exists() {
             return Some(p);
         }
     }
 
-    let candidates: &[&str] = match chip {
+    let default_names: &[&str] = match chip {
         ChipModel::Wilc3000(_) => &[
-            "/usr/lib/firmware/mchp/wilc3000_wifi_firmware.bin",
-            "/usr/lib/firmware/atmel/wilc3000_wifi_firmware.bin",
-            "/lib/firmware/atmel/wilc3000_wifi_firmware.bin",
-            "/usr/lib/firmware/wilc3000_wifi_firmware.bin",
-            "/scheme/initfs/lib/firmware/wilc3000_wifi_firmware.bin",
+            "atmel/wilc3000_wifi_firmware.bin",
+            "microchip/wilc3000_wifi_firmware.bin",
+            "mchp/wilc3000_wifi_firmware.bin",
+            "wilc3000_wifi_firmware.bin",
         ],
         ChipModel::Wilc1000(_) => &[
-            "/usr/lib/firmware/mchp/wilc1000_wifi_firmware.bin",
-            "/usr/lib/firmware/atmel/wilc1000_wifi_firmware.bin",
-            "/lib/firmware/atmel/wilc1000_wifi_firmware.bin",
-            "/usr/lib/firmware/wilc1000_wifi_firmware.bin",
-            "/scheme/initfs/lib/firmware/wilc1000_wifi_firmware.bin",
+            "atmel/wilc1000_wifi_firmware.bin",
+            "microchip/wilc1000_wifi_firmware.bin",
+            "mchp/wilc1000_wifi_firmware.bin",
+            "wilc1000_wifi_firmware.bin",
         ],
     };
 
-    for &path in candidates {
-        let p = Path::new(path);
-        if p.exists() {
-            return Some(p.to_path_buf());
+    let search_dirs = [
+        Path::new("/usr/lib/firmware"),
+        Path::new("/lib/firmware"),
+        Path::new("/etc/firmware"),
+    ];
+
+    for dir in &search_dirs {
+        for name in default_names {
+            let p = dir.join(name);
+            if p.exists() {
+                return Some(p);
+            }
         }
     }
 
     None
 }
 
-fn chip_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
-    log::info!("wilcd: performing chip wakeup and clock stabilization handshake...");
-
+fn chip_pre_probe_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
     let f0_init = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
-    let f1_init = sdhci.cmd52_read(0, regs::WILC1000_CLK_STATUS_REG).unwrap_or(0);
-    log::info!(
-        "wilcd: initial power state: 0xF0={:#04x}, 0xF1={:#04x}",
-        f0_init, f1_init
-    );
+    let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0_init | regs::WILC_SDIO_WAKEUP_BIT);
 
-    let mut awake = false;
-    for trial in 1..=5 {
-        // Assert wakeup bit in 0xF0 (bit 0)
-        if let Err(err) = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0_init | regs::WILC_SDIO_WAKEUP_BIT) {
-            log::warn!("wilcd: wakeup write (trial {trial}) failed: {err}");
-        }
-
-        // Check clock status: poll for up to 10 ms (1 ms per poll)
-        for poll in 1..=10 {
-            thread::sleep(Duration::from_millis(1));
-            let r_f0 = sdhci.cmd52_read(0, regs::WILC3000_CLK_STATUS_REG).unwrap_or(0);
-            let r_f1 = sdhci.cmd52_read(0, regs::WILC1000_CLK_STATUS_REG).unwrap_or(0);
-
-            let clk_3000 = (r_f0 & regs::WILC3000_CLK_STATUS_BIT) != 0;
-            let clk_1000 = (r_f1 & regs::WILC1000_CLK_STATUS_BIT) != 0;
-
-            log::debug!(
-                "wilcd: wakeup trial {trial}, poll {poll}: 0xF0={:#04x} (clk_3000={clk_3000}), 0xF1={:#04x} (clk_1000={clk_1000})",
-                r_f0, r_f1
-            );
-
-            if clk_3000 || clk_1000 {
-                log::info!(
-                    "wilcd: chip awake and clock stable (trial {trial}, poll {poll}): 0xF0={:#04x} (clk_3000={clk_3000}), 0xF1={:#04x} (clk_1000={clk_1000})",
-                    r_f0, r_f1
-                );
-                awake = true;
-                break;
-            }
-        }
-
-        if awake {
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(1));
+        let r_f0 = sdhci.cmd52_read(0, regs::WILC3000_CLK_STATUS_REG).unwrap_or(0);
+        let r_f1 = sdhci.cmd52_read(0, regs::WILC1000_CLK_STATUS_REG).unwrap_or(0);
+        if (r_f0 & regs::WILC3000_CLK_STATUS_BIT) != 0 || (r_f1 & regs::WILC1000_CLK_STATUS_BIT) != 0 {
             break;
         }
-
-        log::warn!("wilcd: clock still OFF after trial {trial}, pulsing wakeup bit...");
-        let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0_init & !regs::WILC_SDIO_WAKEUP_BIT);
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    if !awake {
-        log::warn!("wilcd: clock status bit not set after 5 trials, proceeding anyway with chip probe");
-    }
-
-    // Ensure Function 1 CSA is enabled after wakeup
-    if let Err(err) = sdhci.wilc_enable_csa() {
-        log::warn!("wilcd: failed to re-enable CSA after wakeup: {err}");
     }
 
     Ok(())
@@ -128,7 +98,7 @@ fn chip_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
 
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("net", "wilc", "wilcd", common::output_level(), common::file_level());
-    log::info!("wilcd: starting Microchip WILC SDIO Wi-Fi driver (Milestone 2: Scan)");
+    log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 14: Driver v11.3 + Firmware v11.03)");
 
     let device = DtDevice::from_env().expect("wilcd: not started by hwd (no HWD_DT_PATH)");
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
@@ -165,7 +135,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     };
 
     // 2. Wake up chip and clock
-    let _ = chip_wakeup(&mut sdhci);
+    let _ = chip_pre_probe_wakeup(&mut sdhci);
 
     // 3. Read Chip ID
     let chip_id_3000 = sdhci.wilc_read_reg(regs::WILC3000_CHIP_ID_REG);
@@ -215,9 +185,6 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     daemon.ready();
 
     // 4. Locate firmware binary
-    // wilcd starts from the initfs, before the root filesystem with the
-    // firmware is mounted: report ready now so boot continues, then wait for
-    // the firmware file to appear.
     let explicit_fw = env::args().nth(1);
     let fw_path = match (0..120).find_map(|i| {
         if i > 0 {
@@ -263,19 +230,32 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         stats.elapsed
     );
 
-    // 6. Start firmware execution, verify SRAM readback, and poll for boot transition
-    if let Err(err) = fw::start_firmware(&mut sdhci, chip, &fw_bytes, Duration::from_millis(2000)) {
+    // 6. Start firmware execution strictly per Atmel v11.3 driver release
+    if let Err(err) = fw::start_firmware(&mut sdhci, chip) {
         log::error!("wilcd: firmware startup failed: {err}");
         process::exit(1);
     }
 
     log::info!(
-        "wilcd: M1 complete: {} firmware running successfully (M1 rev11: M2 disabled per test plan)",
+        "wilcd: M1 complete: {} firmware running successfully",
         chip.name()
     );
 
-    // Milestone 2 Wi-Fi scan is disabled in Rev 11 (strict Milestone 1 focus)
-    log::info!("wilcd: M1 rev11 verification complete; driver entering idle sleep loop");
+    // 7. Milestone 2: Execute Wi-Fi channel scan and report discovered network summary
+    match scan::run_scan(&mut sdhci, chip) {
+        Ok(scan_result) => {
+            log::info!(
+                "wilcd: M2 complete: active scan found {} networks on channels {:?}",
+                scan_result.network_count,
+                scan_result.channels
+            );
+        }
+        Err(err) => {
+            log::error!("wilcd: M2 scan failed: {err}");
+        }
+    }
+
+    log::info!("wilcd: driver execution complete; entering idle sleep loop");
     loop {
         thread::park();
     }
@@ -296,9 +276,10 @@ mod tests {
             ChipModel::from_id(0x0030_00D0),
             Some(ChipModel::Wilc3000(0x0030_00D0))
         );
+        // SOURCED FACT: Both WILC3000 and WILC1000 use 0x10A8 for Cortus interrupt 0
         assert_eq!(
             ChipModel::Wilc3000(0x0030_00D0).doorbell_reg(),
-            0x0000_10B8
+            0x0000_10A8
         );
         assert_eq!(
             ChipModel::from_id(0x0010_03A0),

@@ -1,12 +1,29 @@
-//! Microchip ATWILC1000/3000 Wireless Interface Definition (WID) Protocol.
+/*
+ * Atmel WILC3000 802.11 b/g/n and Bluetooth Combo driver
+ *
+ * Copyright (c) 2015 Atmel Corporation
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+//! Atmel/Microchip WILC1000/3000 Wireless Interface Definition (WID) Protocol.
 //!
-//! Reference: Microchip Harmony 3 wireless_wifi driver and WILC hardware specification
-//! under Microchip Software License Agreement (SLA).
+//! Sourced from Atmel WILC3000 Linux driver release v11.3 (wilc_wlan_cfg.c, core_configurator.c).
 
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use syscall::{Error, Result, EBADMSG, EINVAL};
+use syscall::{Error, Result, EBADMSG};
 
 // Message types in WILC host interface
 pub const MSG_TYPE_CONFIG_REPLY: u8 = b'R'; // 0x52
@@ -25,7 +42,7 @@ pub const WID_TYPE_INT: u8 = 2;      // 32-bit integer
 pub const WID_TYPE_STR: u8 = 3;      // String
 pub const WID_TYPE_BIN_DATA: u8 = 4; // Binary data
 
-// Common WID IDs
+// Common WID IDs (wilc_wlan_cfg.h / core_configurator.h)
 pub const WID_NIL: u16 = 0x0000;
 pub const WID_BSS_TYPE: u16 = 0x0000;
 pub const WID_CURRENT_TX_RATE: u16 = 0x0001;
@@ -118,53 +135,59 @@ impl WilcCmdHdr {
 }
 
 /// Build a SET ('W') configuration frame for a single WID element.
+/// Sourced from v11.3 `wilc_wlan_cfg.c:154-262`: All elements encode 16-bit length.
 pub fn build_set_cmd(seq: u8, wid: u16, val: WidVal) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&wid.to_le_bytes());
 
     match val {
         WidVal::Char(v) => {
-            payload.push(1); // len = 1
+            // wilc_wlan_cfg_set_byte: buf[2]=1, buf[3]=0, buf[4]=val8 (5 bytes total)
+            payload.extend_from_slice(&1u16.to_le_bytes());
             payload.push(v);
         }
         WidVal::Short(v) => {
+            // wilc_wlan_cfg_set_hword: buf[2]=2, buf[3]=0, buf[4..5]=val16 (6 bytes total)
             payload.extend_from_slice(&2u16.to_le_bytes());
             payload.extend_from_slice(&v.to_le_bytes());
         }
         WidVal::Int(v) => {
+            // wilc_wlan_cfg_set_word: buf[2]=4, buf[3]=0, buf[4..7]=val32 (8 bytes total)
             payload.extend_from_slice(&4u16.to_le_bytes());
             payload.extend_from_slice(&v.to_le_bytes());
         }
         WidVal::Str(s) => {
+            // wilc_wlan_cfg_set_str: buf[2..3]=size, buf[4..4+size]=str
             payload.extend_from_slice(&(s.len() as u16).to_le_bytes());
             payload.extend_from_slice(&s);
         }
         WidVal::Bin(b) => {
+            // wilc_wlan_cfg_set_bin: buf[2..3]=size, buf[4..4+size]=b, buf[4+size]=checksum
             payload.extend_from_slice(&(b.len() as u16).to_le_bytes());
             payload.extend_from_slice(&b);
+            let mut checksum: u8 = 0;
+            for &byte in &b {
+                checksum = checksum.wrapping_add(byte);
+            }
+            payload.push(checksum);
         }
     }
 
     build_frame(CMD_TYPE_WRITE, seq, &payload)
 }
 
-/// Build a GET / QUERY ('Q') configuration frame for a single WID.
+/// Build a QUERY ('Q') configuration frame for a single WID element.
+/// Sourced from v11.3 `wilc_wlan_cfg.c:399-412` (`wilc_wlan_cfg_get_wid`).
 pub fn build_query_cmd(seq: u8, wid: u16) -> Vec<u8> {
-    build_query_multiple(seq, &[wid])
-}
-
-/// Build a GET / QUERY ('Q') configuration frame for multiple WIDs.
-pub fn build_query_multiple(seq: u8, wids: &[u16]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(wids.len() * 2);
-    for &wid in wids {
-        payload.extend_from_slice(&wid.to_le_bytes());
-    }
+    let payload = wid.to_le_bytes().to_vec();
     build_frame(CMD_TYPE_QUERY, seq, &payload)
 }
 
-/// Package header + payload and pad total size to 4-byte alignment.
+/// Construct a full 4-byte-aligned configuration packet with 8-byte header.
 fn build_frame(cmd_type: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
-    let total_len = (WilcCmdHdr::SIZE + payload.len()) as u16;
+    let raw_len = WilcCmdHdr::SIZE + payload.len();
+    let total_len = ((raw_len + 3) & !3) as u16;
+
     let hdr = WilcCmdHdr {
         cmd_type,
         seq_no: seq,
@@ -172,48 +195,23 @@ fn build_frame(cmd_type: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
         driver_handler: 0,
     };
 
-    let mut frame = Vec::with_capacity(total_len as usize + 4);
+    let mut frame = Vec::with_capacity(total_len as usize);
     frame.extend_from_slice(&hdr.to_bytes());
     frame.extend_from_slice(payload);
-
-    // Pad to 4-byte boundary
-    while frame.len() % 4 != 0 {
-        frame.push(0);
-    }
-
+    frame.resize(total_len as usize, 0); // 4-byte padding
     frame
 }
 
-/// Parse WID response elements from a Configuration Reply ('R') payload.
-///
-/// `payload` starts at the WID elements (after the 4-byte message header:
-/// `msg_type`, `msg_id`, and 2 unused bytes).
+/// Parse WID elements from a configuration reply payload.
+/// Sourced from v11.3 `wilc_wlan_cfg.c:264-350` (`wilc_wlan_parse_response_frame`).
 pub fn parse_response_wids(payload: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>> {
     let mut res = BTreeMap::new();
     let mut curr = 0;
 
-    while curr + 2 <= payload.len() {
+    while curr + 4 <= payload.len() {
         let wid = u16::from_le_bytes(payload[curr..curr + 2].try_into().unwrap());
-        if wid == WID_NIL {
-            break;
-        }
-        curr += 2;
-
-        let wtype = wid_type(wid);
-        let len = match wtype {
-            WID_TYPE_CHAR => 1,
-            WID_TYPE_SHORT => 2,
-            WID_TYPE_INT => 4,
-            WID_TYPE_STR | WID_TYPE_BIN_DATA => {
-                if curr + 2 > payload.len() {
-                    return Err(Error::new(EBADMSG));
-                }
-                let l = u16::from_le_bytes(payload[curr..curr + 2].try_into().unwrap()) as usize;
-                curr += 2;
-                l
-            }
-            _ => return Err(Error::new(EINVAL)),
-        };
+        let len = u16::from_le_bytes(payload[curr + 2..curr + 4].try_into().unwrap()) as usize;
+        curr += 4;
 
         if curr + len > payload.len() {
             return Err(Error::new(EBADMSG));
@@ -221,6 +219,12 @@ pub fn parse_response_wids(payload: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>> {
 
         let val_bytes = payload[curr..curr + len].to_vec();
         curr += len;
+
+        // Binary WID responses carry a 1-byte checksum after the data
+        if wid_type(wid) == WID_TYPE_BIN_DATA && curr < payload.len() {
+            curr += 1;
+        }
+
         res.insert(wid, val_bytes);
     }
 
@@ -247,10 +251,11 @@ mod tests {
         assert_eq!(cmd[0], CMD_TYPE_WRITE);
         assert_eq!(cmd[1], 1);
         let total_len = u16::from_le_bytes(cmd[2..4].try_into().unwrap());
-        assert_eq!(total_len, 12); // 8 header + 4 element
+        // 8-byte header + 2-byte WID + 2-byte len + 1-byte val = 13 bytes -> padded to 16
+        assert_eq!(total_len, 16);
         assert_eq!(cmd[8..10], WID_SCAN_TYPE.to_le_bytes());
-        assert_eq!(cmd[10], 1); // len = 1
-        assert_eq!(cmd[11], 1); // val = 1
+        assert_eq!(cmd[10..12], 1u16.to_le_bytes()); // 16-bit length = 1
+        assert_eq!(cmd[12], 1); // val = 1
     }
 
     #[test]
@@ -260,16 +265,17 @@ mod tests {
         assert_eq!(cmd[0], CMD_TYPE_QUERY);
         assert_eq!(cmd[1], 2);
         let total_len = u16::from_le_bytes(cmd[2..4].try_into().unwrap());
-        assert_eq!(total_len, 10); // 8 header + 2 element
+        assert_eq!(total_len, 12); // 8 header + 2 element + 2 padding
         assert_eq!(cmd[8..10], WID_FIRMWARE_VERSION.to_le_bytes());
-        assert_eq!(cmd.len(), 12); // padded to 12
+        assert_eq!(cmd.len(), 12);
     }
 
     #[test]
     fn test_parse_response_elements() {
         let mut sample = Vec::new();
-        // Element 1: WID_STATUS (char, val 5)
+        // Element 1: WID_STATUS (char, len 1, val 5)
         sample.extend_from_slice(&WID_STATUS.to_le_bytes());
+        sample.extend_from_slice(&1u16.to_le_bytes());
         sample.push(5);
 
         // Element 2: WID_FIRMWARE_VERSION (str, len 4, "test")

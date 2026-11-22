@@ -218,7 +218,15 @@ impl BwfmdAdapter {
                                             );
                                             log::info!("bwfmd: WPA2: updated group key");
                                             if self.tx_ok() {
+                                                let credits = self.tx_max.wrapping_sub(self.tx_seq) as i8;
                                                 let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &group_msg2);
+                                                log::info!(
+                                                    "bwfmd: WPA2: tx group msg 2/2: len={}, seq={}, max_seq={}, credits={}",
+                                                    frame.len(),
+                                                    self.tx_seq,
+                                                    self.tx_max,
+                                                    credits
+                                                );
                                                 self.tx_seq = self.tx_seq.wrapping_add(1);
                                                 let _ = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
                                                 log::info!("bwfmd: WPA2: sent group rekey msg 2/2");
@@ -1197,7 +1205,17 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             }
         }
 
-        // 5. Set BWFM_C_SET_SSID (26) with 48-byte BwfmJoinParams (OpenBSD struct bwfm_join_params), fallback to 36-byte BwfmSsid
+        // 5. Configure wpaie with our 22-byte RSN IE (matches Association Request)
+        let wpaie_req = bcdc::create_iovar_set("wpaie", reqid, &eapol::WPA2_RSN_IE);
+        reqid = reqid.wrapping_add(1);
+        if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wpaie_req, None) {
+            let wpaie_bsscfg = bcdc::create_bsscfg_iovar_set("wpaie", reqid, 0, &eapol::WPA2_RSN_IE);
+            reqid = reqid.wrapping_add(1);
+            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wpaie_bsscfg, None);
+        }
+        log::info!("bwfmd: configured wpaie (len {})", eapol::WPA2_RSN_IE.len());
+
+        // 6. Set BWFM_C_SET_SSID (26) with 48-byte BwfmJoinParams (OpenBSD struct bwfm_join_params), fallback to 36-byte BwfmSsid
         match bcdc::BwfmJoinParams::new(&ssid) {
             Ok(join_params) => {
                 let join_bytes = join_params.to_bytes();
@@ -1263,25 +1281,60 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                     }
                     log::info!("bwfmd: associated on channel {}", associated_channel);
 
+                    // Confirm BSSID via BWFM_C_GET_BSSID
+                    let bssid_req = bcdc::create_dcmd_get(bcdc::BWFM_C_GET_BSSID, reqid, 6);
+                    reqid = reqid.wrapping_add(1);
+                    if let Ok(bdata) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &bssid_req, None) {
+                        if bdata.len() >= 6 && bdata[..6] != [0u8; 6] && bdata[..6] != [0xff; 6] {
+                            ap_bssid.copy_from_slice(&bdata[..6]);
+                            log::info!("bwfmd: retrieved BSSID via BWFM_C_GET_BSSID");
+                        }
+                    }
+
+                    // Query active wpaie from firmware
+                    let mut active_rsn_ie = eapol::WPA2_RSN_IE.to_vec();
+                    let wpaie_get = bcdc::create_iovar_get("wpaie", reqid, 128);
+                    reqid = reqid.wrapping_add(1);
+                    if let Ok(ie_data) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wpaie_get, None) {
+                        if !ie_data.is_empty() && ie_data[0] == 0x30 && ie_data.len() >= 2 {
+                            let ie_len = 2 + (ie_data[1] as usize);
+                            if ie_data.len() >= ie_len {
+                                active_rsn_ie = ie_data[..ie_len].to_vec();
+                                log::info!("bwfmd: active firmware wpaie confirmed (len {})", ie_len);
+                            }
+                        }
+                    }
+
                     // =========================================================================
                     // MILESTONE 5: Host-Side WPA2-PSK 4-Way Handshake
                     // =========================================================================
                     let raw_pmk = if pmk.is_pmk() {
                         let hex_str = std::str::from_utf8(&pmk.key[..64]).unwrap_or("");
-                        crypto::parse_hex_pmk(hex_str).unwrap_or([0u8; 32])
+                        match crypto::parse_hex_pmk(hex_str) {
+                            Some(k) => {
+                                log::info!("bwfmd: WPA2: decoded 32-byte binary PMK from 64 hex characters");
+                                k
+                            }
+                            None => {
+                                log::error!("bwfmd: WPA2: failed to decode 64 hex characters into binary PMK");
+                                [0u8; 32]
+                            }
+                        }
                     } else {
                         let pass_len = u16::from_le(pmk.key_len) as usize;
                         let pass_bytes = &pmk.key[..pass_len];
                         let mut derived = [0u8; 32];
                         crypto::pbkdf2_sha1(pass_bytes, ssid.as_bytes(), 4096, &mut derived);
+                        log::info!("bwfmd: WPA2: derived 32-byte binary PMK via PBKDF2 (ssid len {})", ssid.len());
                         derived
                     };
 
                     let mut supplicant = eapol::Wpa2Supplicant::new(mac, ap_bssid, raw_pmk);
+                    supplicant.rsn_ie = active_rsn_ie;
                     let hs_start = Instant::now();
                     let mut hs_rx_buf = vec![0u8; 2048];
 
-                    while !wpa_authenticated && hs_start.elapsed() < Duration::from_secs(5) {
+                    while !wpa_authenticated && hs_start.elapsed() < Duration::from_secs(10) {
                         let (_intstat, has_frame) = if let Some(sdio_dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
                             poll_sdio_intstatus(&mut bp, &mut sdhci, sdio_dev.base)
                         } else {
@@ -1295,19 +1348,49 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                     if chan == sdpcm::SDPCM_CHANNEL_DATA {
                                         if let Ok(eth) = sdpcm::unpack_data_payload(&payload) {
                                             if eth.len() >= 14 && u16::from_be_bytes(eth[12..14].try_into().unwrap_or([0, 0])) == eapol::ETHERTYPE_EAPOL {
-                                                if ap_bssid == [0u8; 6] {
-                                                    ap_bssid.copy_from_slice(&eth[6..12]);
-                                                    supplicant.ap_mac = ap_bssid;
+                                                let src_mac: [u8; 6] = eth[6..12].try_into().unwrap_or([0; 6]);
+                                                if src_mac != [0u8; 6] && src_mac != mac {
+                                                    if ap_bssid != src_mac {
+                                                        ap_bssid = src_mac;
+                                                        supplicant.ap_mac = ap_bssid;
+                                                        log::info!("bwfmd: WPA2: synced AP BSSID from EAPOL frame source");
+                                                    }
                                                 }
 
                                                 if supplicant.state == eapol::SupplicantState::WaitingMsg1 {
                                                     match supplicant.handle_msg1(eth) {
                                                         Ok(msg2) => {
                                                             log::info!("bwfmd: WPA2: received msg 1/4");
+
+                                                            // Ensure TX credit available
+                                                            let wait_start = Instant::now();
+                                                            while (tx_max.wrapping_sub(tx_seq) as i8) <= 0 && wait_start.elapsed() < Duration::from_millis(500) {
+                                                                if let Ok(()) = sdhci.cmd53_read(2, cc_core.base, false, &mut hs_rx_buf) {
+                                                                    if let Ok((_, _, rx_maxseq, _)) = sdpcm::unpack_frame_info(&hs_rx_buf) {
+                                                                        tx_max = rx_maxseq;
+                                                                    }
+                                                                } else {
+                                                                    thread::sleep(Duration::from_millis(5));
+                                                                }
+                                                            }
+
+                                                            let credits = tx_max.wrapping_sub(tx_seq) as i8;
                                                             let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg2);
+                                                            log::info!(
+                                                                "bwfmd: WPA2: tx msg 2/4: len={}, seq={}, max_seq={}, credits={}",
+                                                                frame.len(),
+                                                                tx_seq,
+                                                                tx_max,
+                                                                credits
+                                                            );
                                                             tx_seq = tx_seq.wrapping_add(1);
-                                                            if let Ok(()) = sdhci.cmd53_write(2, cc_core.base, false, &frame) {
-                                                                log::info!("bwfmd: WPA2: sent msg 2/4");
+                                                            match sdhci.cmd53_write(2, cc_core.base, false, &frame) {
+                                                                Ok(()) => {
+                                                                    log::info!("bwfmd: WPA2: sent msg 2/4: status=ok");
+                                                                }
+                                                                Err(e) => {
+                                                                    log::warn!("bwfmd: WPA2: sent msg 2/4 failed: {e:?}");
+                                                                }
                                                             }
                                                         }
                                                         Err(e) => {
@@ -1317,19 +1400,58 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                 } else if supplicant.state == eapol::SupplicantState::WaitingMsg3 {
                                                     let is_msg1 = eth.len() >= 21 && (u16::from_be_bytes(eth[19..21].try_into().unwrap()) & eapol::KEY_INFO_KEY_MIC) == 0;
                                                     if is_msg1 {
-                                                        if let Ok(msg2) = supplicant.handle_msg1(eth) {
-                                                            let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg2);
-                                                            tx_seq = tx_seq.wrapping_add(1);
-                                                            let _ = sdhci.cmd53_write(2, cc_core.base, false, &frame);
+                                                        log::info!("bwfmd: WPA2: received retransmitted msg 1/4");
+                                                        match supplicant.handle_msg1(eth) {
+                                                            Ok(msg2) => {
+                                                                let credits = tx_max.wrapping_sub(tx_seq) as i8;
+                                                                let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg2);
+                                                                log::info!(
+                                                                    "bwfmd: WPA2: tx retransmitted msg 2/4: len={}, seq={}, max_seq={}, credits={}",
+                                                                    frame.len(),
+                                                                    tx_seq,
+                                                                    tx_max,
+                                                                    credits
+                                                                );
+                                                                tx_seq = tx_seq.wrapping_add(1);
+                                                                let _ = sdhci.cmd53_write(2, cc_core.base, false, &frame);
+                                                            }
+                                                            Err(e) => {
+                                                                log::warn!("bwfmd: WPA2: retransmitted msg 1/4 error: {e}");
+                                                            }
                                                         }
                                                     } else {
                                                         match supplicant.handle_msg3(eth) {
                                                             Ok((msg4, tk, gtk, gtk_id)) => {
                                                                 log::info!("bwfmd: WPA2: received msg 3/4");
+
+                                                                let wait_start = Instant::now();
+                                                                while (tx_max.wrapping_sub(tx_seq) as i8) <= 0 && wait_start.elapsed() < Duration::from_millis(500) {
+                                                                    if let Ok(()) = sdhci.cmd53_read(2, cc_core.base, false, &mut hs_rx_buf) {
+                                                                        if let Ok((_, _, rx_maxseq, _)) = sdpcm::unpack_frame_info(&hs_rx_buf) {
+                                                                            tx_max = rx_maxseq;
+                                                                        }
+                                                                    } else {
+                                                                        thread::sleep(Duration::from_millis(5));
+                                                                    }
+                                                                }
+
+                                                                let credits = tx_max.wrapping_sub(tx_seq) as i8;
                                                                 let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg4);
+                                                                log::info!(
+                                                                    "bwfmd: WPA2: tx msg 4/4: len={}, seq={}, max_seq={}, credits={}",
+                                                                    frame.len(),
+                                                                    tx_seq,
+                                                                    tx_max,
+                                                                    credits
+                                                                );
                                                                 tx_seq = tx_seq.wrapping_add(1);
-                                                                if let Ok(()) = sdhci.cmd53_write(2, cc_core.base, false, &frame) {
-                                                                    log::info!("bwfmd: WPA2: sent msg 4/4");
+                                                                match sdhci.cmd53_write(2, cc_core.base, false, &frame) {
+                                                                    Ok(()) => {
+                                                                        log::info!("bwfmd: WPA2: sent msg 4/4: status=ok");
+                                                                    }
+                                                                    Err(e) => {
+                                                                        log::warn!("bwfmd: WPA2: sent msg 4/4 failed: {e:?}");
+                                                                    }
                                                                 }
 
                                                                 // Install pairwise key

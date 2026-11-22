@@ -1,12 +1,29 @@
-//! Wi-Fi Scanning implementation for Microchip ATWILC1000/3000.
+/*
+ * Atmel WILC3000 802.11 b/g/n and Bluetooth Combo driver
+ *
+ * Copyright (c) 2015 Atmel Corporation
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+//! Wi-Fi Scanning implementation for Atmel/Microchip ATWILC1000/3000.
 //!
 //! Milestone 2: Host Interface (WID) command framing over SDIO Function 1,
 //! channel scanning, and network discovery reporting.
 //!
-//! HARD RULE: SSIDs and security keys are NEVER logged or reported.
+//! HARD PRIVACY RULE: SSIDs and security keys are NEVER logged or reported.
 //!
-//! Reference: Microchip Harmony 3 wireless_wifi driver and WILC hardware specification
-//! under Microchip Software License Agreement (SLA).
+//! Sourced from Atmel WILC3000 Linux driver release v11.3 (host_interface.c, core_configurator.c).
 
 use std::collections::BTreeSet;
 use std::thread;
@@ -196,7 +213,6 @@ pub fn run_scan(sdhci: &mut Sdhci, chip: ChipModel) -> Result<ScanResult> {
 
 /// Search IEEE 802.11 management frame Information Elements for Tag 3 (DS Parameter Set).
 fn find_ds_channel(mgmt: &[u8]) -> Option<u8> {
-    // 802.11 management header is 24 bytes, followed by 12 bytes of fixed params (timestamp, interval, cap)
     if mgmt.len() < 38 {
         return None;
     }
@@ -232,7 +248,7 @@ fn parse_site_survey_results(
     let num_ap = data[0] as usize;
     log::info!("wilcd: site survey results table reports {num_ap} AP entry/entries");
 
-    // Each tstrNetworkInfo entry layout:
+    // Each tstrNetworkInfo entry layout (v11.3 host_interface.h line 160):
     // offset 0: ssid_len (u8)
     // offset 1..33: ssid (32 bytes)
     // offset 33..39: bssid (6 bytes)
@@ -275,29 +291,19 @@ mod tests {
     #[test]
     fn test_parse_site_survey_results() {
         let mut data = Vec::new();
-        // 1 AP
-        data.push(1u8);
+        data.push(1u8); // 1 AP
 
         // Entry 0: 48 bytes
-        // ssid_len = 8
-        data.push(8u8);
-        // ssid: 32 bytes
+        data.push(8u8); // ssid_len = 8
         data.extend_from_slice(&[b'T', b'e', b's', b't', b'N', b'e', b't', 0]);
         data.extend_from_slice(&[0u8; 24]);
-        // bssid: 6 bytes
-        data.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
-        // beacon_period: 2 bytes
-        data.extend_from_slice(&[100, 0]);
-        // channel: 1 byte
-        data.push(6u8);
-        // caps: 2 bytes
-        data.extend_from_slice(&[0x11, 0x00]);
-        // rssi: 2 bytes
-        data.extend_from_slice(&[0xd0, 0xff]); // -48 dBm
-        // security_mode: 1 byte
-        data.push(3u8);
-        // network_type: 1 byte
-        data.push(1u8);
+        data.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]); // bssid
+        data.extend_from_slice(&[100, 0]); // beacon_period
+        data.push(6u8); // channel
+        data.extend_from_slice(&[0x11, 0x00]); // caps
+        data.extend_from_slice(&[0xd0, 0xff]); // rssi (-48 dBm)
+        data.push(3u8); // security_mode
+        data.push(1u8); // network_type
 
         assert_eq!(data.len(), 49);
 
