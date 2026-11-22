@@ -11,7 +11,6 @@ use redox_scheme::Socket;
 
 use crate::scheme::Smolnetd;
 
-mod buffer_pool;
 mod error;
 mod link;
 mod logger;
@@ -127,7 +126,7 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
         .chain(event_queue.iter().map(|r| r.map(|e| e.user_data)))
     {
         let ev = event_res.map_err(|e| anyhow!("event result is error: {:?}", e))?;
-        match ev {
+        let _ = match ev {
             EventSource::Network => smolnetd.on_network_scheme_event(),
             EventSource::Time => smolnetd.on_time_event(),
             EventSource::IpScheme => smolnetd.on_ip_scheme_event(),

@@ -58,6 +58,27 @@ pub fn set_stage(stage: &'static str) {
     }
 }
 
+static DUMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DUMP_REASONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Ask the IRQ reactor to dump controller and waiter state (it owns the
+/// waiter list). Called by the watchdog when a request is stuck.
+pub fn request_dump(reason: String) {
+    DUMP_REASONS.lock().unwrap().push(reason);
+    DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Reactor side: returns the pending reasons if a dump was requested since
+/// `last_seen` (one atomic load when idle).
+pub fn take_dump_requests(last_seen: &mut u64) -> Option<Vec<String>> {
+    let seq = DUMP_SEQ.load(std::sync::atomic::Ordering::Acquire);
+    if seq == *last_seen {
+        return None;
+    }
+    *last_seen = seq;
+    Some(std::mem::take(&mut *DUMP_REASONS.lock().unwrap()))
+}
+
 /// Registers the current request; removed when dropped.
 pub struct Track(u64);
 
@@ -69,6 +90,14 @@ impl Track {
             Entry { ctl: None, what, stage: "start", start: Instant::now(), reported: false },
         );
         Track(key)
+    }
+    /// Append what the request is about (e.g. "attach port 1.1").
+    pub fn label(&self, label: String) {
+        if let Some(e) = table().lock().unwrap().get_mut(&self.0) {
+            e.what.push_str(" [");
+            e.what.push_str(&label);
+            e.what.push(']');
+        }
     }
     pub fn stage(&self, stage: &'static str) {
         if let Some(e) = table().lock().unwrap().get_mut(&self.0) {
@@ -100,12 +129,16 @@ pub fn start_monitor() {
             let mut t = table().lock().unwrap();
             let busy = t.len();
             for e in t.values_mut() {
-                if !e.reported && e.stage != EXPECTED_WAIT && e.start.elapsed() > Duration::from_secs(5) {
+                if !e.reported && e.stage != EXPECTED_WAIT && e.start.elapsed() > Duration::from_secs(3) {
                     e.reported = true;
                     log::warn!(
                         "request stuck {:?}: {} (stage {}); {} requests in flight",
                         e.start.elapsed(), e.what, e.stage, busy
                     );
+                    crate::req_track::request_dump(format!(
+                        "{} (stage {}, waited {:?})",
+                        e.what, e.stage, e.start.elapsed()
+                    ));
                     if let (Some((slot, first, last)), Some(dump)) = (e.ctl, DUMP.get()) {
                         log::warn!(
                             "  waiting for TD {:#x}..{:#x} on slot {}: {}",

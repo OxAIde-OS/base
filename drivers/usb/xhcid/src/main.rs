@@ -46,6 +46,7 @@ pub mod driver_interface;
 mod executor;
 mod req_track;
 mod spawner;
+mod stats;
 mod intel_quirks;
 mod usb;
 mod xhci;
@@ -114,6 +115,20 @@ fn daemon_with_context_size<const N: usize>(
 
     log::info!("XHCI {}", pci_config.func.display());
 
+    run::<N>(daemon, name, address, irq_file, interrupt_method, Some(pcid_handle))
+}
+
+/// Everything after the controller's registers are mapped and its
+/// interrupt is known; kept separate from PCI setup (the arm64 branch also starts
+/// devicetree controllers through it).
+fn run<const N: usize>(
+    daemon: daemon::Daemon,
+    name: String,
+    address: usize,
+    irq_file: Option<InterruptVector>,
+    interrupt_method: InterruptMethod,
+    pcid_handle: Option<PciFunctionHandle>,
+) -> ! {
     // While still single-threaded (see spawner.rs).
     spawner::init();
     let scheme_name = format!("usb.{}", name);
