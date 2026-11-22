@@ -119,68 +119,68 @@ fn parse_options(raw_options: &[u8], verbose: bool) -> DhcpOptions {
             0 => (),
             255 => break,
             _ => {
-                if let Some(len) = options.next() {
+                if let Some(len) = options.next()
+                    && *len as usize <= options.as_slice().len()
+                {
                     let len = *len as usize;
-                    if len <= options.as_slice().len() {
-                        let data = &options.as_slice()[..len];
-                        for _ in 0..len {
-                            options.next();
+                    let data = &options.as_slice()[..len];
+                    for _ in 0..len {
+                        options.next();
+                    }
+                    match *option {
+                        1 => {
+                            if verbose {
+                                println!("DHCP: Subnet Mask: {data:?}");
+                            }
+                            if data.len() == 4 && parsed.subnet.is_none() {
+                                parsed.subnet = Some([data[0], data[1], data[2], data[3]]);
+                            }
                         }
-                        match *option {
-                            1 => {
-                                if verbose {
-                                    println!("DHCP: Subnet Mask: {data:?}");
-                                }
-                                if data.len() == 4 && parsed.subnet.is_none() {
-                                    parsed.subnet = Some([data[0], data[1], data[2], data[3]]);
-                                }
+                        3 => {
+                            if verbose {
+                                println!("DHCP: Router: {data:?}");
                             }
-                            3 => {
-                                if verbose {
-                                    println!("DHCP: Router: {data:?}");
-                                }
-                                if data.len() >= 4 && parsed.router.is_none() {
-                                    parsed.router = Some([data[0], data[1], data[2], data[3]]);
-                                }
+                            if data.len() >= 4 && parsed.router.is_none() {
+                                parsed.router = Some([data[0], data[1], data[2], data[3]]);
                             }
-                            6 => {
-                                if verbose {
-                                    println!("DHCP: Domain Name Server: {data:?}");
-                                }
-                                if data.len() >= 4 && parsed.dns.is_none() {
-                                    parsed.dns = Some([data[0], data[1], data[2], data[3]]);
-                                }
+                        }
+                        6 => {
+                            if verbose {
+                                println!("DHCP: Domain Name Server: {data:?}");
                             }
-                            51 => {
-                                if verbose {
-                                    println!("DHCP: Lease Time: {data:?}");
-                                }
-                                if data.len() == 4 && parsed.lease_time.is_none() {
-                                    parsed.lease_time = Some(u32::from_be_bytes([
-                                        data[0], data[1], data[2], data[3],
-                                    ]));
-                                }
+                            if data.len() >= 4 && parsed.dns.is_none() {
+                                parsed.dns = Some([data[0], data[1], data[2], data[3]]);
                             }
-                            53 => {
-                                if verbose {
-                                    println!("DHCP: Message Type: {data:?}");
-                                }
-                                if data.len() == 1 {
-                                    parsed.msg_type = Some(data[0]);
-                                }
+                        }
+                        51 => {
+                            if verbose {
+                                println!("DHCP: Lease Time: {data:?}");
                             }
-                            54 => {
-                                if verbose {
-                                    println!("DHCP: Server ID: {data:?}");
-                                }
-                                if data.len() == 4 && parsed.server_id.is_none() {
-                                    parsed.server_id = Some([data[0], data[1], data[2], data[3]]);
-                                }
+                            if data.len() == 4 && parsed.lease_time.is_none() {
+                                parsed.lease_time = Some(u32::from_be_bytes([
+                                    data[0], data[1], data[2], data[3],
+                                ]));
                             }
-                            _ => {
-                                if verbose {
-                                    println!("DHCP: {option}: {data:?}");
-                                }
+                        }
+                        53 => {
+                            if verbose {
+                                println!("DHCP: Message Type: {data:?}");
+                            }
+                            if data.len() == 1 {
+                                parsed.msg_type = Some(data[0]);
+                            }
+                        }
+                        54 => {
+                            if verbose {
+                                println!("DHCP: Server ID: {data:?}");
+                            }
+                            if data.len() == 4 && parsed.server_id.is_none() {
+                                parsed.server_id = Some([data[0], data[1], data[2], data[3]]);
+                            }
+                        }
+                        _ => {
+                            if verbose {
+                                println!("DHCP: {option}: {data:?}");
                             }
                         }
                     }
@@ -530,10 +530,10 @@ fn dhcp(iface: &str, verbose: bool) -> Result<Lease, String> {
         .unwrap_or(3600);
 
     let mask_len = if let Some(subnet) = subnet_option {
-        let mut subnet: u32 = (subnet[0] as u32) << 24
-            | (subnet[1] as u32) << 16
-            | (subnet[2] as u32) << 8
-            | subnet[3] as u32;
+        let mut subnet: u32 = u32::from(subnet[0]) << 24
+            | u32::from(subnet[1]) << 16
+            | u32::from(subnet[2]) << 8
+            | u32::from(subnet[3]);
         subnet = !subnet;
         subnet.leading_zeros()
     } else {

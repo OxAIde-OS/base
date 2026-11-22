@@ -1114,8 +1114,8 @@ impl IntelHDA {
         if mute {
             payload |= 1 << 7;
         }
-        payload |= ((index as u16) & 0x0F) << 8;
-        payload |= (gain as u16) & 0x7F;
+        payload |= (u16::from(index) & 0x0F) << 8;
+        payload |= u16::from(gain) & 0x7F;
 
         // One write per channel: the SP3's ALC288 ignored a combined
         // left+right write on its headphone pin (0x21), whose output then

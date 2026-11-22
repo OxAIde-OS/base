@@ -7,7 +7,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-hashbrown = { version = "0.15", default-features = false, features = [
+hashbrown = { version = "0.17", default-features = false, features = [
     "inline-more",
     "default-hasher",
 ] }
@@ -18,7 +18,7 @@ plain = "0.2"
 redox-initfs = { path = "../initfs", default-features = false }
 redox_syscall = "0.9.5"
 redox-scheme = { version = "0.12.0", default-features = false }
-redox-path = "0.4.0"
+redox-path = "0.4.1"
 slab = { version = "0.4.9", default-features = false }
 arrayvec = { version = "0.7.6", default-features = false }
 
@@ -39,5 +39,4 @@ panic = "abort"
 opt-level = "s"
 
 [patch.crates-io]
-redox_syscall = { git = "https://gitlab.redox-os.org/redox-os/kernel/" }
 #redox_syscall = { path = "../../../kernel/source/syscall" }

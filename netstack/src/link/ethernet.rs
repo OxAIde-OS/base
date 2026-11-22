@@ -129,6 +129,7 @@ impl EthernetLink {
             return;
         };
 
+        #[expect(clippy::single_match, reason = "non-exhaustive enum")]
         match repr {
             ArpRepr::EthernetIpv4 {
                 operation,
@@ -354,11 +355,9 @@ impl LinkDevice for EthernetLink {
     }
 
     fn recv(&mut self, now: Instant) -> Option<&[u8]> {
-        let Some(hardware_address) = self.hardware_address else {
-            return None;
-        };
+        let hardware_address = self.hardware_address?;
 
-        let mut input_buffer = std::mem::replace(&mut self.input_buffer, Vec::new());
+        let mut input_buffer = std::mem::take(&mut self.input_buffer);
         loop {
             if let Err(e) = self.network_file.read(&mut input_buffer) {
                 if e.kind() != ErrorKind::WouldBlock {
