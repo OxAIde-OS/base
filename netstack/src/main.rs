@@ -28,6 +28,24 @@ const ADAPTER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 /// When only Wi-Fi is up, give a wired adapter this long to appear first.
 const WIRED_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// `/etc/net/adapter_wait`: seconds to wait for an adapter, replacing
+/// ADAPTER_WAIT (e.g. a board with no network driver doesn't need 45 s).
+/// Absent or invalid: the default, silently. Logged at warn level (netstack's
+/// console filter) only when it differs from the default.
+fn adapter_wait() -> std::time::Duration {
+    let configured = std::fs::read_to_string("/etc/net/adapter_wait")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs);
+    match configured {
+        Some(wait) if wait != ADAPTER_WAIT => {
+            warn!("adapter wait is {} s (/etc/net/adapter_wait)", wait.as_secs());
+            wait
+        }
+        _ => ADAPTER_WAIT,
+    }
+}
+
 fn is_wireless(scheme: &str) -> bool {
     scheme.starts_with("network.wlan")
 }
@@ -35,6 +53,8 @@ fn is_wireless(scheme: &str) -> bool {
 /// Prefer a wired adapter; fall back to Wi-Fi (`network.wlan*`) when no
 /// wired adapter has shown up within `WIRED_GRACE`.
 fn get_network_adapter() -> Result<String> {
+    let adapter_wait = adapter_wait();
+    let wired_grace = std::cmp::min(WIRED_GRACE, adapter_wait);
     let start = std::time::Instant::now();
     loop {
         let adapters = list_network_adapters().unwrap_or_default();
@@ -45,12 +65,12 @@ fn get_network_adapter() -> Result<String> {
             return Ok(wired.clone());
         }
         if let Some(wireless) = adapters.first() {
-            if start.elapsed() >= WIRED_GRACE {
+            if start.elapsed() >= wired_grace {
                 info!("No wired network adapter; using {wireless}");
                 return Ok(wireless.clone());
             }
         }
-        if start.elapsed() >= ADAPTER_WAIT {
+        if start.elapsed() >= adapter_wait {
             bail!("no network adapter found");
         }
         std::thread::sleep(ADAPTER_POLL);
