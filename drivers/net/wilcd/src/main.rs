@@ -2,6 +2,8 @@
 //!
 //! Milestone 1: SDIO bring-up, chip ID identification, firmware download, and execution.
 
+#![allow(dead_code)]
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -261,32 +263,19 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         stats.elapsed
     );
 
-    // 6. Start firmware execution and verify it runs
-    if let Err(err) = fw::start_firmware(&mut sdhci, chip, Duration::from_secs(5)) {
+    // 6. Start firmware execution, verify SRAM readback, and poll for boot transition
+    if let Err(err) = fw::start_firmware(&mut sdhci, chip, &fw_bytes, Duration::from_millis(2000)) {
         log::error!("wilcd: firmware startup failed: {err}");
         process::exit(1);
     }
 
     log::info!(
-        "wilcd: M1 complete: {} firmware running successfully",
+        "wilcd: M1 complete: {} firmware running successfully (M1 rev11: M2 disabled per test plan)",
         chip.name()
     );
 
-    // 7. Milestone 2: Execute Wi-Fi channel scan and log discovered networks
-    match scan::run_scan(&mut sdhci, chip) {
-        Ok(res) => {
-            log::info!(
-                "wilcd: M2 complete: scan successful: discovered {} network(s) across {} channel(s)",
-                res.network_count,
-                res.channels.len()
-            );
-        }
-        Err(err) => {
-            log::error!("wilcd: M2 FAILED: scan sequence failed: {err}");
-        }
-    }
-
-    // Loop waiting for events / subsequent milestone functionality
+    // Milestone 2 Wi-Fi scan is disabled in Rev 11 (strict Milestone 1 focus)
+    log::info!("wilcd: M1 rev11 verification complete; driver entering idle sleep loop");
     loop {
         thread::park();
     }

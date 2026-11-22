@@ -22,6 +22,14 @@ pub const WILC_CORTUS_BOOT_FROM_IRAM: u32 = 0x71;
 pub const WILC3000_BOOTROM_STATUS: u32 = 0x0002_07AC;
 pub const WILC_GP_REG_0: u32 = 0x0000_149C;
 
+// ATWILC3000 Bluetooth Cortus Subsystem & Reset Registers
+// Source: Microchip DS70005353C Section 10.1.2 Table 10-2 (Steps 10, 11, 14)
+pub const WILC3000_BT_RESET_MUX_SEL: u32 = 0x003B_0090;
+pub const WILC3000_BT_RESET_MUX_SEL_BIT: u32 = 1 << 0;
+
+pub const WILC3000_BT_RESET_REG: u32 = 0x003B_0400;
+pub const WILC3000_BT_RESET_BIT: u32 = 1 << 2;
+
 #[allow(dead_code)]
 pub const WILC_PIN_MUX_0: u32 = 0x0000_1408;
 

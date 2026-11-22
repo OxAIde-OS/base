@@ -24,13 +24,29 @@ pub const BWFM_C_GET_VERSION: u32 = 1;
 pub const BWFM_C_UP: u32 = 2;
 pub const BWFM_C_DOWN: u32 = 3;
 pub const BWFM_C_SET_INFRA: u32 = 20;
+pub const BWFM_C_SET_AUTH: u32 = 21;
+pub const BWFM_C_SET_SSID: u32 = 26;
 pub const BWFM_C_SET_PM: u32 = 86;
 pub const BWFM_C_SET_AP: u32 = 118;
+pub const BWFM_C_SET_WSEC: u32 = 134;
+pub const BWFM_C_SET_WPA_AUTH: u32 = 165;
 pub const BWFM_C_SET_SCAN_CHANNEL_TIME: u32 = 185;
 pub const BWFM_C_SET_SCAN_UNASSOC_TIME: u32 = 187;
 pub const BWFM_C_SET_SCAN_PASSIVE_TIME: u32 = 258;
 pub const BWFM_C_GET_VAR: u32 = 262;
 pub const BWFM_C_SET_VAR: u32 = 263;
+pub const BWFM_C_SET_WSEC_PMK: u32 = 268;
+
+// Security and authentication modes
+pub const BWFM_AUTH_OPEN: u32 = 0;
+pub const BWFM_WSEC_NONE: u32 = 0;
+pub const BWFM_WSEC_WEP: u32 = 1;
+pub const BWFM_WSEC_TKIP: u32 = 2;
+pub const BWFM_WSEC_AES: u32 = 4;
+pub const BWFM_WPA_AUTH_DISABLED: u32 = 0;
+pub const BWFM_WPA_AUTH_PSK: u32 = 0x0004;
+pub const BWFM_WPA2_AUTH_PSK: u32 = 0x0080;
+pub const BWFM_WSEC_PASSPHRASE: u16 = 1;
 
 pub const BWFM_BCDC_DCMD_ERROR: u32 = 0x0001;
 pub const BWFM_BCDC_DCMD_SET: u32 = 0x0002;
@@ -43,10 +59,16 @@ pub const BWFM_DLOAD_TYPE_CLM: u16 = 2;
 pub const BWFM_DLOAD_MAX_LEN: usize = 1400;
 
 // Event codes ported from OpenBSD sys/dev/ic/bwfmreg.h enum bwfm_fweh_event_code
+pub const BWFM_E_SET_SSID: u32 = 0;
+pub const BWFM_E_JOIN: u32 = 1;
 pub const BWFM_E_AUTH: u32 = 3;
+pub const BWFM_E_AUTH_IND: u32 = 4;
 pub const BWFM_E_DEAUTH: u32 = 5;
+pub const BWFM_E_DEAUTH_IND: u32 = 6;
 pub const BWFM_E_ASSOC: u32 = 7;
+pub const BWFM_E_ASSOC_IND: u32 = 8;
 pub const BWFM_E_DISASSOC: u32 = 11;
+pub const BWFM_E_DISASSOC_IND: u32 = 12;
 pub const BWFM_E_LINK: u32 = 16;
 pub const BWFM_E_EAPOL_MSG: u32 = 25;
 pub const BWFM_E_IF: u32 = 54;
@@ -341,6 +363,150 @@ impl BwfmEscanParamsV2 {
     }
 }
 
+/// Broadcom WPA Pre-Shared Key structure (68 bytes).
+/// Ported from wsec_pmk_t in wlioctl.h.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+pub struct BwfmWsecPmk {
+    pub key_len: u16,
+    pub flags: u16,
+    pub key: [u8; 64],
+}
+
+impl BwfmWsecPmk {
+    pub fn new(psk: &str) -> Result<Self, &'static str> {
+        let bytes = psk.as_bytes();
+        if bytes.len() < 8 || bytes.len() > 63 {
+            return Err("WPA PSK passphrase must be between 8 and 63 ASCII characters");
+        }
+        let mut key = [0u8; 64];
+        key[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            key_len: (bytes.len() as u16).to_le(),
+            flags: BWFM_WSEC_PASSPHRASE.to_le(),
+            key,
+        })
+    }
+
+    pub fn to_bytes(&self) -> [u8; 68] {
+        let mut buf = [0u8; 68];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self as *const Self as *const u8,
+                buf.as_mut_ptr(),
+                68,
+            );
+        }
+        buf
+    }
+}
+
+/// Broadcom SSID configuration structure (36 bytes).
+/// Ported from wlc_ssid_t in wlioctl.h.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+pub struct BwfmSsid {
+    pub len: u32,
+    pub ssid: [u8; 32],
+}
+
+impl BwfmSsid {
+    pub fn new(ssid: &str) -> Result<Self, &'static str> {
+        let bytes = ssid.as_bytes();
+        if bytes.is_empty() || bytes.len() > 32 {
+            return Err("SSID must be between 1 and 32 bytes");
+        }
+        let mut arr = [0u8; 32];
+        arr[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            len: (bytes.len() as u32).to_le(),
+            ssid: arr,
+        })
+    }
+
+    pub fn to_bytes(&self) -> [u8; 36] {
+        let mut buf = [0u8; 36];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self as *const Self as *const u8,
+                buf.as_mut_ptr(),
+                36,
+            );
+        }
+        buf
+    }
+}
+
+/// Broadcom 12-byte regulatory country code structure.
+/// Ported from OpenBSD struct bwfm_country in bwfm.c.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+pub struct BwfmCountry {
+    pub ccode0: [u8; 4],
+    pub rev: i32,
+    pub ccode1: [u8; 4],
+}
+
+impl BwfmCountry {
+    pub fn new(country: &str, rev: i32) -> Self {
+        let mut c0 = [0u8; 4];
+        let mut c1 = [0u8; 4];
+        let bytes = country.as_bytes();
+        let copy_len = bytes.len().min(3);
+        c0[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        c1[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        Self {
+            ccode0: c0,
+            rev: rev.to_le(),
+            ccode1: c1,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 12] {
+        let mut buf = [0u8; 12];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self as *const Self as *const u8,
+                buf.as_mut_ptr(),
+                12,
+            );
+        }
+        buf
+    }
+}
+
+/// Parse /etc/net/wifi.toml configuration format:
+/// ssid = "..."
+/// psk = "..."
+pub fn parse_wifi_config(content: &str) -> Result<(String, String), &'static str> {
+    let mut ssid = None;
+    let mut psk = None;
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim().trim_matches('"').trim_matches('\'');
+            if key == "ssid" {
+                ssid = Some(val.to_string());
+            } else if key == "psk" {
+                psk = Some(val.to_string());
+            }
+        }
+    }
+
+    match (ssid, psk) {
+        (Some(s), Some(p)) if !s.is_empty() => Ok((s, p)),
+        (None, _) => Err("missing 'ssid' in wifi.toml"),
+        (_, None) => Err("missing 'psk' in wifi.toml"),
+        _ => Err("empty 'ssid' in wifi.toml"),
+    }
+}
+
 /// Convert Broadcom chanspec to primary 20 MHz channel number.
 /// Ported from OpenBSD bwfm_spec2chan / bwfm_spec2chan_d11ac / bwfm_spec2chan_d11n.
 pub fn chanspec_to_channel(chanspec: u16) -> u8 {
@@ -586,5 +752,39 @@ mod tests {
 
         let channels = parse_escan_channels(body).expect("parse escan channels");
         assert_eq!(channels, vec![6, 36]);
+    }
+
+    #[test]
+    fn test_wsec_pmk_and_ssid_structs() {
+        let pmk = BwfmWsecPmk::new("SecretKey123").expect("pmk new");
+        let pmk_bytes = pmk.to_bytes();
+        assert_eq!(pmk_bytes.len(), 68);
+        assert_eq!(u16::from_le(pmk.key_len), 12);
+        assert_eq!(u16::from_le(pmk.flags), BWFM_WSEC_PASSPHRASE);
+        assert_eq!(&pmk.key[..12], b"SecretKey123");
+
+        let ssid = BwfmSsid::new("RedoxWifi").expect("ssid new");
+        let ssid_bytes = ssid.to_bytes();
+        assert_eq!(ssid_bytes.len(), 36);
+        assert_eq!(u32::from_le(ssid.len), 9);
+        assert_eq!(&ssid.ssid[..9], b"RedoxWifi");
+
+        let country = BwfmCountry::new("US", 0);
+        let country_bytes = country.to_bytes();
+        assert_eq!(country_bytes.len(), 12);
+        assert_eq!(&country.ccode0[..2], b"US");
+        assert_eq!(&country.ccode1[..2], b"US");
+    }
+
+    #[test]
+    fn test_parse_wifi_config() {
+        let sample = r#"
+# Sample wifi config
+ssid = "TestSSID"
+psk = "SuperSecretPassword"
+"#;
+        let (s, p) = parse_wifi_config(sample).expect("parse config");
+        assert_eq!(s, "TestSSID");
+        assert_eq!(p, "SuperSecretPassword");
     }
 }

@@ -19,9 +19,7 @@
 //! Ported from OpenBSD sys/dev/ic/if_bwfm_sdio.c.
 
 pub const SDPCM_CHANNEL_CONTROL: u8 = 0;
-#[allow(dead_code)]
 pub const SDPCM_CHANNEL_EVENT: u8 = 1;
-#[allow(dead_code)]
 pub const SDPCM_CHANNEL_DATA: u8 = 2;
 #[allow(dead_code)]
 pub const SDPCM_CHANNEL_GLOM: u8 = 3;
@@ -76,20 +74,25 @@ pub struct SdpcmSwHeader {
 }
 
 impl SdpcmSwHeader {
-    pub fn new_control(seq: u8) -> Self {
+    pub fn new(seq: u8, channel: u8) -> Self {
         Self {
             seqnr: seq,
-            chanflag: SDPCM_CHANNEL_CONTROL,
+            chanflag: channel & SDPCM_CHANNEL_MASK,
             nextlen: 0,
             dataoff: SDPCM_HDR_LEN as u8,
             maxseqnr: 0,
             reserved: [0; 3],
         }
     }
+
+    #[allow(dead_code)]
+    pub fn new_control(seq: u8) -> Self {
+        Self::new(seq, SDPCM_CHANNEL_CONTROL)
+    }
 }
 
-/// Pack a control frame with SDPCM headers into a padded buffer ready for transfer.
-pub fn pack_control_frame(seq: u8, payload: &[u8]) -> Vec<u8> {
+/// Pack an arbitrary SDPCM frame with HW and SW headers into a padded buffer ready for transfer.
+pub fn pack_frame(seq: u8, channel: u8, payload: &[u8]) -> Vec<u8> {
     let unpadded_len = SDPCM_HDR_LEN + payload.len();
     let roundto = if unpadded_len > 512 && (unpadded_len % 512) != 0 {
         512
@@ -106,7 +109,7 @@ pub fn pack_control_frame(seq: u8, payload: &[u8]) -> Vec<u8> {
     buf[2..4].copy_from_slice(&hw.cksum.to_ne_bytes());
 
     // Software header
-    let sw = SdpcmSwHeader::new_control(seq);
+    let sw = SdpcmSwHeader::new(seq, channel);
     buf[4] = sw.seqnr;
     buf[5] = sw.chanflag;
     buf[6] = sw.nextlen;
@@ -119,8 +122,40 @@ pub fn pack_control_frame(seq: u8, payload: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// Unpack an incoming SDPCM frame, verifying checksum and extracting channel and payload.
-pub fn unpack_frame(buf: &[u8]) -> Result<(u8, u8, Vec<u8>), &'static str> {
+/// Pack a control frame with SDPCM headers into a padded buffer ready for transfer.
+pub fn pack_control_frame(seq: u8, payload: &[u8]) -> Vec<u8> {
+    pack_frame(seq, SDPCM_CHANNEL_CONTROL, payload)
+}
+
+/// Pack a network data frame on channel 2 with BDC header into an SDPCM buffer.
+pub fn pack_data_frame(seq: u8, ifidx: u8, ethernet_frame: &[u8]) -> Vec<u8> {
+    // BDC header (4 bytes):
+    // Byte 0: flags = (2 << 4) = 0x20 (BDC proto ver 2)
+    // Byte 1: priority = 0
+    // Byte 2: flags2 = ifidx (interface index, 0 for primary)
+    // Byte 3: data_offset = 0 (data immediately follows BDC header)
+    let bdc_hdr = [0x20u8, 0x00u8, ifidx, 0x00u8];
+    let mut payload = Vec::with_capacity(4 + ethernet_frame.len());
+    payload.extend_from_slice(&bdc_hdr);
+    payload.extend_from_slice(ethernet_frame);
+    pack_frame(seq, SDPCM_CHANNEL_DATA, &payload)
+}
+
+/// Unpack an incoming SDPCM data payload, stripping the BDC header and returning the raw Ethernet frame.
+pub fn unpack_data_payload(payload: &[u8]) -> Result<&[u8], &'static str> {
+    if payload.len() < 4 {
+        return Err("payload too short for BDC header");
+    }
+    let data_offset = payload[3] as usize;
+    let bdc_len = 4 + (data_offset << 2);
+    if payload.len() < bdc_len {
+        return Err("payload shorter than BDC offset");
+    }
+    Ok(&payload[bdc_len..])
+}
+
+/// Unpack an incoming SDPCM frame, returning (channel, seqnr, maxseqnr, payload).
+pub fn unpack_frame_info(buf: &[u8]) -> Result<(u8, u8, u8, Vec<u8>), &'static str> {
     if buf.len() < SDPCM_HDR_LEN {
         return Err("buffer too short for SDPCM header");
     }
@@ -140,13 +175,21 @@ pub fn unpack_frame(buf: &[u8]) -> Result<(u8, u8, Vec<u8>), &'static str> {
     let seqnr = buf[4];
     let chanflag = buf[5] & SDPCM_CHANNEL_MASK;
     let dataoff = buf[7] as usize;
+    let maxseqnr = buf[8];
 
     if dataoff < SDPCM_HDR_LEN || dataoff > flen {
         return Err("invalid data offset in SDPCM software header");
     }
 
     let payload = buf[dataoff..flen].to_vec();
-    Ok((chanflag, seqnr, payload))
+    Ok((chanflag, seqnr, maxseqnr, payload))
+}
+
+/// Unpack an incoming SDPCM frame, verifying checksum and extracting channel and payload.
+#[allow(dead_code)]
+pub fn unpack_frame(buf: &[u8]) -> Result<(u8, u8, Vec<u8>), &'static str> {
+    let (chan, seq, _maxseq, payload) = unpack_frame_info(buf)?;
+    Ok((chan, seq, payload))
 }
 
 #[cfg(test)]
@@ -162,10 +205,24 @@ mod tests {
         assert_eq!(unpadded_len, 12 + 14); // 26 bytes
         assert_eq!(frame.len(), 28); // 4-byte aligned
 
-        let (chan, seq, rx_payload) = unpack_frame(&frame).expect("unpack");
+        let (chan, seq, maxseq, rx_payload) = unpack_frame_info(&frame).expect("unpack");
         assert_eq!(chan, SDPCM_CHANNEL_CONTROL);
         assert_eq!(seq, 1);
+        assert_eq!(maxseq, 0);
         assert_eq!(rx_payload, payload);
+    }
+
+    #[test]
+    fn test_sdpcm_data_frame_and_bdc() {
+        let eth_frame = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x08, 0x00];
+        let frame = pack_data_frame(5, 0, &eth_frame);
+
+        let (chan, seq, _, payload) = unpack_frame_info(&frame).expect("unpack");
+        assert_eq!(chan, SDPCM_CHANNEL_DATA);
+        assert_eq!(seq, 5);
+
+        let stripped_eth = unpack_data_payload(&payload).expect("unpack bdc");
+        assert_eq!(stripped_eth, &eth_frame[..]);
     }
 
     #[test]

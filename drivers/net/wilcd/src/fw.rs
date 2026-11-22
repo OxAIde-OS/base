@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use sdhcid::sdhci::Sdhci;
 use syscall::{Error, Result, EIO, EINVAL, ETIMEDOUT};
 
-use crate::regs::{self, *};
+use crate::regs::*;
 
 pub struct FirmwareSection<'a> {
     pub addr: u32,
@@ -58,28 +58,50 @@ pub fn parse_firmware(buf: &[u8]) -> Result<Vec<FirmwareSection<'_>>> {
 }
 
 /// Initialize Cortus processor boot registers and reset multiplexer.
-/// Reference: Microchip Harmony 3 wireless_wifi (wilc_wlan.c `init_chip`)
+/// Reference: Microchip ATWILC1000/ATWILC3000 Baremetal Software Design Guide (DS70005353C)
+/// Section 10.1 Table 10-1 / Table 10-2 and Harmony 3 wireless_wifi (wilc_wlan.c `init_chip`).
 pub fn init_chip(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
-    // 1. Select software Cortus reset multiplexer (0x1118 bit 0 = 1)
+    // Step 2 (Table 10-2): Select software Cortus reset multiplexer (0x1118 bit 0 = 1)
     let mux_val = sdhci.wilc_read_reg(WILC_CORTUS_RESET_MUX_SEL).unwrap_or(0);
     sdhci.wilc_write_reg(WILC_CORTUS_RESET_MUX_SEL, mux_val | WILC_CORTUS_RESET_MUX_SEL_BIT)?;
     let mux_rb = sdhci.wilc_read_reg(WILC_CORTUS_RESET_MUX_SEL).unwrap_or(0);
     log::info!("wilcd: configured Cortus reset mux 0x1118: {mux_val:#010x} -> {mux_rb:#010x}");
 
-    // 2. Set Cortus boot register to boot from IRAM (0xC0000 = 0x71)
+    // Step 3 (Table 10-2): Hold Wi-Fi CPU in reset (clear bit 10 of NMI_GLB_RESET_0 0x1400)
+    let mut glb_reset = sdhci.wilc_read_reg(WILC_GLB_RESET_0).unwrap_or(0);
+    glb_reset &= !GLB_RESET_0_CPU_RESET;
+    sdhci.wilc_write_reg(WILC_GLB_RESET_0, glb_reset)?;
+    let glb_rb = sdhci.wilc_read_reg(WILC_GLB_RESET_0).unwrap_or(0);
+    log::info!("wilcd: Wi-Fi CPU held in reset: 0x1400 = {glb_rb:#010x}");
+
+    // Step 4 (Table 10-2): Set Cortus boot register to boot from IRAM (0xC0000 = 0x71)
     sdhci.wilc_write_reg(WILC_CORTUS_BOOT_REGISTER, WILC_CORTUS_BOOT_FROM_IRAM)?;
     let boot_rb = sdhci.wilc_read_reg(WILC_CORTUS_BOOT_REGISTER).unwrap_or(0);
     log::info!("wilcd: configured Cortus boot reg 0xC0000: {boot_rb:#010x}");
 
-    // 3. Reset NMI_STATE_REG (0x108C = 0) per DS70005353C Table 10-2 Step 5
+    // Step 5 (Table 10-2): Reset NMI_STATE_REG (0x108C = 0)
     let _ = sdhci.wilc_write_reg(WILC_NMI_STATE_REG, 0);
 
-    // 4. For WILC3000, configure secondary boot register and read Boot ROM status
+    // Steps 10-12 (Table 10-2): For WILC3000 dual-core architecture, configure BT CPU
     if chip.is_wilc3000() {
+        // Step 10: Set MUX to enable BT CPU reset from GLOBAL RESET register (0x3B0090 = 1)
+        let _ = sdhci.wilc_write_reg(WILC3000_BT_RESET_MUX_SEL, WILC3000_BT_RESET_MUX_SEL_BIT);
+        let bt_mux_rb = sdhci.wilc_read_reg(WILC3000_BT_RESET_MUX_SEL).unwrap_or(0);
+
+        // Step 11: Disable BT CPU (clear bit 2 in 0x3B0400)
+        let mut bt_reset = sdhci.wilc_read_reg(WILC3000_BT_RESET_REG).unwrap_or(0);
+        bt_reset &= !WILC3000_BT_RESET_BIT;
+        let _ = sdhci.wilc_write_reg(WILC3000_BT_RESET_REG, bt_reset);
+        let bt_reset_rb = sdhci.wilc_read_reg(WILC3000_BT_RESET_REG).unwrap_or(0);
+
+        // Step 12: Disable BT boot ROM (0x4F0000 = 0x71)
         sdhci.wilc_write_reg(WILC3000_CORTUS_BOOT_REGISTER_2, WILC_CORTUS_BOOT_FROM_IRAM)?;
         let boot2_rb = sdhci.wilc_read_reg(WILC3000_CORTUS_BOOT_REGISTER_2).unwrap_or(0);
+
         let bootrom_stat = sdhci.wilc_read_reg(WILC3000_BOOTROM_STATUS).unwrap_or(0);
-        log::info!("wilcd: WILC3000 secondary boot reg 0x4F0000={boot2_rb:#010x}, Boot ROM status 0x207AC={bootrom_stat:#010x}");
+        log::info!(
+            "wilcd: WILC3000 BT subsystem: MUX 0x3B0090={bt_mux_rb:#010x}, RESET 0x3B0400={bt_reset_rb:#010x}, BOOT 0x4F0000={boot2_rb:#010x}, Boot ROM status 0x207AC={bootrom_stat:#010x}"
+        );
     }
 
     Ok(())
@@ -220,18 +242,45 @@ pub fn download_firmware(sdhci: &mut Sdhci, chip: ChipModel, fw_bytes: &[u8]) ->
     })
 }
 
-/// Configure VMM, release CPU reset, and wait for firmware initialization.
-pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> Result<()> {
-    // 1. Configure VMM core for SDIO
+fn dump_words_around_34e58(sdhci: &mut Sdhci, tag: &str) {
+    let addrs: [u32; 11] = [
+        0x0003_4E40, 0x0003_4E44, 0x0003_4E48, 0x0003_4E4C,
+        0x0003_4E50, 0x0003_4E54, 0x0003_4E58, 0x0003_4E5C,
+        0x0003_4E60, 0x0003_4E64, 0x0003_4E68,
+    ];
+    let mut dumps = Vec::with_capacity(addrs.len());
+    for &addr in &addrs {
+        let val = sdhci.wilc_read_reg(addr).unwrap_or(0xDEAD_BEEF);
+        if addr == 0x0003_4E58 {
+            dumps.push(format!("{addr:#010x}={val:#010x} (expected 0x0000cbdc)"));
+        } else {
+            dumps.push(format!("{addr:#010x}={val:#010x}"));
+        }
+    }
+    log::info!("wilcd: {tag} words around 0x34e58: [{}]", dumps.join(", "));
+}
+
+/// Configure VMM, release CPU reset, verify SRAM readback, and poll for firmware initialization.
+/// Reference: Microchip ATWILC1000/ATWILC3000 Baremetal Software Design Guide (DS70005353C)
+/// Section 10.1 Table 10-1 / Table 10-2 and Harmony 3 wireless_wifi (wilc_wlan.c).
+pub fn start_firmware(
+    sdhci: &mut Sdhci,
+    chip: ChipModel,
+    fw_bytes: &[u8],
+    timeout: Duration,
+) -> Result<()> {
+    let sections = parse_firmware(fw_bytes)?;
+
+    // Step 7 (Table 10-2): Configure VMM core for SDIO bus (0x150014 = 0x08)
     sdhci.wilc_write_reg(WILC_VMM_CORE_CFG, VMM_CORE_CFG_SDIO)?;
     log::info!("wilcd: configured VMM core register for SDIO (0x150014 = {VMM_CORE_CFG_SDIO:#010x})");
 
-    // 2. Re-arm Cortus boot registers and reset multiplexer
+    // Re-arm Cortus boot registers and reset multiplexer
     init_chip(sdhci, chip)?;
 
-    // 3. Chip-specific pre-reset configurations (Harmony 3 / Microchip reference):
+    // Chip-specific pre-reset configurations (Harmony 3 / Microchip reference):
     if chip.is_wilc3000() {
-        // Sleep clock source RTC in WILC_GP_REG_1 (0x14A0)
+        // Sleep clock source RTC in WILC_GP_REG_1 (0x14A0 bit 2 = 1)
         sdhci.wilc_write_reg(WILC_GP_REG_1, WILC_HAVE_SLEEP_CLK_SRC_RTC)?;
         log::info!("wilcd: configured WILC_GP_REG_1 (0x14A0) = {WILC_HAVE_SLEEP_CLK_SRC_RTC:#010x}");
 
@@ -242,15 +291,19 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
         let misc_readback = sdhci.wilc_read_reg(WILC_MISC).unwrap_or(0);
         log::info!("wilcd: disabled power sequencer in WILC_MISC (0x1428): {misc_before:#010x} -> {misc_readback:#010x}");
 
-        // Enable chip interrupts in WILC_INTR_ENABLE (0x1A00 bits 27..31)
+        // Step 15 (Table 10-2): Set MUX to enable IRQN pin output (NMI_PIN_MUX_0 0x1408 bit 8)
+        let pin_mux = sdhci.wilc_read_reg(WILC_PIN_MUX_0).unwrap_or(0);
+        let _ = sdhci.wilc_write_reg(WILC_PIN_MUX_0, pin_mux | (1 << 8));
+
+        // Step 16 (Table 10-2): Enable interrupts in WILC_INTR_ENABLE (0x1A00 bit 16 and bits 27..31)
         let intr_before = sdhci.wilc_read_reg(WILC_INTR_ENABLE).unwrap_or(0);
-        let intr_after = intr_before | (0x1F << 27);
+        let intr_after = intr_before | (1 << 16) | (0x1F << 27);
         sdhci.wilc_write_reg(WILC_INTR_ENABLE, intr_after)?;
         let intr_readback = sdhci.wilc_read_reg(WILC_INTR_ENABLE).unwrap_or(0);
         log::info!("wilcd: enabled interrupts in WILC_INTR_ENABLE (0x1A00): {intr_before:#010x} -> {intr_readback:#010x}");
     }
 
-    // 4. Clear stale IRQ flags BEFORE releasing CPU reset
+    // Clear stale IRQ flags BEFORE releasing CPU reset
     let irq_reg = chip.irq_reg();
     let pre_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
     let pre_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
@@ -263,7 +316,64 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
     let _ = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_LO);
     let _ = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_HI);
 
-    // 5. Clean pulse and release CPU reset (clear bit 10, then set bit 10 of WILC_GLB_RESET_0)
+    // Re-assert Boot registers before release
+    let _ = sdhci.wilc_write_reg(WILC_CORTUS_BOOT_REGISTER, WILC_CORTUS_BOOT_FROM_IRAM);
+    if chip.is_wilc3000() {
+        let _ = sdhci.wilc_write_reg(WILC3000_CORTUS_BOOT_REGISTER_2, WILC_CORTUS_BOOT_FROM_IRAM);
+    }
+
+    // PRE-RELEASE VERIFICATION OF BOTH SECTIONS (ABORT ON MISMATCH)
+    // User instruction: "Rev12: verify both sections BEFORE release (abort on mismatch there)"
+    log::info!("wilcd: verifying firmware sections in chip SRAM BEFORE CPU release...");
+    for (i, sec) in sections.iter().enumerate() {
+        let nwords = sec.data.len() / 4;
+        if nwords < 8 {
+            continue;
+        }
+
+        let mid = nwords / 2;
+        let sample_indices: [(usize, &'static str); 12] = [
+            (0, "start[0]"),
+            (1, "start[1]"),
+            (2, "start[2]"),
+            (3, "start[3]"),
+            (mid - 2, "mid[-2]"),
+            (mid - 1, "mid[-1]"),
+            (mid, "mid[0]"),
+            (mid + 1, "mid[+1]"),
+            (nwords - 4, "end[-4]"),
+            (nwords - 3, "end[-3]"),
+            (nwords - 2, "end[-2]"),
+            (nwords - 1, "end[-1]"),
+        ];
+
+        for (w, tag) in sample_indices {
+            let offset = w * 4;
+            let addr = sec.addr + offset as u32;
+            let expected = u32::from_le_bytes(sec.data[offset..offset + 4].try_into().unwrap());
+            let actual = sdhci.wilc_read_reg(addr)?;
+            if actual != expected {
+                log::error!(
+                    "wilcd: PRE-RELEASE VERIFICATION FAILED: section {} at {} (addr {addr:#010x}): expected {expected:#010x}, readback {actual:#010x}",
+                    i + 1,
+                    tag
+                );
+                return Err(Error::new(EIO));
+            }
+        }
+        log::info!(
+            "wilcd: pre-release verification PASSED for section {}/{} (addr {:#010x}, {} bytes): start/mid/end words intact in SRAM",
+            i + 1,
+            sections.len(),
+            sec.addr,
+            sec.data.len()
+        );
+    }
+
+    // Dump words around 0x34e58 BEFORE release
+    dump_words_around_34e58(sdhci, "PRE-RELEASE");
+
+    // Step 8 (Table 10-2): Clean pulse and release Wi-Fi CPU reset (clear bit 10, then set bit 10 of WILC_GLB_RESET_0)
     let mut reset_val = sdhci.wilc_read_reg(WILC_GLB_RESET_0)?;
     reset_val &= !GLB_RESET_0_CPU_RESET;
     sdhci.wilc_write_reg(WILC_GLB_RESET_0, reset_val)?;
@@ -271,16 +381,21 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
 
     reset_val |= GLB_RESET_0_CPU_RESET;
     sdhci.wilc_write_reg(WILC_GLB_RESET_0, reset_val)?;
-    log::info!("wilcd: pulsed and released Wi-Fi CPU reset; starting firmware execution");
+    log::info!("wilcd: pulsed and released Wi-Fi CPU reset (0x1400 bit 10 = 1)");
 
-    // 6. Re-assert Cortus boot registers immediately after release
+    // Step 14 (Table 10-2): Release BT CPU reset (0x3B0400 bit 2 = 1)
+    if chip.is_wilc3000() {
+        let mut bt_reset = sdhci.wilc_read_reg(WILC3000_BT_RESET_REG).unwrap_or(0);
+        bt_reset |= WILC3000_BT_RESET_BIT;
+        let _ = sdhci.wilc_write_reg(WILC3000_BT_RESET_REG, bt_reset);
+        log::info!("wilcd: released BT CPU reset (0x3B0400 bit 2 = 1)");
+    }
+
+    // Re-assert Cortus boot registers immediately after release
     let _ = sdhci.wilc_write_reg(WILC_CORTUS_BOOT_REGISTER, WILC_CORTUS_BOOT_FROM_IRAM);
     if chip.is_wilc3000() {
         let _ = sdhci.wilc_write_reg(WILC3000_CORTUS_BOOT_REGISTER_2, WILC_CORTUS_BOOT_FROM_IRAM);
     }
-
-    // 7. Settle delay: allow the internal CPU to jump from Boot ROM to downloaded firmware and start RTOS
-    thread::sleep(Duration::from_millis(50));
 
     // Verify CPU reset bit and Function 0 wakeup status
     match sdhci.wilc_read_reg(WILC_GLB_RESET_0) {
@@ -301,234 +416,153 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
         }
     }
 
-    // 8. Notify host wakeup
+    // Notify host wakeup
     let notify_reg = chip.host_wakeup_notify_reg();
     let _ = sdhci.wilc_write_reg(notify_reg, 1);
     log::info!("wilcd: host wakeup notified on {notify_reg:#06x}");
 
-    // 9. Diagnostic Pre-Poll State Snapshot
-    let d_reset = sdhci.wilc_read_reg(WILC_GLB_RESET_0).unwrap_or(0);
-    let d_gp0 = sdhci.wilc_read_reg(WILC_GP_REG_0).unwrap_or(0);
-    let d_gp1 = sdhci.wilc_read_reg(WILC_GP_REG_1).unwrap_or(0);
-    let d_bootrom = if chip.is_wilc3000() {
-        sdhci.wilc_read_reg(WILC3000_BOOTROM_STATUS).unwrap_or(0)
-    } else {
-        0
-    };
-    let d_boot1 = sdhci.wilc_read_reg(WILC_CORTUS_BOOT_REGISTER).unwrap_or(0);
-    let d_boot2 = if chip.is_wilc3000() {
-        sdhci.wilc_read_reg(WILC3000_CORTUS_BOOT_REGISTER_2).unwrap_or(0)
-    } else {
-        0
-    };
-    let d_vmm_stat = sdhci.wilc_read_reg(WILC_VMM_TBL_STATUS).unwrap_or(0);
-    let d_vmm_ctl = sdhci.wilc_read_reg(WILC_VMM_CORE_CTL).unwrap_or(0);
-    let d_nmi_state = sdhci.wilc_read_reg(WILC_NMI_STATE_REG).unwrap_or(0);
-    let d_fn1_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
-    let d_fn1_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
-    log::warn!(
-        "wilcd: DIAG PRE-POLL SNAPSHOT: RESET={d_reset:#010x}, BOOTROM={d_bootrom:#010x}, BOOT_C0000={d_boot1:#010x}, BOOT_4F0000={d_boot2:#010x}, GP0={d_gp0:#010x}, GP1={d_gp1:#010x}, VMM_CTL={d_vmm_ctl:#010x}, VMM_STAT={d_vmm_stat:#010x}, NMI_STATE={d_nmi_state:#010x}, Fn1: FE={d_fn1_fe:#04x}, 04={d_fn1_04:#04x}"
-    );
+    // Dump words around 0x34e58 AFTER release
+    dump_words_around_34e58(sdhci, "POST-RELEASE");
 
-    // 4. Polling loop with retry window
-    let irq_reg = chip.irq_reg();
-    let irq_mask = chip.irq_mask();
-    let start = Instant::now();
-    let mut poll_count: u32 = 0;
-    let mut last_log = Instant::now();
-    let mut last_periodic = Instant::now();
+    // POST-RELEASE MEMORY READBACK INSPECTION
+    // User instruction: "after release only log differences (don't abort)"
+    log::info!("wilcd: inspecting SRAM sections post-release (logging differences without aborting)...");
+    for (i, sec) in sections.iter().enumerate() {
+        let nwords = sec.data.len() / 4;
+        if nwords < 8 {
+            continue;
+        }
 
-    loop {
-        poll_count += 1;
+        let mid = nwords / 2;
+        let sample_indices: [(usize, &'static str); 12] = [
+            (0, "start[0]"),
+            (1, "start[1]"),
+            (2, "start[2]"),
+            (3, "start[3]"),
+            (mid - 2, "mid[-2]"),
+            (mid - 1, "mid[-1]"),
+            (mid, "mid[0]"),
+            (mid + 1, "mid[+1]"),
+            (nwords - 4, "end[-4]"),
+            (nwords - 3, "end[-3]"),
+            (nwords - 2, "end[-2]"),
+            (nwords - 1, "end[-1]"),
+        ];
 
-        // Poll Function 1 IRQ register (0xFE on WILC3000, 0xF7 on WILC1000)
-        let irq_res = sdhci.cmd52_read(1, irq_reg);
-
-        // Poll Function 0 data size registers (0xF2 low, 0xF3 high)
-        let sz_lo_res = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_LO);
-        let sz_hi_res = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_HI);
-
-        let mut read_failed = false;
-
-        let irq = match irq_res {
-            Ok(v) => v & irq_mask,
-            Err(err) => {
-                read_failed = true;
-                if last_log.elapsed() >= Duration::from_millis(500) {
-                    log::warn!(
-                        "wilcd: CMD52 read fn 1:{irq_reg:#04x} failed during startup polling: {err}"
-                    );
-                }
-                0
-            }
-        };
-
-        let sz_lo = match sz_lo_res {
-            Ok(v) => v,
-            Err(err) => {
-                read_failed = true;
-                if last_log.elapsed() >= Duration::from_millis(500) {
-                    log::warn!(
-                        "wilcd: CMD52 read fn 0:{WILC_SDIO_DATA_SZ_LO:#04x} failed during startup polling: {err}"
-                    );
-                }
-                0
-            }
-        };
-
-        let sz_hi = match sz_hi_res {
-            Ok(v) => v,
-            Err(err) => {
-                read_failed = true;
-                if last_log.elapsed() >= Duration::from_millis(500) {
-                    log::warn!(
-                        "wilcd: CMD52 read fn 0:{WILC_SDIO_DATA_SZ_HI:#04x} failed during startup polling: {err}"
-                    );
-                }
-                0
-            }
-        };
-
-        if read_failed {
-            if last_log.elapsed() >= Duration::from_millis(500) {
-                last_log = Instant::now();
-            }
-            sdhci.reset_and_abort(1);
-        } else {
-            let data_sz = (sz_lo as u16) | (((sz_hi & 0x7F) as u16) << 8);
-
-            if irq != 0 || data_sz != 0 {
-                let byte_count = (data_sz as usize) * 4;
+        let mut diff_count = 0;
+        let mut sample_summaries = Vec::new();
+        for (w, tag) in sample_indices {
+            let offset = w * 4;
+            let addr = sec.addr + offset as u32;
+            let expected = u32::from_le_bytes(sec.data[offset..offset + 4].try_into().unwrap());
+            let actual = sdhci.wilc_read_reg(addr).unwrap_or(0xDEAD_BEEF);
+            if actual != expected {
+                diff_count += 1;
                 log::info!(
-                    "wilcd: firmware signaled ready! IRQ flags {irq:#04x}, data size {data_sz} words ({byte_count} bytes) ({:?} after start, {} polls)",
-                    start.elapsed(),
-                    poll_count
+                    "wilcd: POST-RELEASE SRAM CHANGE OBSERVED: section {} at {} (addr {addr:#010x}): image={expected:#010x}, readback={actual:#010x} (active CPU modification)",
+                    i + 1,
+                    tag
                 );
-
-                // Drain and log any startup data packet from Function 1 FIFO
-                if data_sz > 0 {
-                    let vmm_ctrl_reg = chip.vmm_tbl_ctrl_reg();
-                    let rx_vmm_val = chip.enable_rx_vmm_val();
-                    let _ = sdhci.cmd52_write(0, vmm_ctrl_reg, rx_vmm_val);
-                    let mut startup_buf = vec![0u8; byte_count];
-                    let read_res = sdhci.cmd53_read(1, 0, true, &mut startup_buf);
-                    let _ = sdhci.cmd52_write(0, vmm_ctrl_reg, 0x00);
-                    match read_res {
-                        Ok(()) => {
-                            log::info!(
-                                "wilcd: read startup packet ({} words / {} bytes): {:02x?}",
-                                data_sz,
-                                byte_count,
-                                &startup_buf[..32.min(startup_buf.len())]
-                            );
-                            let chunks = crate::transport::parse_rx_chunks(&startup_buf);
-                            for (ci, chunk) in chunks.iter().enumerate() {
-                                log::info!(
-                                    "wilcd: startup chunk #{ci}: msg_type={:#04x} ('{}'), msg_id={}, len={}",
-                                    chunk.msg_type,
-                                    chunk.msg_type as char,
-                                    chunk.msg_id,
-                                    chunk.payload.len()
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            log::warn!("wilcd: reading startup packet failed: {err}");
-                        }
-                    }
-                }
-
-                // Acknowledge/clear interrupt flags if present
-                if irq != 0 {
-                    if chip.is_wilc3000() {
-                        // Method 3 (confirmed on board): Function 1 0xFE write 0x00
-                        let _ = sdhci.cmd52_write(1, irq_reg, 0x00);
-                        let post = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
-                        log::info!("wilcd: IRQ flags cleared via Function 1 write 0x00: {irq:#04x} -> {post:#04x}");
-                    } else {
-                        let _ = sdhci.cmd52_write(0, regs::WILC1000_SDIO_VMM_TBL_CTRL_REG, irq);
-                        let post = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
-                        log::info!("wilcd: verified IRQ flags ack: {irq:#04x} -> {post:#04x}");
-                    }
-                }
-
-                // Drain Function 0 data size registers
-                let _ = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_LO);
-                let _ = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_HI);
-
-                // Post-startup verification & host wakeup notify
-                if chip.is_wilc3000() {
-                    let post_misc = sdhci.wilc_read_reg(WILC_MISC).unwrap_or(0);
-                    if (post_misc & WILC_MISC_PWR_SEQ_DIS) != 0 {
-                        log::warn!("wilcd: power sequencer bit re-asserted ({post_misc:#010x}), clearing...");
-                        let _ = sdhci.wilc_write_reg(WILC_MISC, post_misc & !WILC_MISC_PWR_SEQ_DIS);
-                    }
-                    let post_intr = sdhci.wilc_read_reg(WILC_INTR_ENABLE).unwrap_or(0);
-                    if (post_intr & (0x1F << 27)) != (0x1F << 27) {
-                        let _ = sdhci.wilc_write_reg(WILC_INTR_ENABLE, post_intr | (0x1F << 27));
-                    }
-                    let notify_reg = chip.host_wakeup_notify_reg();
-                    let _ = sdhci.wilc_write_reg(notify_reg, 1);
-
-                    // Settle delay for firmware internal RTOS and memory pool initialization
-                    thread::sleep(Duration::from_millis(20));
-
-                    // Diagnostic check of post-startup firmware state
-                    let glb_reset = sdhci.wilc_read_reg(WILC_GLB_RESET_0).unwrap_or(0);
-                    let gp_reg0 = sdhci.wilc_read_reg(WILC_GP_REG_0).unwrap_or(0);
-                    let gp_reg1 = sdhci.wilc_read_reg(WILC_GP_REG_1).unwrap_or(0);
-                    let bootrom_status = if chip.is_wilc3000() {
-                        sdhci.wilc_read_reg(WILC3000_BOOTROM_STATUS).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let vmm_status = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_STATUS).unwrap_or(0);
-                    let vmm_core = sdhci.wilc_read_reg(regs::WILC_VMM_CORE_CTL).unwrap_or(0);
-                    let nmi_state = sdhci.wilc_read_reg(WILC_NMI_STATE_REG).unwrap_or(0);
-                    let init_finished = nmi_state == WILC_M2M_FINISH_INIT_STATE;
-                    let fn1_stat = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
-                    let fn1_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
-
-                    log::info!(
-                        "wilcd: post-startup sync: MISC={post_misc:#010x}, INTR={post_intr:#010x}, notified {notify_reg:#06x}; state: RESET={glb_reset:#010x}, BOOTROM={bootrom_status:#010x}, NMI_STATE={nmi_state:#010x} (init_finished={init_finished}), GP0={gp_reg0:#010x}, GP1={gp_reg1:#010x}, VMM_CTL={vmm_core:#010x}, VMM_STAT={vmm_status:#010x}, Fn1: FE={fn1_stat:#04x}, 04={fn1_04:#04x}"
-                    );
-
-                    // Drain any pending packets that arrived during post-startup sync
-                    let drained = crate::transport::drain_rx(sdhci, chip);
-                    if drained > 0 {
-                        log::info!("wilcd: post-startup sync drained {drained} additional packet(s)");
-                    }
-
-                    // Acknowledge any remaining interrupt flags
-                    let post_stat = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
-                    if post_stat != 0 && post_stat != 0xFF {
-                        let _ = sdhci.cmd52_write(1, irq_reg, 0x00);
-                        let post_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
-                        log::info!("wilcd: post-startup sync cleared Fn1 0xFE: {post_stat:#04x} -> {post_fe:#04x}");
-                    }
-                }
-                return Ok(());
-            }
-
-            if last_periodic.elapsed() >= Duration::from_secs(1) {
-                last_periodic = Instant::now();
-                log::info!(
-                    "wilcd: startup polling ({:?} elapsed, {} polls): IRQ={irq:#04x}, data_sz={data_sz}",
-                    start.elapsed(),
-                    poll_count
-                );
+            } else {
+                sample_summaries.push(format!("{tag}={actual:#010x}"));
             }
         }
 
-        if start.elapsed() >= timeout {
-            log::error!(
-                "wilcd: firmware start timed out after {:?} ({} polls)",
-                timeout,
-                poll_count
+        if diff_count == 0 {
+            log::info!(
+                "wilcd: post-release section {}/{} (addr {:#010x}, {} bytes): all sample words intact (samples: {})",
+                i + 1,
+                sections.len(),
+                sec.addr,
+                sec.data.len(),
+                sample_summaries[..3.min(sample_summaries.len())].join(", ")
             );
-            return Err(Error::new(ETIMEDOUT));
+        } else {
+            log::info!(
+                "wilcd: post-release section {}/{} (addr {:#010x}): {diff_count} word(s) modified post-release; proceeding with startup polling",
+                i + 1,
+                sections.len(),
+                sec.addr
+            );
+        }
+    }
+
+    // STATUS POLLING LOOP
+    // User instruction: "then run the 2 s poll of 0x207AC / 0x150044 (every 50 ms) and log it"
+    log::info!("wilcd: starting post-release status polling (50 ms interval for {:?})...", timeout);
+
+    let loop_start = Instant::now();
+    let poll_interval = Duration::from_millis(50);
+    let mut poll_idx: u32 = 0;
+    let mut firmware_running = false;
+
+    while loop_start.elapsed() < timeout {
+        poll_idx += 1;
+        let iter_start = Instant::now();
+
+        let bootrom = if chip.is_wilc3000() {
+            sdhci.wilc_read_reg(WILC3000_BOOTROM_STATUS).unwrap_or(0xDEAD_BEEF)
+        } else {
+            0
+        };
+        let vmm_stat = sdhci.wilc_read_reg(WILC_VMM_TBL_STATUS).unwrap_or(0xDEAD_BEEF);
+        let nmi_state = sdhci.wilc_read_reg(WILC_NMI_STATE_REG).unwrap_or(0xDEAD_BEEF);
+        let glb_reset = sdhci.wilc_read_reg(WILC_GLB_RESET_0).unwrap_or(0xDEAD_BEEF);
+        let fn1_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+        let sz_lo = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_LO).unwrap_or(0);
+        let sz_hi = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_HI).unwrap_or(0);
+        let data_sz = (sz_lo as u16) | (((sz_hi & 0x7F) as u16) << 8);
+
+        log::info!(
+            "wilcd: post-release poll #{poll_idx:02} (+{:?}): BOOTROM 0x207AC={bootrom:#010x}, VMM_STAT 0x150044={vmm_stat:#010x}, NMI_STATE 0x108C={nmi_state:#010x}, RESET 0x1400={glb_reset:#010x}, Fn1 FE={fn1_fe:#04x}, data_sz={data_sz}",
+            loop_start.elapsed()
+        );
+
+        // Success condition:
+        // 1. Boot ROM status register 0x207AC has left 0x0D (Boot ROM wait state)
+        // OR
+        // 2. VMM table status register 0x150044 is non-zero
+        // OR
+        // 3. NMI_STATE_REG is non-zero (M2M_FINISH_INIT_STATE = 0x02532636)
+        let bootrom_left_rom = chip.is_wilc3000() && bootrom != 0x0D && bootrom != 0xDEAD_BEEF;
+        let vmm_stat_changed = vmm_stat != 0 && vmm_stat != 0xDEAD_BEEF;
+        let nmi_state_ready = nmi_state == WILC_M2M_FINISH_INIT_STATE || (nmi_state != 0 && nmi_state != 0xDEAD_BEEF);
+
+        if bootrom_left_rom || vmm_stat_changed || nmi_state_ready {
+            log::info!(
+                "wilcd: FIRMWARE RUNNING CONFIRMED! Boot transition observed at poll #{poll_idx} (+{:?}): BOOTROM={bootrom:#010x} (left 0x0D: {bootrom_left_rom}), VMM_STAT={vmm_stat:#010x} (changed: {vmm_stat_changed}), NMI_STATE={nmi_state:#010x} (ready: {nmi_state_ready})",
+                loop_start.elapsed()
+            );
+            firmware_running = true;
+
+            // Drain any pending packet from Function 1 FIFO if present
+            let drained = crate::transport::drain_rx(sdhci, chip);
+            if drained > 0 {
+                log::info!("wilcd: post-transition drained {drained} packet(s)");
+            }
+
+            // Acknowledge interrupt flags
+            let post_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+            if post_fe != 0 && post_fe != 0xFF {
+                let _ = sdhci.cmd52_write(1, irq_reg, 0x00);
+            }
+            break;
         }
 
-        thread::sleep(Duration::from_millis(10));
+        // Maintain 50 ms loop cadence
+        let elapsed_in_iter = iter_start.elapsed();
+        if elapsed_in_iter < poll_interval {
+            thread::sleep(poll_interval - elapsed_in_iter);
+        }
     }
+
+    if !firmware_running {
+        log::error!(
+            "wilcd: M1 FAILED: after {:?} post-release polling ({poll_idx} polls), BOOTROM 0x207AC remained 0x0D and VMM_STAT 0x150044 remained 0x00000000 (firmware still trapped in Boot ROM)",
+            timeout
+        );
+        return Err(Error::new(ETIMEDOUT));
+    }
+
+    Ok(())
 }
