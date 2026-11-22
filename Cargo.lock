@@ -465,20 +465,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
-name = "bwfmd"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "dt-interface",
- "libc",
- "libredox 0.2.0",
- "log",
- "redox_syscall 0.9.5",
- "sdhcid",
-]
-
-[[package]]
 name = "byte-tools"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -966,13 +952,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dt-interface"
-version = "0.1.0"
-dependencies = [
- "common",
-]
-
-[[package]]
 name = "e1000d"
 version = "0.1.0"
 dependencies = [
@@ -1376,20 +1355,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "genetd"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-network",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
-]
-
-[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1559,16 +1524,12 @@ version = "0.1.0"
 dependencies = [
  "amlserde",
  "common",
- "config",
  "daemon",
- "dt-interface",
  "fdt",
  "libredox 0.2.0",
  "log",
  "redox_syscall 0.9.5",
  "ron",
- "serde",
- "toml",
 ]
 
 [[package]]
@@ -1839,20 +1800,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "lan75xxd"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-network",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
- "xhcid",
 ]
 
 [[package]]
@@ -2293,17 +2240,6 @@ dependencies = [
  "atomic-waker",
  "fastrand",
  "futures-io",
-]
-
-[[package]]
-name = "pl061d"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "dt-interface",
- "log",
- "redox_event",
 ]
 
 [[package]]
@@ -2830,21 +2766,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "sdhcid"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-block",
- "dt-interface",
- "libc",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
 ]
 
 [[package]]
@@ -3523,21 +3444,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wilcd"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-network",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
- "sdhcid",
-]
-
-[[package]]
 name = "winapi"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3716,7 +3622,6 @@ dependencies = [
  "config",
  "crossbeam-channel",
  "daemon",
- "dt-interface",
  "futures",
  "libredox 0.2.0",
  "log",
@@ -3776,20 +3681,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zynqmp-gpiod"
-version = "0.1.0"
-dependencies = [
- "common",
- "config",
- "daemon",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox-scheme",
- "redox_syscall 0.9.5",
- "scheme-utils",
- "serde",
- "toml",
-]
