@@ -43,6 +43,8 @@ use syscall::{Error, Result, EIO, ETIMEDOUT};
 
 mod bcdc;
 mod chip;
+mod crypto;
+mod eapol;
 mod nvram;
 mod sdpcm;
 
@@ -175,11 +177,13 @@ struct BwfmdAdapter {
     sdio_dev_base: u32,
     mac: [u8; 6],
     associated: bool,
+    wpa_authenticated: bool,
     #[allow(dead_code)]
     associated_channel: u8,
     tx_seq: u8,
     tx_max: u8,
     rx_queue: VecDeque<Vec<u8>>,
+    supplicant: Option<eapol::Wpa2Supplicant>,
 }
 
 impl BwfmdAdapter {
@@ -193,7 +197,37 @@ impl BwfmdAdapter {
                         self.tx_max = maxseq;
                         if chan == sdpcm::SDPCM_CHANNEL_DATA {
                             if let Ok(eth) = sdpcm::unpack_data_payload(&payload) {
-                                self.rx_queue.push_back(eth.to_vec());
+                                let is_eapol = eth.len() >= 14
+                                    && u16::from_be_bytes(eth[12..14].try_into().unwrap_or([0, 0]))
+                                        == eapol::ETHERTYPE_EAPOL;
+                                if is_eapol {
+                                    if let Some(supp) = self.supplicant.as_mut() {
+                                        if let Ok((group_msg2, new_gtk, gtk_id)) =
+                                            supp.handle_group_msg1(eth)
+                                        {
+                                            log::info!("bwfmd: WPA2: received group rekey msg 1/2");
+                                            let gkey = bcdc::BwfmWsecKey::new_group(gtk_id, &new_gtk);
+                                            let gkey_req = bcdc::create_wsec_key_set(100, &gkey);
+                                            let _ = bcdc_transceive(
+                                                &mut self.sdhci,
+                                                self.cc_base,
+                                                &mut self.tx_seq,
+                                                &mut self.tx_max,
+                                                &gkey_req,
+                                                None,
+                                            );
+                                            log::info!("bwfmd: WPA2: updated group key");
+                                            if self.tx_ok() {
+                                                let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &group_msg2);
+                                                self.tx_seq = self.tx_seq.wrapping_add(1);
+                                                let _ = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
+                                                log::info!("bwfmd: WPA2: sent group rekey msg 2/2");
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    self.rx_queue.push_back(eth.to_vec());
+                                }
                             }
                         } else if chan == sdpcm::SDPCM_CHANNEL_EVENT {
                             if let Ok((hdr, _)) = bcdc::parse_event_payload(&payload) {
@@ -202,6 +236,7 @@ impl BwfmdAdapter {
                                 } else if hdr.event_type == bcdc::BWFM_E_DEAUTH || hdr.event_type == bcdc::BWFM_E_DISASSOC {
                                     log::warn!("bwfmd: disconnected from network");
                                     self.associated = false;
+                                    self.wpa_authenticated = false;
                                 }
                             }
                         }
@@ -220,7 +255,7 @@ impl BwfmdAdapter {
 
 impl NetworkAdapter for BwfmdAdapter {
     fn link_up(&mut self) -> Option<bool> {
-        Some(self.associated)
+        Some(self.associated && self.wpa_authenticated)
     }
 
     fn mac_address(&mut self) -> [u8; 6] {
@@ -242,7 +277,7 @@ impl NetworkAdapter for BwfmdAdapter {
     }
 
     fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
-        if !self.associated {
+        if !self.associated || !self.wpa_authenticated {
             return Err(Error::new(syscall::ENETDOWN));
         }
         if !self.tx_ok() {
@@ -1114,10 +1149,13 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     };
 
     let mut associated = false;
+    let mut wpa_authenticated = false;
     let mut associated_channel = 0u8;
+    let mut ap_bssid = [0u8; 6];
+    let mut active_supplicant: Option<eapol::Wpa2Supplicant> = None;
 
     if let Some((ssid, pmk)) = wifi_creds {
-        log::info!("bwfmd: [M4] Joining network via firmware supplicant (WPA2-PSK)...");
+        log::info!("bwfmd: [M4] Joining network (WPA2-PSK)...");
 
         // 1. Set INFRA = 1 (DCMD 20)
         let infra_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_INFRA, reqid, 1);
@@ -1159,30 +1197,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             }
         }
 
-        // 5. Enable firmware supplicant: bsscfg:sup_wpa = 1 (BSS 0), fallback to plain iovar "sup_wpa"
-        let sup_req = bcdc::create_bsscfg_iovar_set_u32("sup_wpa", reqid, 0, 1);
-        reqid = reqid.wrapping_add(1);
-        if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &sup_req, None) {
-            let sup_plain = bcdc::create_iovar_set_u32("sup_wpa", reqid, 1);
-            reqid = reqid.wrapping_add(1);
-            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &sup_plain, None);
-        }
-
-        // Allow radio firmware a short delay to settle state before receiving PMK
-        thread::sleep(Duration::from_millis(5));
-
-        // 6. Set WLC_SET_WSEC_PMK (268) with passphrase or raw PMK: try 68-byte Broadcom layout first, fallback to 70-byte OpenBSD layout
-        let pmk_bc = pmk.to_bytes_broadcom();
-        let pmk_req = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_WSEC_PMK, reqid, &pmk_bc);
-        reqid = reqid.wrapping_add(1);
-        if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pmk_req, None) {
-            let pmk_obsd = pmk.to_bytes_openbsd();
-            let pmk_fallback = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_WSEC_PMK, reqid, &pmk_obsd);
-            reqid = reqid.wrapping_add(1);
-            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pmk_fallback, None);
-        }
-
-        // 7. Set BWFM_C_SET_SSID (26) with 48-byte BwfmJoinParams (OpenBSD struct bwfm_join_params), fallback to 36-byte BwfmSsid
+        // 5. Set BWFM_C_SET_SSID (26) with 48-byte BwfmJoinParams (OpenBSD struct bwfm_join_params), fallback to 36-byte BwfmSsid
         match bcdc::BwfmJoinParams::new(&ssid) {
             Ok(join_params) => {
                 let join_bytes = join_params.to_bytes();
@@ -1217,6 +1232,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                         if hdr.event_type == bcdc::BWFM_E_SET_SSID {
                                             if hdr.status == bcdc::BWFM_E_STATUS_SUCCESS {
                                                 associated = true;
+                                                ap_bssid = hdr.addr;
                                                 join_done = true;
                                             } else {
                                                 log::warn!("bwfmd: association failed: status {}, reason {}", hdr.status, hdr.reason);
@@ -1246,6 +1262,124 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                         }
                     }
                     log::info!("bwfmd: associated on channel {}", associated_channel);
+
+                    // =========================================================================
+                    // MILESTONE 5: Host-Side WPA2-PSK 4-Way Handshake
+                    // =========================================================================
+                    let raw_pmk = if pmk.is_pmk() {
+                        let hex_str = std::str::from_utf8(&pmk.key[..64]).unwrap_or("");
+                        crypto::parse_hex_pmk(hex_str).unwrap_or([0u8; 32])
+                    } else {
+                        let pass_len = u16::from_le(pmk.key_len) as usize;
+                        let pass_bytes = &pmk.key[..pass_len];
+                        let mut derived = [0u8; 32];
+                        crypto::pbkdf2_sha1(pass_bytes, ssid.as_bytes(), 4096, &mut derived);
+                        derived
+                    };
+
+                    let mut supplicant = eapol::Wpa2Supplicant::new(mac, ap_bssid, raw_pmk);
+                    let hs_start = Instant::now();
+                    let mut hs_rx_buf = vec![0u8; 2048];
+
+                    while !wpa_authenticated && hs_start.elapsed() < Duration::from_secs(5) {
+                        let (_intstat, has_frame) = if let Some(sdio_dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
+                            poll_sdio_intstatus(&mut bp, &mut sdhci, sdio_dev.base)
+                        } else {
+                            (0, true)
+                        };
+
+                        if has_frame {
+                            while let Ok(()) = sdhci.cmd53_read(2, cc_core.base, false, &mut hs_rx_buf) {
+                                if let Ok((chan, _seq, maxseq, payload)) = sdpcm::unpack_frame_info(&hs_rx_buf) {
+                                    tx_max = maxseq;
+                                    if chan == sdpcm::SDPCM_CHANNEL_DATA {
+                                        if let Ok(eth) = sdpcm::unpack_data_payload(&payload) {
+                                            if eth.len() >= 14 && u16::from_be_bytes(eth[12..14].try_into().unwrap_or([0, 0])) == eapol::ETHERTYPE_EAPOL {
+                                                if ap_bssid == [0u8; 6] {
+                                                    ap_bssid.copy_from_slice(&eth[6..12]);
+                                                    supplicant.ap_mac = ap_bssid;
+                                                }
+
+                                                if supplicant.state == eapol::SupplicantState::WaitingMsg1 {
+                                                    match supplicant.handle_msg1(eth) {
+                                                        Ok(msg2) => {
+                                                            log::info!("bwfmd: WPA2: received msg 1/4");
+                                                            let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg2);
+                                                            tx_seq = tx_seq.wrapping_add(1);
+                                                            if let Ok(()) = sdhci.cmd53_write(2, cc_core.base, false, &frame) {
+                                                                log::info!("bwfmd: WPA2: sent msg 2/4");
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            log::warn!("bwfmd: WPA2: msg 1/4 error: {e}");
+                                                        }
+                                                    }
+                                                } else if supplicant.state == eapol::SupplicantState::WaitingMsg3 {
+                                                    let is_msg1 = eth.len() >= 21 && (u16::from_be_bytes(eth[19..21].try_into().unwrap()) & eapol::KEY_INFO_KEY_MIC) == 0;
+                                                    if is_msg1 {
+                                                        if let Ok(msg2) = supplicant.handle_msg1(eth) {
+                                                            let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg2);
+                                                            tx_seq = tx_seq.wrapping_add(1);
+                                                            let _ = sdhci.cmd53_write(2, cc_core.base, false, &frame);
+                                                        }
+                                                    } else {
+                                                        match supplicant.handle_msg3(eth) {
+                                                            Ok((msg4, tk, gtk, gtk_id)) => {
+                                                                log::info!("bwfmd: WPA2: received msg 3/4");
+                                                                let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg4);
+                                                                tx_seq = tx_seq.wrapping_add(1);
+                                                                if let Ok(()) = sdhci.cmd53_write(2, cc_core.base, false, &frame) {
+                                                                    log::info!("bwfmd: WPA2: sent msg 4/4");
+                                                                }
+
+                                                                // Install pairwise key
+                                                                let pkey = bcdc::BwfmWsecKey::new_pairwise(ap_bssid, &tk);
+                                                                let pkey_req = bcdc::create_wsec_key_set(reqid, &pkey);
+                                                                reqid = reqid.wrapping_add(1);
+                                                                if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pkey_req, None) {
+                                                                    let pkey_dcmd = bcdc::create_wsec_key_dcmd(reqid, &pkey);
+                                                                    reqid = reqid.wrapping_add(1);
+                                                                    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pkey_dcmd, None);
+                                                                }
+                                                                log::info!("bwfmd: WPA2: installed pairwise key");
+
+                                                                // Install group key
+                                                                let gkey = bcdc::BwfmWsecKey::new_group(gtk_id, &gtk);
+                                                                let gkey_req = bcdc::create_wsec_key_set(reqid, &gkey);
+                                                                reqid = reqid.wrapping_add(1);
+                                                                if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &gkey_req, None) {
+                                                                    let gkey_dcmd = bcdc::create_wsec_key_dcmd(reqid, &gkey);
+                                                                    reqid = reqid.wrapping_add(1);
+                                                                    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &gkey_dcmd, None);
+                                                                }
+                                                                log::info!("bwfmd: WPA2: installed group key");
+
+                                                                wpa_authenticated = true;
+                                                                log::info!("bwfmd: WPA2: 4-way handshake complete");
+                                                            }
+                                                            Err(e) => {
+                                                                log::warn!("bwfmd: WPA2: msg 3/4 error: {e}");
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        } else {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+
+                    if wpa_authenticated {
+                        active_supplicant = Some(supplicant);
+                    } else {
+                        log::warn!("bwfmd: WPA2: 4-way handshake timed out");
+                    }
                 } else if !join_done {
                     log::warn!("bwfmd: association timed out after 10s");
                 }
@@ -1275,10 +1409,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         sdio_dev_base,
         mac,
         associated,
+        wpa_authenticated,
         associated_channel,
         tx_seq,
         tx_max,
         rx_queue: VecDeque::new(),
+        supplicant: active_supplicant,
     };
 
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("bwfmd: failed to create tick pipe");

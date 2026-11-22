@@ -32,6 +32,7 @@ pub const BWFM_C_SET_AUTH: u32 = 22;
 pub const BWFM_C_GET_BSSID: u32 = 23;
 pub const BWFM_C_GET_SSID: u32 = 25;
 pub const BWFM_C_SET_SSID: u32 = 26;
+pub const BWFM_C_SET_KEY: u32 = 45;
 pub const BWFM_C_SET_PM: u32 = 86;
 pub const BWFM_C_SET_AP: u32 = 118;
 pub const BWFM_C_GET_WSEC: u32 = 133;
@@ -51,6 +52,8 @@ pub const BWFM_WSEC_NONE: u32 = 0;
 pub const BWFM_WSEC_WEP: u32 = 1;
 pub const BWFM_WSEC_TKIP: u32 = 2;
 pub const BWFM_WSEC_AES: u32 = 4;
+pub const BWFM_CRYPTO_ALGO_AES_CCM: u32 = 4;
+pub const BWFM_WSEC_PRIMARY_KEY: u32 = 1 << 1;
 pub const BWFM_WPA_AUTH_DISABLED: u32 = 0;
 pub const BWFM_WPA_AUTH_PSK: u32 = 0x0004;
 pub const BWFM_WPA2_AUTH_PSK: u32 = 0x0080;
@@ -548,6 +551,89 @@ impl BwfmWsecPmk {
     }
 }
 
+/// Broadcom / Cypress WSEC key structure (164 bytes).
+/// Matches `struct bwfm_wsec_key` in OpenBSD bwfmreg.h / Broadcom FullMAC firmware.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+pub struct BwfmWsecKey {
+    pub index: u32,
+    pub len: u32,
+    pub data: [u8; 32],
+    pub pad_1: [u32; 18],
+    pub algo: u32,
+    pub flags: u32,
+    pub pad_2: [u32; 3],
+    pub iv_initialized: u32,
+    pub pad_3: u32,
+    pub rxiv_hi: u32,
+    pub rxiv_lo: u16,
+    pub rxiv_pad: u16,
+    pub pad_5: [u32; 2],
+    pub ea: [u8; 6],
+    pub _pad_end: [u8; 2],
+}
+
+impl BwfmWsecKey {
+    /// Create a pairwise key configuration (index 0, algo AES-CCM, AP MAC).
+    pub fn new_pairwise(ap_mac: [u8; 6], tk: &[u8; 16]) -> Self {
+        let mut key = Self::zeroed();
+        key.index = 0u32.to_le();
+        key.len = 16u32.to_le();
+        key.data[..16].copy_from_slice(tk);
+        key.algo = BWFM_CRYPTO_ALGO_AES_CCM.to_le();
+        key.flags = 0u32.to_le();
+        key.ea = ap_mac;
+        key
+    }
+
+    /// Create a group key configuration (index 1..3, algo AES-CCM, primary key, broadcast MAC).
+    pub fn new_group(gtk_id: u8, gtk: &[u8; 16]) -> Self {
+        let mut key = Self::zeroed();
+        key.index = (gtk_id as u32).to_le();
+        key.len = 16u32.to_le();
+        key.data[..16].copy_from_slice(gtk);
+        key.algo = BWFM_CRYPTO_ALGO_AES_CCM.to_le();
+        key.flags = BWFM_WSEC_PRIMARY_KEY.to_le();
+        key
+    }
+
+    fn zeroed() -> Self {
+        Self {
+            index: 0,
+            len: 0,
+            data: [0u8; 32],
+            pad_1: [0u32; 18],
+            algo: 0,
+            flags: 0,
+            pad_2: [0u32; 3],
+            iv_initialized: 0,
+            pad_3: 0,
+            rxiv_hi: 0,
+            rxiv_lo: 0,
+            rxiv_pad: 0,
+            pad_5: [0u32; 2],
+            ea: [0u8; 6],
+            _pad_end: [0u8; 2],
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let size = std::mem::size_of::<Self>();
+        let ptr = self as *const Self as *const u8;
+        unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec()
+    }
+}
+
+/// Create a BCDC set request for iovar "wsec_key".
+pub fn create_wsec_key_set(reqid: u16, key: &BwfmWsecKey) -> Vec<u8> {
+    create_iovar_set("wsec_key", reqid, &key.to_bytes())
+}
+
+/// Create a BCDC set request for DCMD BWFM_C_SET_KEY (45).
+pub fn create_wsec_key_dcmd(reqid: u16, key: &BwfmWsecKey) -> Vec<u8> {
+    create_dcmd_set(BWFM_C_SET_KEY, reqid, &key.to_bytes())
+}
+
 /// Broadcom SSID configuration structure (36 bytes).
 /// Ported from wlc_ssid_t in wlioctl.h and struct bwfm_ssid in OpenBSD bwfmreg.h.
 #[repr(C, packed)]
@@ -765,6 +851,7 @@ pub struct BwfmEventHeader {
     pub reason: u32,
     pub auth_type: u32,
     pub datalen: usize,
+    pub addr: [u8; 6],
 }
 
 /// Parse an incoming SDPCM event payload (after SDPCM software header).
@@ -792,6 +879,8 @@ pub fn parse_event_payload(payload: &[u8]) -> Result<(BwfmEventHeader, &[u8]), &
     let reason = u32::from_be_bytes(ev_data[36..40].try_into().unwrap());
     let auth_type = u32::from_be_bytes(ev_data[40..44].try_into().unwrap());
     let datalen = u32::from_be_bytes(ev_data[44..48].try_into().unwrap()) as usize;
+    let mut addr = [0u8; 6];
+    addr.copy_from_slice(&ev_data[48..54]);
 
     let hdr = BwfmEventHeader {
         event_type,
@@ -799,6 +888,7 @@ pub fn parse_event_payload(payload: &[u8]) -> Result<(BwfmEventHeader, &[u8]), &
         reason,
         auth_type,
         datalen,
+        addr,
     };
 
     let event_body = &ev_data[72..];
@@ -1060,5 +1150,32 @@ psk = "SuperSecretPassword"
         let (s, p) = parse_wifi_config(sample).expect("parse config");
         assert_eq!(s, "TestSSID");
         assert_eq!(p, "SuperSecretPassword");
+    }
+
+    #[test]
+    fn test_wsec_key_struct_size() {
+        let tk = [0x11u8; 16];
+        let ap_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let pkey = BwfmWsecKey::new_pairwise(ap_mac, &tk);
+        let pbytes = pkey.to_bytes();
+        assert_eq!(pbytes.len(), 164);
+        assert_eq!(core::mem::size_of::<BwfmWsecKey>(), 164);
+        assert_eq!(u32::from_le(pkey.index), 0);
+        assert_eq!(u32::from_le(pkey.len), 16);
+        assert_eq!(&pkey.data[..16], &tk);
+        assert_eq!(u32::from_le(pkey.algo), BWFM_CRYPTO_ALGO_AES_CCM);
+        assert_eq!(u32::from_le(pkey.flags), 0);
+        assert_eq!(pkey.ea, ap_mac);
+
+        let gtk = [0x22u8; 16];
+        let gkey = BwfmWsecKey::new_group(1, &gtk);
+        let gbytes = gkey.to_bytes();
+        assert_eq!(gbytes.len(), 164);
+        assert_eq!(u32::from_le(gkey.index), 1);
+        assert_eq!(u32::from_le(gkey.len), 16);
+        assert_eq!(&gkey.data[..16], &gtk);
+        assert_eq!(u32::from_le(gkey.algo), BWFM_CRYPTO_ALGO_AES_CCM);
+        assert_eq!(u32::from_le(gkey.flags), BWFM_WSEC_PRIMARY_KEY);
+        assert_eq!(gkey.ea, [0u8; 6]);
     }
 }
