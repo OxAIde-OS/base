@@ -23,12 +23,20 @@
 pub const BWFM_C_GET_VERSION: u32 = 1;
 pub const BWFM_C_UP: u32 = 2;
 pub const BWFM_C_DOWN: u32 = 3;
+pub const BWFM_C_SET_PROMISC: u32 = 10;
+pub const BWFM_C_GET_RATE: u32 = 12;
+pub const BWFM_C_GET_INFRA: u32 = 19;
 pub const BWFM_C_SET_INFRA: u32 = 20;
-pub const BWFM_C_SET_AUTH: u32 = 21;
+pub const BWFM_C_GET_AUTH: u32 = 21;
+pub const BWFM_C_SET_AUTH: u32 = 22;
+pub const BWFM_C_GET_BSSID: u32 = 23;
+pub const BWFM_C_GET_SSID: u32 = 25;
 pub const BWFM_C_SET_SSID: u32 = 26;
 pub const BWFM_C_SET_PM: u32 = 86;
 pub const BWFM_C_SET_AP: u32 = 118;
+pub const BWFM_C_GET_WSEC: u32 = 133;
 pub const BWFM_C_SET_WSEC: u32 = 134;
+pub const BWFM_C_GET_BANDLIST: u32 = 140;
 pub const BWFM_C_SET_WPA_AUTH: u32 = 165;
 pub const BWFM_C_SET_SCAN_CHANNEL_TIME: u32 = 185;
 pub const BWFM_C_SET_SCAN_UNASSOC_TIME: u32 = 187;
@@ -196,9 +204,103 @@ pub fn create_dcmd_set(cmd: u32, reqid: u16, data: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// Return human-readable name for a BCDC DCMD command ID.
+pub fn dcmd_name(cmd: u32) -> &'static str {
+    match cmd {
+        BWFM_C_GET_VERSION => "BWFM_C_GET_VERSION",
+        BWFM_C_UP => "BWFM_C_UP",
+        BWFM_C_DOWN => "BWFM_C_DOWN",
+        BWFM_C_SET_PROMISC => "BWFM_C_SET_PROMISC",
+        BWFM_C_GET_RATE => "BWFM_C_GET_RATE",
+        BWFM_C_GET_INFRA => "BWFM_C_GET_INFRA",
+        BWFM_C_SET_INFRA => "BWFM_C_SET_INFRA",
+        BWFM_C_GET_AUTH => "BWFM_C_GET_AUTH",
+        BWFM_C_SET_AUTH => "BWFM_C_SET_AUTH",
+        BWFM_C_GET_BSSID => "BWFM_C_GET_BSSID",
+        BWFM_C_GET_SSID => "BWFM_C_GET_SSID",
+        BWFM_C_SET_SSID => "BWFM_C_SET_SSID",
+        BWFM_C_SET_PM => "BWFM_C_SET_PM",
+        BWFM_C_SET_AP => "BWFM_C_SET_AP",
+        BWFM_C_GET_WSEC => "BWFM_C_GET_WSEC",
+        BWFM_C_SET_WSEC => "BWFM_C_SET_WSEC",
+        BWFM_C_GET_BANDLIST => "BWFM_C_GET_BANDLIST",
+        BWFM_C_SET_WPA_AUTH => "BWFM_C_SET_WPA_AUTH",
+        BWFM_C_SET_SCAN_CHANNEL_TIME => "BWFM_C_SET_SCAN_CHANNEL_TIME",
+        BWFM_C_SET_SCAN_UNASSOC_TIME => "BWFM_C_SET_SCAN_UNASSOC_TIME",
+        BWFM_C_SET_SCAN_PASSIVE_TIME => "BWFM_C_SET_SCAN_PASSIVE_TIME",
+        BWFM_C_GET_VAR => "BWFM_C_GET_VAR",
+        BWFM_C_SET_VAR => "BWFM_C_SET_VAR",
+        BWFM_C_SET_WSEC_PMK => "BWFM_C_SET_WSEC_PMK",
+        _ => "BWFM_C_UNKNOWN",
+    }
+}
+
+/// Return Broadcom BCME_* status name for an error code.
+pub fn status_name(status: u32) -> &'static str {
+    match status as i32 {
+        0 => "BCME_OK",
+        -1 => "BCME_ERROR",
+        -2 => "BCME_BADARG",
+        -3 => "BCME_BADOPTION",
+        -4 => "BCME_NOTUP",
+        -5 => "BCME_NOTDOWN",
+        -6 => "BCME_NOTAP",
+        -7 => "BCME_NOTSTA",
+        -8 => "BCME_BADKEYIDX",
+        -9 => "BCME_RADIOOFF",
+        -10 => "BCME_NOTBANDLOCKED",
+        -11 => "BCME_NOCLK",
+        -12 => "BCME_BADRATESET",
+        -13 => "BCME_BADBAND",
+        -14 => "BCME_BUFTOOSHORT",
+        -15 => "BCME_BUFTOOLONG",
+        -16 => "BCME_BUSY",
+        -17 => "BCME_NOTASSOCIATED",
+        -18 => "BCME_BADSSIDLEN",
+        -19 => "BCME_OUTOFRANGECHAN",
+        -20 => "BCME_BADCHAN",
+        -21 => "BCME_BADADDR",
+        -22 => "BCME_NORESOURCE",
+        -23 => "BCME_UNSUPPORTED",
+        -24 => "BCME_SCANINPROG",
+        -25 => "BCME_NOTFOUND",
+        _ => "BCME_OTHER",
+    }
+}
+
 /// Helper to set an integer via a DCMD SET command (ioctl).
 pub fn create_dcmd_set_u32(cmd: u32, reqid: u16, val: u32) -> Vec<u8> {
     create_dcmd_set(cmd, reqid, &val.to_le_bytes())
+}
+
+/// Create a BCDC DCMD message buffer for setting a BSS-specific firmware variable (bsscfg:name).
+/// Buffer format: "bsscfg:<name>\0" + bssidx (4 bytes le) + data payload.
+pub fn create_bsscfg_iovar_set(name: &str, reqid: u16, bssidx: u32, data: &[u8]) -> Vec<u8> {
+    let full_name = if name.starts_with("bsscfg:") {
+        name.to_string()
+    } else {
+        format!("bsscfg:{name}")
+    };
+    let name_bytes = full_name.as_bytes();
+    let payload_len = name_bytes.len() + 1 + 4 + data.len();
+    let hdr = BcdcDcmdHeader::new_set(BWFM_C_SET_VAR, reqid, 0, payload_len as u32);
+
+    let mut buf = Vec::with_capacity(16 + payload_len);
+    buf.extend_from_slice(&hdr.cmd.to_ne_bytes());
+    buf.extend_from_slice(&hdr.len.to_ne_bytes());
+    buf.extend_from_slice(&hdr.flags.to_ne_bytes());
+    buf.extend_from_slice(&hdr.status.to_ne_bytes());
+
+    buf.extend_from_slice(name_bytes);
+    buf.push(0); // NUL terminator
+    buf.extend_from_slice(&bssidx.to_le_bytes());
+    buf.extend_from_slice(data);
+    buf
+}
+
+/// Helper to set an integer via a BSS-specific iovar (bsscfg:name with BSS index).
+pub fn create_bsscfg_iovar_set_u32(name: &str, reqid: u16, bssidx: u32, val: u32) -> Vec<u8> {
+    create_bsscfg_iovar_set(name, reqid, bssidx, &val.to_le_bytes())
 }
 
 /// Build an 18-byte event bitmask for the "event_msgs" iovar.
@@ -363,32 +465,60 @@ impl BwfmEscanParamsV2 {
     }
 }
 
-/// Broadcom WPA Pre-Shared Key structure (68 bytes).
-/// Ported from wsec_pmk_t in wlioctl.h.
+/// Broadcom WPA Pre-Shared Key structure (68 bytes Broadcom, 70 bytes OpenBSD).
+/// Ported from wsec_pmk_t in wlioctl.h (68 bytes) and struct bwfm_wsec_pmk in OpenBSD bwfmreg.h (70 bytes).
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
 pub struct BwfmWsecPmk {
     pub key_len: u16,
     pub flags: u16,
-    pub key: [u8; 64],
+    pub key: [u8; 65],
+    pub _pad: u8,
 }
 
 impl BwfmWsecPmk {
     pub fn new(psk: &str) -> Result<Self, &'static str> {
         let bytes = psk.as_bytes();
-        if bytes.len() < 8 || bytes.len() > 63 {
-            return Err("WPA PSK passphrase must be between 8 and 63 ASCII characters");
+        if bytes.len() == 64 && bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+            let mut key = [0u8; 65];
+            key[..64].copy_from_slice(bytes);
+            Ok(Self {
+                key_len: 64u16.to_le(),
+                flags: 0u16.to_le(),
+                key,
+                _pad: 0,
+            })
+        } else if bytes.len() >= 8 && bytes.len() <= 63 {
+            let mut key = [0u8; 65];
+            key[..bytes.len()].copy_from_slice(bytes);
+            Ok(Self {
+                key_len: (bytes.len() as u16).to_le(),
+                flags: BWFM_WSEC_PASSPHRASE.to_le(),
+                key,
+                _pad: 0,
+            })
+        } else {
+            Err("WPA PSK must be an 8-63 character passphrase or a 64-hex-digit PMK")
         }
-        let mut key = [0u8; 64];
-        key[..bytes.len()].copy_from_slice(bytes);
-        Ok(Self {
-            key_len: (bytes.len() as u16).to_le(),
-            flags: BWFM_WSEC_PASSPHRASE.to_le(),
-            key,
-        })
     }
 
-    pub fn to_bytes(&self) -> [u8; 68] {
+    /// Return true if this key is a raw 64-hex-digit PMK rather than a passphrase.
+    pub fn is_pmk(&self) -> bool {
+        let flags = u16::from_le(self.flags);
+        flags & BWFM_WSEC_PASSPHRASE == 0
+    }
+
+    /// Return key type label for logging ("pmk" or "passphrase").
+    pub fn key_type(&self) -> &'static str {
+        if self.is_pmk() {
+            "pmk"
+        } else {
+            "passphrase"
+        }
+    }
+
+    /// Return 68-byte Broadcom wsec_pmk_t layout (key_len[2] + flags[2] + key[64]).
+    pub fn to_bytes_broadcom(&self) -> [u8; 68] {
         let mut buf = [0u8; 68];
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -399,10 +529,27 @@ impl BwfmWsecPmk {
         }
         buf
     }
+
+    /// Return 70-byte OpenBSD struct bwfm_wsec_pmk layout (key_len[2] + flags[2] + key[65] + pad[1]).
+    pub fn to_bytes_openbsd(&self) -> [u8; 70] {
+        let mut buf = [0u8; 70];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self as *const Self as *const u8,
+                buf.as_mut_ptr(),
+                70,
+            );
+        }
+        buf
+    }
+
+    pub fn to_bytes(&self) -> [u8; 68] {
+        self.to_bytes_broadcom()
+    }
 }
 
 /// Broadcom SSID configuration structure (36 bytes).
-/// Ported from wlc_ssid_t in wlioctl.h.
+/// Ported from wlc_ssid_t in wlioctl.h and struct bwfm_ssid in OpenBSD bwfmreg.h.
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
 pub struct BwfmSsid {
@@ -431,6 +578,69 @@ impl BwfmSsid {
                 self as *const Self as *const u8,
                 buf.as_mut_ptr(),
                 36,
+            );
+        }
+        buf
+    }
+}
+
+/// Broadcom association parameters structure (12 bytes without channel list).
+/// Ported from struct bwfm_assoc_params in OpenBSD bwfmreg.h.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+pub struct BwfmAssocParams {
+    pub bssid: [u8; 6],
+    pub pad: u16,
+    pub chanspec_num: u32,
+}
+
+impl BwfmAssocParams {
+    pub fn new_any() -> Self {
+        Self {
+            bssid: [0xff; 6],
+            pad: 0,
+            chanspec_num: 0,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 12] {
+        let mut buf = [0u8; 12];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self as *const Self as *const u8,
+                buf.as_mut_ptr(),
+                12,
+            );
+        }
+        buf
+    }
+}
+
+/// Broadcom join parameters structure (48 bytes: 36-byte SSID + 12-byte assoc params).
+/// Ported from struct bwfm_join_params in OpenBSD bwfmreg.h and wl_join_params_t in wlioctl.h.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug)]
+pub struct BwfmJoinParams {
+    pub ssid: BwfmSsid,
+    pub assoc: BwfmAssocParams,
+}
+
+impl BwfmJoinParams {
+    pub fn new(ssid: &str) -> Result<Self, &'static str> {
+        let ssid_struct = BwfmSsid::new(ssid)?;
+        Ok(Self {
+            ssid: ssid_struct,
+            assoc: BwfmAssocParams::new_any(),
+        })
+    }
+
+    pub fn to_bytes(&self) -> [u8; 48] {
+        let mut buf = [0u8; 48];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self as *const Self as *const u8,
+                buf.as_mut_ptr(),
+                48,
             );
         }
         buf
@@ -757,11 +967,15 @@ mod tests {
     #[test]
     fn test_wsec_pmk_and_ssid_structs() {
         let pmk = BwfmWsecPmk::new("SecretKey123").expect("pmk new");
-        let pmk_bytes = pmk.to_bytes();
-        assert_eq!(pmk_bytes.len(), 68);
+        let pmk_bytes_bc = pmk.to_bytes_broadcom();
+        assert_eq!(pmk_bytes_bc.len(), 68);
         assert_eq!(u16::from_le(pmk.key_len), 12);
         assert_eq!(u16::from_le(pmk.flags), BWFM_WSEC_PASSPHRASE);
-        assert_eq!(&pmk.key[..12], b"SecretKey123");
+        assert_eq!(&pmk_bytes_bc[4..16], b"SecretKey123");
+
+        let pmk_bytes_obsd = pmk.to_bytes_openbsd();
+        assert_eq!(pmk_bytes_obsd.len(), 70);
+        assert_eq!(&pmk_bytes_obsd[4..16], b"SecretKey123");
 
         let ssid = BwfmSsid::new("RedoxWifi").expect("ssid new");
         let ssid_bytes = ssid.to_bytes();
@@ -769,11 +983,71 @@ mod tests {
         assert_eq!(u32::from_le(ssid.len), 9);
         assert_eq!(&ssid.ssid[..9], b"RedoxWifi");
 
+        let join = BwfmJoinParams::new("RedoxWifi").expect("join new");
+        let join_bytes = join.to_bytes();
+        assert_eq!(join_bytes.len(), 48);
+        assert_eq!(u32::from_le(join.ssid.len), 9);
+        assert_eq!(&join.ssid.ssid[..9], b"RedoxWifi");
+        assert_eq!(join.assoc.bssid, [0xff; 6]);
+        let pad = join.assoc.pad;
+        assert_eq!(pad, 0);
+        let chanspec_num = join.assoc.chanspec_num;
+        assert_eq!(chanspec_num, 0);
+
         let country = BwfmCountry::new("US", 0);
         let country_bytes = country.to_bytes();
         assert_eq!(country_bytes.len(), 12);
         assert_eq!(&country.ccode0[..2], b"US");
         assert_eq!(&country.ccode1[..2], b"US");
+    }
+
+    #[test]
+    fn test_bsscfg_iovar_formatting() {
+        let req = create_bsscfg_iovar_set_u32("wsec", 15, 0, 4);
+        assert_eq!(req.len(), 16 + "bsscfg:wsec\0".len() + 4 + 4);
+        let cmd = u32::from_ne_bytes(req[0..4].try_into().unwrap());
+        assert_eq!(cmd, BWFM_C_SET_VAR);
+        let name_bytes = &req[16..16 + 12];
+        assert_eq!(name_bytes, b"bsscfg:wsec\0");
+        let bssidx = u32::from_le_bytes(req[28..32].try_into().unwrap());
+        assert_eq!(bssidx, 0);
+        let val = u32::from_le_bytes(req[32..36].try_into().unwrap());
+        assert_eq!(val, 4);
+    }
+
+    #[test]
+    fn test_wsec_pmk_raw_hex() {
+        let hex_pmk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(hex_pmk.len(), 64);
+        let pmk = BwfmWsecPmk::new(hex_pmk).expect("pmk 64-hex");
+        assert_eq!(pmk.key_type(), "pmk");
+        assert!(pmk.is_pmk());
+        let key_len = u16::from_le(pmk.key_len);
+        assert_eq!(key_len, 64);
+        let flags = u16::from_le(pmk.flags);
+        assert_eq!(flags, 0);
+        let bytes_bc = pmk.to_bytes_broadcom();
+        assert_eq!(bytes_bc.len(), 68);
+        assert_eq!(&bytes_bc[4..68], hex_pmk.as_bytes());
+
+        let bytes_obsd = pmk.to_bytes_openbsd();
+        assert_eq!(bytes_obsd.len(), 70);
+        assert_eq!(&bytes_obsd[4..68], hex_pmk.as_bytes());
+        assert_eq!(bytes_obsd[68], 0);
+
+        // Also verify standard 8..=63 passphrase behavior
+        let pass = BwfmWsecPmk::new("SecretPassword123").expect("passphrase");
+        assert_eq!(pass.key_type(), "passphrase");
+        assert!(!pass.is_pmk());
+        let pass_flags = u16::from_le(pass.flags);
+        assert_eq!(pass_flags, BWFM_WSEC_PASSPHRASE);
+        let pass_len = u16::from_le(pass.key_len);
+        assert_eq!(pass_len, 17);
+
+        // Reject invalid length or non-hex 64-char string
+        assert!(BwfmWsecPmk::new("short").is_err());
+        let non_hex_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg";
+        assert!(BwfmWsecPmk::new(non_hex_64).is_err());
     }
 
     #[test]

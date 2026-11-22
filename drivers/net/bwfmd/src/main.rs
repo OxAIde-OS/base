@@ -120,7 +120,33 @@ fn bcdc_transceive(
                                 Error::new(EIO)
                             })?;
                         if status != 0 {
-                            log::warn!("bwfmd: BCDC dcmd returned error status {status}");
+                            let cmd = if msg.len() >= 4 {
+                                u32::from_ne_bytes(msg[0..4].try_into().unwrap())
+                            } else {
+                                0
+                            };
+                            if cmd == bcdc::BWFM_C_GET_VAR || cmd == bcdc::BWFM_C_SET_VAR {
+                                let var_name = if msg.len() > 16 {
+                                    let payload = &msg[16..];
+                                    let nul_pos = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+                                    std::str::from_utf8(&payload[..nul_pos]).unwrap_or("<unknown>")
+                                } else {
+                                    "<missing>"
+                                };
+                                log::warn!(
+                                    "bwfmd: BCDC iovar '{var_name}' (cmd {cmd} {}) returned error status {status} ({}: {})",
+                                    bcdc::dcmd_name(cmd),
+                                    status as i32,
+                                    bcdc::status_name(status)
+                                );
+                            } else {
+                                log::warn!(
+                                    "bwfmd: BCDC dcmd {} (cmd {cmd}) returned error status {status} ({}: {})",
+                                    bcdc::dcmd_name(cmd),
+                                    status as i32,
+                                    bcdc::status_name(status)
+                                );
+                            }
                             return Err(Error::new(EIO));
                         }
                         return Ok(data);
@@ -765,10 +791,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let mut early_events: Vec<Vec<u8>> = Vec::new();
 
     // 1. Bring interface DOWN to configure regulatory and operational parameters
-    log::info!("bwfmd: [M3] Setting interface DOWN (BWFM_C_DOWN=1)...");
-    let down_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_DOWN, reqid, 1);
+    log::info!("bwfmd: [M3] Setting interface DOWN (BWFM_C_DOWN)...");
+    let down_req = bcdc::create_dcmd_set(bcdc::BWFM_C_DOWN, reqid, &[]);
     reqid = reqid.wrapping_add(1);
-    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &down_req, Some(&mut early_events));
+    if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &down_req, Some(&mut early_events)) {
+        let down_fallback = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_DOWN, reqid, 1);
+        reqid = reqid.wrapping_add(1);
+        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &down_fallback, Some(&mut early_events));
+    }
 
     // 2. Disable MPC (Minimum Power Consumption) to keep radio awake during scan
     log::info!("bwfmd: [M3] Disabling MPC (mpc=0)...");
@@ -853,11 +883,16 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     }
 
     // 7. Bring interface UP
-    log::info!("bwfmd: [M3] Bringing interface UP (BWFM_C_UP=1)...");
-    let up_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_UP, reqid, 1);
+    log::info!("bwfmd: [M3] Bringing interface UP (BWFM_C_UP)...");
+    let up_req = bcdc::create_dcmd_set(bcdc::BWFM_C_UP, reqid, &[]);
     reqid = reqid.wrapping_add(1);
-    if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &up_req, Some(&mut early_events)) {
-        log::warn!("bwfmd: BWFM_C_UP returned error: {err}");
+    if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &up_req, Some(&mut early_events)) {
+        // Fallback to u32=0 (OpenBSD bwfm) or u32=1
+        let up_fallback = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_UP, reqid, 0);
+        reqid = reqid.wrapping_add(1);
+        if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &up_fallback, Some(&mut early_events)) {
+            log::warn!("bwfmd: BWFM_C_UP returned error: {err}");
+        }
     }
 
     thread::sleep(Duration::from_millis(50));
@@ -1053,10 +1088,20 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     // =========================================================================
     let wifi_creds = match fs::read_to_string("/etc/net/wifi.toml") {
         Ok(s) => match bcdc::parse_wifi_config(&s) {
-            Ok((ssid, psk)) => {
-                log::info!("bwfmd: credentials loaded: ssid len {}", ssid.len());
-                Some((ssid, psk))
-            }
+            Ok((ssid, psk)) => match bcdc::BwfmWsecPmk::new(&psk) {
+                Ok(pmk) => {
+                    log::info!(
+                        "bwfmd: credentials loaded: ssid len {}, key type {}",
+                        ssid.len(),
+                        pmk.key_type()
+                    );
+                    Some((ssid, pmk))
+                }
+                Err(e) => {
+                    log::warn!("bwfmd: failed to validate Wi-Fi PSK: {e}");
+                    None
+                }
+            },
             Err(e) => {
                 log::warn!("bwfmd: failed to parse /etc/net/wifi.toml: {e}");
                 None
@@ -1071,52 +1116,85 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let mut associated = false;
     let mut associated_channel = 0u8;
 
-    if let Some((ssid, psk)) = wifi_creds {
+    if let Some((ssid, pmk)) = wifi_creds {
         log::info!("bwfmd: [M4] Joining network via firmware supplicant (WPA2-PSK)...");
 
-        // 1. Set INFRA = 1
+        // 1. Set INFRA = 1 (DCMD 20)
         let infra_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_INFRA, reqid, 1);
         reqid = reqid.wrapping_add(1);
         let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &infra_req, None);
 
-        // 2. Set auth = OPEN (0)
-        let auth_req = bcdc::create_iovar_set_u32("auth", reqid, bcdc::BWFM_AUTH_OPEN);
+        // 2. Set auth = OPEN (0) via DCMD BWFM_C_SET_AUTH (22), fallback to iovar "auth"
+        let auth_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_AUTH, reqid, bcdc::BWFM_AUTH_OPEN);
         reqid = reqid.wrapping_add(1);
-        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &auth_req, None);
+        if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &auth_req, None) {
+            let auth_iovar = bcdc::create_iovar_set_u32("auth", reqid, bcdc::BWFM_AUTH_OPEN);
+            reqid = reqid.wrapping_add(1);
+            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &auth_iovar, None);
+        }
 
-        // 3. Set wsec = AES (4)
-        let wsec_req = bcdc::create_iovar_set_u32("wsec", reqid, bcdc::BWFM_WSEC_AES);
+        // 3. Set wsec = AES (4) via bsscfg:wsec (BSS 0), fallback to DCMD BWFM_C_SET_WSEC (134) or iovar "wsec"
+        let wsec_req = bcdc::create_bsscfg_iovar_set_u32("wsec", reqid, 0, bcdc::BWFM_WSEC_AES);
         reqid = reqid.wrapping_add(1);
-        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wsec_req, None);
-
-        // 4. Set wpa_auth = WPA2-PSK (0x80)
-        let wpa_req = bcdc::create_iovar_set_u32("wpa_auth", reqid, bcdc::BWFM_WPA2_AUTH_PSK);
-        reqid = reqid.wrapping_add(1);
-        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wpa_req, None);
-
-        // 5. Enable firmware supplicant: sup_wpa = 1
-        let sup_req = bcdc::create_iovar_set_u32("sup_wpa", reqid, 1);
-        reqid = reqid.wrapping_add(1);
-        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &sup_req, None);
-
-        // 6. Set WLC_SET_WSEC_PMK (268) with passphrase
-        match bcdc::BwfmWsecPmk::new(&psk) {
-            Ok(pmk) => {
-                let pmk_req = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_WSEC_PMK, reqid, &pmk.to_bytes());
+        if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wsec_req, None) {
+            let wsec_dcmd = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_WSEC, reqid, bcdc::BWFM_WSEC_AES);
+            reqid = reqid.wrapping_add(1);
+            if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wsec_dcmd, None) {
+                let wsec_plain = bcdc::create_iovar_set_u32("wsec", reqid, bcdc::BWFM_WSEC_AES);
                 reqid = reqid.wrapping_add(1);
-                let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pmk_req, None);
-            }
-            Err(e) => {
-                log::error!("bwfmd: invalid PSK: {e}");
+                let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wsec_plain, None);
             }
         }
 
-        // 7. Set BWFM_C_SET_SSID (26)
-        match bcdc::BwfmSsid::new(&ssid) {
-            Ok(ssid_struct) => {
-                let ssid_req = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_SSID, reqid, &ssid_struct.to_bytes());
+        // 4. Set wpa_auth = WPA2-PSK (0x80) via bsscfg:wpa_auth (BSS 0), fallback to DCMD BWFM_C_SET_WPA_AUTH (165) or iovar "wpa_auth"
+        let wpa_req = bcdc::create_bsscfg_iovar_set_u32("wpa_auth", reqid, 0, bcdc::BWFM_WPA2_AUTH_PSK);
+        reqid = reqid.wrapping_add(1);
+        if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wpa_req, None) {
+            let wpa_dcmd = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_WPA_AUTH, reqid, bcdc::BWFM_WPA2_AUTH_PSK);
+            reqid = reqid.wrapping_add(1);
+            if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wpa_dcmd, None) {
+                let wpa_plain = bcdc::create_iovar_set_u32("wpa_auth", reqid, bcdc::BWFM_WPA2_AUTH_PSK);
                 reqid = reqid.wrapping_add(1);
-                let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &ssid_req, None);
+                let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wpa_plain, None);
+            }
+        }
+
+        // 5. Enable firmware supplicant: bsscfg:sup_wpa = 1 (BSS 0), fallback to plain iovar "sup_wpa"
+        let sup_req = bcdc::create_bsscfg_iovar_set_u32("sup_wpa", reqid, 0, 1);
+        reqid = reqid.wrapping_add(1);
+        if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &sup_req, None) {
+            let sup_plain = bcdc::create_iovar_set_u32("sup_wpa", reqid, 1);
+            reqid = reqid.wrapping_add(1);
+            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &sup_plain, None);
+        }
+
+        // Allow radio firmware a short delay to settle state before receiving PMK
+        thread::sleep(Duration::from_millis(5));
+
+        // 6. Set WLC_SET_WSEC_PMK (268) with passphrase or raw PMK: try 68-byte Broadcom layout first, fallback to 70-byte OpenBSD layout
+        let pmk_bc = pmk.to_bytes_broadcom();
+        let pmk_req = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_WSEC_PMK, reqid, &pmk_bc);
+        reqid = reqid.wrapping_add(1);
+        if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pmk_req, None) {
+            let pmk_obsd = pmk.to_bytes_openbsd();
+            let pmk_fallback = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_WSEC_PMK, reqid, &pmk_obsd);
+            reqid = reqid.wrapping_add(1);
+            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pmk_fallback, None);
+        }
+
+        // 7. Set BWFM_C_SET_SSID (26) with 48-byte BwfmJoinParams (OpenBSD struct bwfm_join_params), fallback to 36-byte BwfmSsid
+        match bcdc::BwfmJoinParams::new(&ssid) {
+            Ok(join_params) => {
+                let join_bytes = join_params.to_bytes();
+                let ssid_req = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_SSID, reqid, &join_bytes);
+                reqid = reqid.wrapping_add(1);
+                if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &ssid_req, None) {
+                    if let Ok(ssid_struct) = bcdc::BwfmSsid::new(&ssid) {
+                        let ssid_fallback = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_SSID, reqid, &ssid_struct.to_bytes());
+                        reqid = reqid.wrapping_add(1);
+                        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &ssid_fallback, None);
+                    }
+                }
 
                 // Wait for LINK / SET_SSID events (up to 10 seconds)
                 let join_start = Instant::now();
