@@ -67,6 +67,7 @@ pub struct Stats {
     pub tx_oversize: u64,
     pub irqs: u64,
     pub unexpected_irq_bits: u64,
+    pub irq_recovered: u64,
 }
 
 #[inline(always)]

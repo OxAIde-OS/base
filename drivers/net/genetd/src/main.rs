@@ -102,7 +102,7 @@ fn mac_from_registers(base: usize) -> Option<[u8; 6]> {
 fn log_stats(g: &Genet) {
     let s = &g.stats;
     log::info!(
-        "stats: rx frames {} bytes {} errors {} queue-drops {} ring-full {}; tx frames {} no-link {} ring-full {} oversize {}; irqs {} link {}",
+        "stats: rx frames {} bytes {} errors {} queue-drops {} ring-full {}; tx frames {} no-link {} ring-full {} oversize {}; irqs {} (recovered {}) link {}",
         s.rx_frames,
         s.rx_bytes,
         s.rx_errors,
@@ -113,6 +113,7 @@ fn log_stats(g: &Genet) {
         s.tx_ring_full,
         s.tx_oversize,
         s.irqs,
+        s.irq_recovered,
         match g.link() {
             Some(l) => format!("{} Mb/s {}", l.speed, if l.full { "full" } else { "half" }),
             None => "down".to_string(),
@@ -231,12 +232,22 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let mut last_stats = Instant::now();
     let mut drain = [0u8; 64];
 
-    for event in event_queue.map(|e| e.expect("genetd: failed to get next event")) {
+    let mut event_queue = event_queue;
+    loop {
+        let event = match event_queue.next() {
+            Some(Ok(event)) => event,
+            // The wait was interrupted (seen on the Pi 4 under SSH load);
+            // nothing happened, wait again.
+            Some(Err(e)) if e.errno() == syscall::EINTR => continue,
+            Some(Err(e)) => panic!("genetd: failed to get next event: {e}"),
+            None => break,
+        };
         match event.user_data {
             Source::Irq => {
                 let irq = irq.as_mut().expect("irq event without irq");
                 let mut count = [0u8; 8];
-                let _ = irq.read(&mut count);
+                // 0 bytes: nothing new since the last acknowledgement.
+                let fresh = matches!(irq.read(&mut count), Ok(8));
                 let g = scheme.adapter_mut();
                 g.stats.irqs += 1;
                 let bits = g.irq_status();
@@ -245,10 +256,26 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                     g.stats.unexpected_irq_bits += 1;
                 }
                 // Acknowledge to the kernel (unmask the level interrupt).
-                let _ = irq.write(&count);
+                if fresh {
+                    let _ = irq.write(&count);
+                }
             }
             Source::Tick => {
                 let _ = tick_rx.read(&mut drain);
+                // An interrupt whose event never arrived stays masked in the
+                // kernel until it is acknowledged: the network then runs only
+                // from this tick (seen on the Pi 4 with 4 CPUs). Reading the
+                // irq file is non-blocking and returns the count if it is
+                // unacknowledged; acknowledge it here.
+                if let Some(irq) = irq.as_mut() {
+                    let mut count = [0u8; 8];
+                    if matches!(irq.read(&mut count), Ok(8)) {
+                        let g = scheme.adapter_mut();
+                        g.stats.irq_recovered += 1;
+                        let _ = g.irq_status();
+                        let _ = irq.write(&count);
+                    }
+                }
                 let g = scheme.adapter_mut();
                 if last_link.elapsed() >= LINK_POLL {
                     last_link = Instant::now();
