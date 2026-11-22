@@ -4,7 +4,7 @@ use syscall::error::Result;
 
 use super::ring::Ring;
 use super::trb::Trb;
-use super::Xhci;
+use crate::xhci::Xhci;
 
 #[repr(C, packed)]
 pub struct EventRingSte {

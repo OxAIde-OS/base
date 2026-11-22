@@ -14,7 +14,7 @@ redox_event.workspace = true
 redox_syscall.workspace = true
 redox_termios.workspace = true
 common = { path = "../common" }
-qemu-exit = "3.0.2"
+qemu-exit = "4.0"
 
 [lints]
 workspace = true
