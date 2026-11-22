@@ -157,9 +157,17 @@ pub const BWFM_ARMCR4_BANKINFO: u32 = 0x0044;
 pub const  BWFM_ARMCR4_BANKINFO_BSZ_MASK: u32 = 0x7f;
 pub const  BWFM_ARMCR4_BANKINFO_BLK_1K_MASK: u32 = 0x200;
 
+// 802.11 D11 MAC core registers / IOCTL
+pub const BWFM_AGENT_D11_IOCTL_PHYCLOCKEN: u32 = 0x0004;
+pub const BWFM_AGENT_D11_IOCTL_PHYRESET: u32 = 0x0008;
+
 // SDPCM Device core registers
 pub const BWFM_SDPCMD_INTSTATUS: u32 = 0x0020;
+pub const BWFM_SDPCMD_HOSTINTMASK: u32 = 0x0024;
 pub const BWFM_SDPCMD_TOSBMAILBOXDATA: u32 = 0x0048;
+pub const BWFM_SDPCMD_TOHOSTMAILBOXDATA: u32 = 0x004C;
+pub const SDPCMD_INTSTATUS_HMB_SW_MASK: u32 = 0x0000_00F0;
+pub const SDPCMD_INTSTATUS_CHIPACTIVE: u32 = 1 << 29;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CoreInfo {
@@ -355,23 +363,45 @@ impl Backplane {
         Ok(())
     }
 
-    /// Request HT clock and poll until available.
+    /// Release ALP clock and request HT clock, polling until available (matching OpenBSD bwfm_sdio_htclk).
     pub fn request_ht_clock(&mut self, sdhci: &mut Sdhci) -> Result<()> {
-        let cur = sdhci.cmd52_read(1, BWFM_SDIO_FUNC1_CHIPCLKCSR).unwrap_or(0);
-        sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_CHIPCLKCSR, cur | BWFM_SDIO_FUNC1_CHIPCLKCSR_FORCE_HT)?;
+        // Step 1: Release forced ALP and FORCE_HW_CLKREQ_OFF by writing 0 to CHIPCLKCSR
+        sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_CHIPCLKCSR, 0)?;
+        thread::sleep(Duration::from_millis(2));
 
+        // Step 2: Request HT clock (BWFM_SDIO_FUNC1_CHIPCLKCSR_HT_AVAIL_REQ = 0x10)
+        sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_CHIPCLKCSR, BWFM_SDIO_FUNC1_CHIPCLKCSR_HT_AVAIL_REQ)?;
+
+        // Step 3: Poll for HT_AVAIL (0x80) for up to 2000 ms with periodic progress logging
         let start = Instant::now();
+        let mut last_log = Instant::now();
         loop {
             let clk = sdhci.cmd52_read(1, BWFM_SDIO_FUNC1_CHIPCLKCSR)?;
             if clk & BWFM_SDIO_FUNC1_CHIPCLKCSR_HT_AVAIL != 0 {
-                log::info!("bwfmd: HT clock available (CHIPCLKCSR={clk:#04x})");
+                log::info!(
+                    "bwfmd: HT clock available (CHIPCLKCSR={clk:#04x}) after {} ms",
+                    start.elapsed().as_millis()
+                );
+                // Step 4: Once available, force HT clock as OpenBSD does
+                sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_CHIPCLKCSR, clk | BWFM_SDIO_FUNC1_CHIPCLKCSR_FORCE_HT)?;
+                let final_clk = sdhci.cmd52_read(1, BWFM_SDIO_FUNC1_CHIPCLKCSR).unwrap_or(0);
+                log::info!("bwfmd: HT clock active (CHIPCLKCSR={final_clk:#04x})");
                 return Ok(());
             }
-            if start.elapsed() > Duration::from_millis(200) {
+
+            if last_log.elapsed() >= Duration::from_millis(250) {
+                log::info!(
+                    "bwfmd: waiting for HT clock... elapsed={}ms, CHIPCLKCSR={clk:#04x}",
+                    start.elapsed().as_millis()
+                );
+                last_log = Instant::now();
+            }
+
+            if start.elapsed() > Duration::from_millis(2000) {
                 log::error!("bwfmd: timeout waiting for HT clock (CHIPCLKCSR={clk:#04x})");
                 return Err(Error::new(ETIMEDOUT));
             }
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -506,7 +536,7 @@ impl Backplane {
             desc_type = val & BWFM_DMP_DESC_MASK;
             erom += 4;
 
-            if desc_type == BWFM_DMP_DESC_EOT {
+            if desc_type == BWFM_DMP_DESC_EOT || val == 0 || val == 0xFFFF_FFFF {
                 break;
             }
             if desc_type != BWFM_DMP_DESC_COMPONENT {
@@ -517,6 +547,16 @@ impl Backplane {
             // Bits [31:20] Designer, [19:8] Part Number, [7:4] Class, [3:0] Type (1)
             let part_num = ((val & BWFM_DMP_COMP_PARTNUM) >> BWFM_DMP_COMP_PARTNUM_S) as u16;
             let designer = ((val & BWFM_DMP_COMP_DESIGNER) >> BWFM_DMP_COMP_DESIGNER_S) as u16;
+
+            // Only Broadcom backplane components belong to the Wi-Fi subsystem.
+            // When reaching non-Broadcom designer (e.g. 0x43b ARM CoreSight debug components)
+            // or padding, stop scanning.
+            if designer != 0x424 && designer != 0x4bf {
+                log::info!(
+                    "bwfmd: [EROM] End of Broadcom components (encountered designer {designer:#05x}); stopping scan"
+                );
+                break;
+            }
 
             // Component descriptor word 2 (CI B):
             // Bits [31:24] Revision, [23:19] Slave Wrappers, [18:14] Master Wrappers, [3:0] Type (1)
@@ -604,22 +644,71 @@ impl Backplane {
         Ok(())
     }
 
-    /// Halt ARM CR4 core and determine RAM size.
+    /// Disable a core through its agent wrapper (matching OpenBSD bwfm_chip_ai_disable).
+    pub fn disable_core(&mut self, sdhci: &mut Sdhci, core: CoreInfo, prereset: u32, reset: u32) -> Result<()> {
+        if core.wrapbase == 0 {
+            return Ok(());
+        }
+
+        let rst_ctl = self.read_reg32(sdhci, core.wrapbase + BWFM_AGENT_RESET_CTL)?;
+        if rst_ctl & BWFM_AGENT_RESET_CTL_RESET == 0 {
+            self.write_reg32(
+                sdhci,
+                core.wrapbase + BWFM_AGENT_IOCTL,
+                prereset | BWFM_AGENT_IOCTL_FGC | BWFM_AGENT_IOCTL_CLK,
+            )?;
+            let _ = self.read_reg32(sdhci, core.wrapbase + BWFM_AGENT_IOCTL)?;
+
+            self.write_reg32(sdhci, core.wrapbase + BWFM_AGENT_RESET_CTL, BWFM_AGENT_RESET_CTL_RESET)?;
+            thread::sleep(Duration::from_micros(20));
+
+            for _ in 0..300 {
+                if self.read_reg32(sdhci, core.wrapbase + BWFM_AGENT_RESET_CTL)? & BWFM_AGENT_RESET_CTL_RESET != 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_micros(10));
+            }
+        }
+
+        self.write_reg32(
+            sdhci,
+            core.wrapbase + BWFM_AGENT_IOCTL,
+            reset | BWFM_AGENT_IOCTL_FGC | BWFM_AGENT_IOCTL_CLK,
+        )?;
+        let _ = self.read_reg32(sdhci, core.wrapbase + BWFM_AGENT_IOCTL)?;
+        Ok(())
+    }
+
+    /// Halt ARM CR4 core, disable D11 cores, and determine RAM size.
+    /// Matching OpenBSD bwfm_chip_cr4_set_passive.
     pub fn halt_cr4_and_size_ram(&mut self, sdhci: &mut Sdhci) -> Result<()> {
         let cr4 = self.get_core(BWFM_AGENT_CORE_ARM_CR4).ok_or_else(|| {
             log::error!("bwfmd: ARM CR4 core not found");
             Error::new(EIO)
         })?;
 
-        // Halt CR4 core
+        // Halt CR4 core (matching OpenBSD bwfm_chip_cr4_set_passive)
         log::info!("bwfmd: halting ARM CR4 core...");
+        let cur_ioctl = self.read_reg32(sdhci, cr4.wrapbase + BWFM_AGENT_IOCTL).unwrap_or(0);
         self.reset_core(
             sdhci,
             cr4,
-            BWFM_AGENT_IOCTL_ARMCR4_CPUHALT,
+            cur_ioctl & BWFM_AGENT_IOCTL_ARMCR4_CPUHALT,
             BWFM_AGENT_IOCTL_ARMCR4_CPUHALT,
             BWFM_AGENT_IOCTL_ARMCR4_CPUHALT,
         )?;
+
+        // Disable all 802.11 D11 MAC cores (matching OpenBSD bwfm_chip_cr4_set_passive)
+        let d11_cores: Vec<CoreInfo> = self.cores.iter().filter(|c| c.id == BWFM_AGENT_CORE_80211).copied().collect();
+        for d11 in d11_cores {
+            log::info!("bwfmd: disabling D11 core at wrapbase {:#010x}...", d11.wrapbase);
+            self.disable_core(
+                sdhci,
+                d11,
+                BWFM_AGENT_D11_IOCTL_PHYRESET | BWFM_AGENT_D11_IOCTL_PHYCLOCKEN,
+                BWFM_AGENT_D11_IOCTL_PHYCLOCKEN,
+            )?;
+        }
 
         // Size TCM RAM from CR4 banks
         let cap = self.read_reg32(sdhci, cr4.base + BWFM_ARMCR4_CAP)?;
@@ -654,6 +743,7 @@ impl Backplane {
     }
 
     /// Start ARM CR4 core with reset vector.
+    /// Matching OpenBSD bwfm_chip_cr4_set_active.
     pub fn start_cr4(&mut self, sdhci: &mut Sdhci, rstvec: u32) -> Result<()> {
         let cr4 = self.get_core(BWFM_AGENT_CORE_ARM_CR4).ok_or_else(|| {
             log::error!("bwfmd: ARM CR4 core not found");
@@ -665,13 +755,21 @@ impl Backplane {
             self.write_reg32(sdhci, sdio_dev.base + BWFM_SDPCMD_INTSTATUS, 0xFFFF_FFFF)?;
         }
 
-        // Write reset vector to address 0 if non-zero
+        // Write reset vector to address 0 if non-zero, and verify readback
         if rstvec != 0 {
             log::info!("bwfmd: writing reset vector {rstvec:#010x} to RAM address 0");
             self.write_mem(sdhci, 0, &rstvec.to_le_bytes())?;
+            let mut rst_check = [0u8; 4];
+            self.read_mem(sdhci, 0, &mut rst_check)?;
+            let rst_read = u32::from_le_bytes(rst_check);
+            log::info!("bwfmd: reset vector readback @0x00000000 = {rst_read:#010x} (expected {rstvec:#010x})");
+            if rst_read != rstvec {
+                log::error!("bwfmd: reset vector readback mismatch: got {rst_read:#010x}, expected {rstvec:#010x}");
+                return Err(Error::new(EIO));
+            }
         }
 
-        // Kickstart CR4 core (unhalt)
+        // Kickstart CR4 core (unhalt, matching OpenBSD bwfm_chip_cr4_set_active)
         log::info!("bwfmd: releasing ARM CR4 from halt...");
         self.reset_core(sdhci, cr4, BWFM_AGENT_IOCTL_ARMCR4_CPUHALT, 0, 0)?;
 

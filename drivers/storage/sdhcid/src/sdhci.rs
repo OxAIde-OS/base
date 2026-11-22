@@ -1089,7 +1089,7 @@ impl Sdhci {
         let orig_host_ctrl = self.r8(HOST_CONTROL1);
         let reg28 = self.r32(HOST_CONTROL1);
         let pstate = self.r32(PRESENT_STATE);
-        log::info!(
+        log::debug!(
             "sdhcid: CMD53 PIO fn {function}:{addr:#x} len {count} (read={read}): reg28={reg28:#010x} (HC1={:#04x}, PWR={:#04x}), CLK_CTRL={clk_ctrl:#06x} (SD_EN={}), PSTATE={pstate:#010x}",
             (reg28 & 0xff) as u8,
             ((reg28 >> 8) & 0xff) as u8,
@@ -1355,15 +1355,17 @@ impl Sdhci {
             let chunk_bytes = ((total - offset) / block_size * block_size).min(MAX_BLOCKS * block_size);
             let num_blocks = chunk_bytes / block_size;
             let dest_buf = &mut buf[offset..offset + chunk_bytes];
+            let cur_addr = if inc { addr + offset as u32 } else { addr };
 
-            self.cmd53_transfer_blocks(function, addr, inc, dest_buf, num_blocks, true)?;
+            self.cmd53_transfer_blocks(function, cur_addr, inc, dest_buf, num_blocks, true)?;
             offset += chunk_bytes;
         }
 
         let rem = total - offset;
         if rem > 0 {
+            let cur_addr = if inc { addr + offset as u32 } else { addr };
             let dest_buf = &mut buf[offset..total];
-            self.cmd53_transfer_bytes(function, addr, inc, dest_buf, true)?;
+            self.cmd53_transfer_bytes(function, cur_addr, inc, dest_buf, true)?;
         }
 
         Ok(())
@@ -1385,15 +1387,17 @@ impl Sdhci {
             let chunk_bytes = ((total - offset) / block_size * block_size).min(MAX_BLOCKS * block_size);
             let num_blocks = chunk_bytes / block_size;
             let src_buf = &mut scratch[offset..offset + chunk_bytes];
+            let cur_addr = if inc { addr + offset as u32 } else { addr };
 
-            self.cmd53_transfer_blocks(function, addr, inc, src_buf, num_blocks, false)?;
+            self.cmd53_transfer_blocks(function, cur_addr, inc, src_buf, num_blocks, false)?;
             offset += chunk_bytes;
         }
 
         let rem = total - offset;
         if rem > 0 {
+            let cur_addr = if inc { addr + offset as u32 } else { addr };
             let src_buf = &mut scratch[offset..total];
-            self.cmd53_transfer_bytes(function, addr, inc, src_buf, false)?;
+            self.cmd53_transfer_bytes(function, cur_addr, inc, src_buf, false)?;
         }
 
         Ok(())
@@ -1975,5 +1979,35 @@ mod tests {
         assert_eq!(sdhci.r32(BLOCK_SIZE), (10 << 16) | 64);
         assert_eq!(sdhci.r32(TRANSFER_MODE), 0x5678_1234);
         assert_eq!(sdhci.r16(0x0E), 0x5678);
+    }
+
+    #[test]
+    fn test_cmd53_chunk_address_stepping() {
+        let block_size = 64usize;
+        let total = 32768usize;
+        let base_addr = 0x8000u32;
+        let inc = true;
+
+        let mut offset = 0;
+        let mut addrs = Vec::new();
+        while offset + block_size <= total {
+            let chunk_bytes = ((total - offset) / block_size * block_size).min(MAX_BLOCKS * block_size);
+            let cur_addr = if inc { base_addr + offset as u32 } else { base_addr };
+            addrs.push((cur_addr, chunk_bytes));
+            offset += chunk_bytes;
+        }
+        let rem = total - offset;
+        if rem > 0 {
+            let cur_addr = if inc { base_addr + offset as u32 } else { base_addr };
+            addrs.push((cur_addr, rem));
+        }
+
+        // 32768 bytes with MAX_BLOCKS=128, block_size=64 (8192 bytes per chunk):
+        // 4 chunks of 8192 bytes each, with incremental addresses stepping by 0x2000
+        assert_eq!(addrs.len(), 4);
+        assert_eq!(addrs[0], (0x8000, 8192));
+        assert_eq!(addrs[1], (0xa000, 8192));
+        assert_eq!(addrs[2], (0xc000, 8192));
+        assert_eq!(addrs[3], (0xe000, 8192));
     }
 }

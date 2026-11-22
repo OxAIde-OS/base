@@ -277,12 +277,19 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
         }
     };
 
+    // In SDIO architecture, packet reception is strictly interrupt-driven:
+    // If no interrupt is asserted on Function 1 (irq == 0), no incoming packet is pending.
+    // Latched values in Function 0 0xF2/0xF3 must never be treated as an active packet when irq == 0.
+    if irq == 0 {
+        return Ok(None);
+    }
+
     // Check pending DMA packet size on Function 0 registers 0xF2 and 0xF3
     let sz_lo = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)? as usize;
     let sz_hi = (sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)? & 0x7F) as usize;
     let mut word_count = sz_lo | (sz_hi << 8);
 
-    if word_count == 0 && irq != 0 {
+    if word_count == 0 {
         // Fallback check on WILC_HOST_RX_CTRL (0x1080) for packet word count
         let rx_ctrl = sdhci.wilc_read_reg(regs::WILC_HOST_RX_CTRL).unwrap_or(0);
         let rx_words = (rx_ctrl >> 2) & 0x7FF;
@@ -292,22 +299,16 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
         }
     }
 
-    if irq == 0 && word_count == 0 {
-        return Ok(None);
-    }
-
     if word_count == 0 {
-        // Clear interrupt flag if set without data
-        if irq != 0 {
-            let _ = clear_irq_flags(sdhci, chip, irq);
-        }
+        // Clear interrupt flag if set without data (e.g. status/credit notification)
+        let _ = clear_irq_flags(sdhci, chip, irq);
         let _ = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO);
         let _ = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI);
         return Ok(None);
     }
 
     let byte_count = word_count * 4;
-    log::debug!("wilcd: reading RX packet: {word_count} words ({byte_count} bytes), IRQ={irq:#04x}");
+    log::info!("wilcd: reading RX packet: {word_count} words ({byte_count} bytes), IRQ={irq:#04x}");
 
     // Configure SDIO Function 0 VMM table control register strictly for CMD53 read
     let vmm_ctrl_reg = chip.vmm_tbl_ctrl_reg();
@@ -324,18 +325,46 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
     rx_res?;
 
     // Acknowledge interrupt flags after reading packet
-    if irq != 0 {
-        let _ = clear_irq_flags(sdhci, chip, irq);
-    }
+    let _ = clear_irq_flags(sdhci, chip, irq);
+
+    log::info!(
+        "wilcd: received RX packet ({} words / {} bytes, IRQ={irq:#04x}): {:02x?}",
+        word_count,
+        byte_count,
+        &buf[..32.min(buf.len())]
+    );
 
     Ok(Some(buf))
 }
 
-/// Drain any pending packets from the chip's receive queue.
+/// Drain any pending packets from the chip's receive queue with strict bounds.
 pub fn drain_rx(sdhci: &mut Sdhci, chip: ChipModel) -> usize {
     let mut count = 0;
-    while let Ok(Some(_)) = rx_packet(sdhci, chip) {
-        count += 1;
+    let max_drain = 5;
+    let start = Instant::now();
+    let timeout = Duration::from_millis(100);
+
+    while count < max_drain && start.elapsed() < timeout {
+        match rx_packet(sdhci, chip) {
+            Ok(Some(buf)) => {
+                count += 1;
+                log::info!(
+                    "wilcd: drained startup packet #{count} ({} bytes): {:02x?}",
+                    buf.len(),
+                    &buf[..32.min(buf.len())]
+                );
+            }
+            Ok(None) => break,
+            Err(e) => {
+                log::warn!("wilcd: drain_rx error: {e}");
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    if count >= max_drain {
+        log::warn!("wilcd: drain_rx reached limit of {max_drain} packets; proceeding");
     }
     count
 }
@@ -425,23 +454,51 @@ pub fn send_cmd_wait_resp(
     vmm_tx_packet(sdhci, chip, cmd_bytes)?;
 
     let start = Instant::now();
+    let mut last_log = Instant::now();
+    let mut poll_count: u32 = 0;
+
     while start.elapsed() < timeout {
+        poll_count += 1;
         if let Some(rx_buf) = rx_packet(sdhci, chip)? {
             let chunks = parse_rx_chunks(&rx_buf);
             for chunk in chunks {
                 if chunk.msg_type == MSG_TYPE_CONFIG_REPLY && chunk.msg_id == expected_seq {
                     if chunk.payload.len() >= 4 {
+                        log::info!(
+                            "wilcd: received config reply for seq {expected_seq} in {:?} ({} polls)",
+                            start.elapsed(),
+                            poll_count
+                        );
                         return wid::parse_response_wids(&chunk.payload[4..]);
                     } else {
                         return Err(Error::new(EBADMSG));
                     }
+                } else {
+                    log::info!(
+                        "wilcd: received non-matching packet while waiting for seq {expected_seq}: msg_type={:#04x} ('{}'), msg_id={}",
+                        chunk.msg_type,
+                        chunk.msg_type as char,
+                        chunk.msg_id
+                    );
                 }
             }
         }
+
+        if last_log.elapsed() >= Duration::from_millis(500) {
+            last_log = Instant::now();
+            log::info!(
+                "wilcd: waiting for config reply seq {expected_seq} ({:?} elapsed, {} polls)...",
+                start.elapsed(),
+                poll_count
+            );
+        }
+
         thread::sleep(Duration::from_millis(5));
     }
 
-    log::error!("wilcd: command sequence {expected_seq} response timed out after {timeout:?}");
+    log::error!(
+        "wilcd: command sequence {expected_seq} response timed out after {timeout:?} ({poll_count} polls)"
+    );
     Err(Error::new(ETIMEDOUT))
 }
 

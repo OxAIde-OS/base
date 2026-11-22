@@ -88,6 +88,11 @@ pub const WILC_HOST_RX_CTRL: u32 = 0x0000_1080;
 #[allow(dead_code)]
 pub const WILC_HOST_RX_EXTRA_SIZE: u32 = 0x0000_1084;
 
+// NMI State Register & Magic Boot Initialization State
+// Source: Microchip ATWILC1000/ATWILC3000 Baremetal Software Design Guide (DS70005353C) Section 10.1 & Table 10-2
+pub const WILC_NMI_STATE_REG: u32 = 0x0000_108C;
+pub const WILC_M2M_FINISH_INIT_STATE: u32 = 0x0253_2636;
+
 // Cortus Processor Interrupt registers (Legacy/Diagnostic).
 // AUDIT NOTE FOR REV8: Un-sourced in the VMM transmission path. The Harmony 3 / ASF
 // driver NEVER writes to or polls 0x10A8 / 0x10B8 during VMM buffer negotiation.

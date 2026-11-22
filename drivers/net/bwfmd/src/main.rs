@@ -38,7 +38,11 @@ mod chip;
 mod nvram;
 mod sdpcm;
 
-use chip::{Backplane, BWFM_AGENT_CORE_CHIPCOMMON, BWFM_AGENT_CORE_SDIO_DEV, BWFM_SDPCMD_TOSBMAILBOXDATA};
+use chip::{
+    Backplane, BWFM_AGENT_CORE_CHIPCOMMON, BWFM_AGENT_CORE_SDIO_DEV,
+    BWFM_SDPCMD_HOSTINTMASK, BWFM_SDPCMD_INTSTATUS, BWFM_SDPCMD_TOHOSTMAILBOXDATA,
+    BWFM_SDPCMD_TOSBMAILBOXDATA, SDPCMD_INTSTATUS_CHIPACTIVE, SDPCMD_INTSTATUS_HMB_SW_MASK,
+};
 
 /// Find firmware file (.bin, .txt, .clm_blob) across standard search paths.
 fn find_firmware_file(filename: &str) -> Option<PathBuf> {
@@ -377,6 +381,60 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         process::exit(1);
     }
 
+    // Verify firmware download with samples
+    log::info!("bwfmd: [M2] Verifying firmware download samples...");
+    let mut fw_start = [0u8; 16];
+    if let Err(err) = bp.read_mem(&mut sdhci, bp.rambase, &mut fw_start) {
+        log::error!("bwfmd: failed to read back firmware start sample: {err}");
+        process::exit(1);
+    }
+    log::info!(
+        "bwfmd: [M2] FW sample start @{:#010x}: read {:02x?} (expected {:02x?})",
+        bp.rambase,
+        fw_start,
+        &bin_data[..16]
+    );
+    if fw_start != bin_data[..16] {
+        log::error!("bwfmd: firmware start verification failed!");
+        process::exit(1);
+    }
+
+    if bin_data.len() > 0x10010 {
+        let mid_addr = bp.rambase + 0x10000;
+        let mut fw_mid = [0u8; 16];
+        if let Err(err) = bp.read_mem(&mut sdhci, mid_addr, &mut fw_mid) {
+            log::error!("bwfmd: failed to read back firmware mid sample: {err}");
+            process::exit(1);
+        }
+        log::info!(
+            "bwfmd: [M2] FW sample mid @{mid_addr:#010x}: read {:02x?} (expected {:02x?})",
+            fw_mid,
+            &bin_data[0x10000..0x10010]
+        );
+        if fw_mid != bin_data[0x10000..0x10010] {
+            log::error!("bwfmd: firmware mid verification failed!");
+            process::exit(1);
+        }
+    }
+
+    let end_offset = (bin_data.len() - 16) & !3;
+    let end_addr = bp.rambase + end_offset as u32;
+    let mut fw_end = [0u8; 16];
+    if let Err(err) = bp.read_mem(&mut sdhci, end_addr, &mut fw_end) {
+        log::error!("bwfmd: failed to read back firmware end sample: {err}");
+        process::exit(1);
+    }
+    log::info!(
+        "bwfmd: [M2] FW sample end @{end_addr:#010x}: read {:02x?} (expected {:02x?})",
+        fw_end,
+        &bin_data[end_offset..end_offset + 16]
+    );
+    if fw_end != bin_data[end_offset..end_offset + 16] {
+        log::error!("bwfmd: firmware end verification failed!");
+        process::exit(1);
+    }
+    log::info!("bwfmd: [M2] Firmware download verified (all samples match)");
+
     // Convert and download NVRAM to top of RAM
     let nvram_bin = nvram::nvram_convert(&txt_data);
     let nvram_addr = (bp.rambase + bp.ramsize as u32).saturating_sub(nvram_bin.len() as u32);
@@ -390,6 +448,40 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         process::exit(1);
     }
 
+    // Verify NVRAM download and length token
+    log::info!("bwfmd: [M2] Verifying NVRAM download and length token...");
+    let mut nv_start = [0u8; 16];
+    if let Err(err) = bp.read_mem(&mut sdhci, nvram_addr, &mut nv_start) {
+        log::error!("bwfmd: failed to read back NVRAM start sample: {err}");
+        process::exit(1);
+    }
+    log::info!(
+        "bwfmd: [M2] NVRAM sample start @{nvram_addr:#010x}: read {:02x?} (expected {:02x?})",
+        nv_start,
+        &nvram_bin[..16]
+    );
+    if nv_start != nvram_bin[..16] {
+        log::error!("bwfmd: NVRAM start verification failed!");
+        process::exit(1);
+    }
+
+    let token_addr = nvram_addr + nvram_bin.len() as u32 - 4;
+    let mut token_buf = [0u8; 4];
+    if let Err(err) = bp.read_mem(&mut sdhci, token_addr, &mut token_buf) {
+        log::error!("bwfmd: failed to read back NVRAM length token: {err}");
+        process::exit(1);
+    }
+    let read_token = u32::from_le_bytes(token_buf);
+    let exp_token = u32::from_le_bytes(nvram_bin[nvram_bin.len() - 4..].try_into().unwrap());
+    log::info!(
+        "bwfmd: [M2] NVRAM token @{token_addr:#010x}: read {read_token:#010x} (expected {exp_token:#010x})"
+    );
+    if read_token != exp_token {
+        log::error!("bwfmd: NVRAM token verification failed!");
+        process::exit(1);
+    }
+    log::info!("bwfmd: [M2] NVRAM download verified (token matched)");
+
     // Extract reset vector from the first 4 bytes of the firmware binary
     let rstvec = if bin_data.len() >= 4 {
         u32::from_le_bytes(bin_data[0..4].try_into().unwrap())
@@ -397,21 +489,33 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         0
     };
 
-    // Kickstart CR4 core
+    // Kickstart CR4 core (writes rstvec to RAM address 0, verifies readback, unhalts CR4)
     log::info!("bwfmd: [M2] Starting ARM CR4 core (rstvec={rstvec:#010x})...");
     if let Err(err) = bp.start_cr4(&mut sdhci, rstvec) {
         log::error!("bwfmd: failed to start ARM CR4 core: {err}");
         process::exit(1);
     }
 
+    // Inspect initial SDIO device core mailbox and interrupt state
+    if let Some(sdio_dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
+        let intstat = bp.read_reg32(&mut sdhci, sdio_dev.base + BWFM_SDPCMD_INTSTATUS).unwrap_or(0);
+        let tohost = bp.read_reg32(&mut sdhci, sdio_dev.base + BWFM_SDPCMD_TOHOSTMAILBOXDATA).unwrap_or(0);
+        log::info!("bwfmd: [M2] SDIO dev status after CR4 kickstart: INTSTATUS={intstat:#010x}, TOHOSTMAILBOX={tohost:#010x}");
+    }
+
     // Request HT clock
     log::info!("bwfmd: [M2] Requesting HT clock...");
     if let Err(err) = bp.request_ht_clock(&mut sdhci) {
         log::error!("bwfmd: failed to obtain HT clock: {err}");
+        if let Some(sdio_dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
+            let intstat = bp.read_reg32(&mut sdhci, sdio_dev.base + BWFM_SDPCMD_INTSTATUS).unwrap_or(0);
+            let tohost = bp.read_reg32(&mut sdhci, sdio_dev.base + BWFM_SDPCMD_TOHOSTMAILBOXDATA).unwrap_or(0);
+            log::error!("bwfmd: [DIAG] SDIO dev on HT fail: INTSTATUS={intstat:#010x}, TOHOSTMAILBOX={tohost:#010x}");
+        }
         process::exit(1);
     }
 
-    // Write protocol version 4 to SDIO device core mailbox
+    // Write protocol version 4 to SDIO device core mailbox (matching OpenBSD bwfm_sdio_attach)
     if let Some(sdio_dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
         let proto_ver_token = 4u32 << 16;
         log::info!("bwfmd: [M2] Writing SDPCM mailbox version 4 ({proto_ver_token:#010x}) to core {:#010x}...", sdio_dev.base);
@@ -442,8 +546,25 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         thread::sleep(Duration::from_millis(10));
     }
 
-    // Set watermark on Function 1
+    // Configure SDIO core host interrupt mask (matching OpenBSD bwfm_sdio_attach)
+    if let Some(sdio_dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
+        let intmask = SDPCMD_INTSTATUS_HMB_SW_MASK | SDPCMD_INTSTATUS_CHIPACTIVE;
+        log::info!("bwfmd: [M2] Configuring SDIO core HOSTINTMASK = {intmask:#010x}...");
+        if let Err(err) = bp.write_reg32(&mut sdhci, sdio_dev.base + BWFM_SDPCMD_HOSTINTMASK, intmask) {
+            log::warn!("bwfmd: failed to write HOSTINTMASK: {err}");
+        }
+    }
+
+    // Set watermark on Function 1 (matching OpenBSD bwfm_sdio_attach)
     let _ = sdhci.cmd52_write(1, 0x10008, 8);
+
+    // Read shared structure pointer at top of RAM (rambase + ramsize - 4)
+    let shaddr = bp.rambase + bp.ramsize as u32 - 4;
+    let mut shaddr_buf = [0u8; 4];
+    if let Ok(()) = bp.read_mem(&mut sdhci, shaddr, &mut shaddr_buf) {
+        let sh_ptr = u32::from_le_bytes(shaddr_buf);
+        log::info!("bwfmd: [M2] Shared structure pointer @{shaddr:#010x} = {sh_ptr:#010x}");
+    }
 
     // Setup SDPCM/BCDC control communication
     let mut tx_seq = 0u8;

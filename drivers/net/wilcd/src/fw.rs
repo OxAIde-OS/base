@@ -71,7 +71,10 @@ pub fn init_chip(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
     let boot_rb = sdhci.wilc_read_reg(WILC_CORTUS_BOOT_REGISTER).unwrap_or(0);
     log::info!("wilcd: configured Cortus boot reg 0xC0000: {boot_rb:#010x}");
 
-    // 3. For WILC3000, configure secondary boot register and read Boot ROM status
+    // 3. Reset NMI_STATE_REG (0x108C = 0) per DS70005353C Table 10-2 Step 5
+    let _ = sdhci.wilc_write_reg(WILC_NMI_STATE_REG, 0);
+
+    // 4. For WILC3000, configure secondary boot register and read Boot ROM status
     if chip.is_wilc3000() {
         sdhci.wilc_write_reg(WILC3000_CORTUS_BOOT_REGISTER_2, WILC_CORTUS_BOOT_FROM_IRAM)?;
         let boot2_rb = sdhci.wilc_read_reg(WILC3000_CORTUS_BOOT_REGISTER_2).unwrap_or(0);
@@ -320,10 +323,11 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
     };
     let d_vmm_stat = sdhci.wilc_read_reg(WILC_VMM_TBL_STATUS).unwrap_or(0);
     let d_vmm_ctl = sdhci.wilc_read_reg(WILC_VMM_CORE_CTL).unwrap_or(0);
+    let d_nmi_state = sdhci.wilc_read_reg(WILC_NMI_STATE_REG).unwrap_or(0);
     let d_fn1_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
     let d_fn1_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
     log::warn!(
-        "wilcd: DIAG PRE-POLL SNAPSHOT: RESET={d_reset:#010x}, BOOTROM={d_bootrom:#010x}, BOOT_C0000={d_boot1:#010x}, BOOT_4F0000={d_boot2:#010x}, GP0={d_gp0:#010x}, GP1={d_gp1:#010x}, VMM_CTL={d_vmm_ctl:#010x}, VMM_STAT={d_vmm_stat:#010x}, Fn1: FE={d_fn1_fe:#04x}, 04={d_fn1_04:#04x}"
+        "wilcd: DIAG PRE-POLL SNAPSHOT: RESET={d_reset:#010x}, BOOTROM={d_bootrom:#010x}, BOOT_C0000={d_boot1:#010x}, BOOT_4F0000={d_boot2:#010x}, GP0={d_gp0:#010x}, GP1={d_gp1:#010x}, VMM_CTL={d_vmm_ctl:#010x}, VMM_STAT={d_vmm_stat:#010x}, NMI_STATE={d_nmi_state:#010x}, Fn1: FE={d_fn1_fe:#04x}, 04={d_fn1_04:#04x}"
     );
 
     // 4. Polling loop with retry window
@@ -394,11 +398,45 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
             let data_sz = (sz_lo as u16) | (((sz_hi & 0x7F) as u16) << 8);
 
             if irq != 0 || data_sz != 0 {
+                let byte_count = (data_sz as usize) * 4;
                 log::info!(
-                    "wilcd: firmware signaled ready! IRQ flags {irq:#04x}, data size {data_sz} bytes ({:?} after start, {} polls)",
+                    "wilcd: firmware signaled ready! IRQ flags {irq:#04x}, data size {data_sz} words ({byte_count} bytes) ({:?} after start, {} polls)",
                     start.elapsed(),
                     poll_count
                 );
+
+                // Drain and log any startup data packet from Function 1 FIFO
+                if data_sz > 0 {
+                    let vmm_ctrl_reg = chip.vmm_tbl_ctrl_reg();
+                    let rx_vmm_val = chip.enable_rx_vmm_val();
+                    let _ = sdhci.cmd52_write(0, vmm_ctrl_reg, rx_vmm_val);
+                    let mut startup_buf = vec![0u8; byte_count];
+                    let read_res = sdhci.cmd53_read(1, 0, true, &mut startup_buf);
+                    let _ = sdhci.cmd52_write(0, vmm_ctrl_reg, 0x00);
+                    match read_res {
+                        Ok(()) => {
+                            log::info!(
+                                "wilcd: read startup packet ({} words / {} bytes): {:02x?}",
+                                data_sz,
+                                byte_count,
+                                &startup_buf[..32.min(startup_buf.len())]
+                            );
+                            let chunks = crate::transport::parse_rx_chunks(&startup_buf);
+                            for (ci, chunk) in chunks.iter().enumerate() {
+                                log::info!(
+                                    "wilcd: startup chunk #{ci}: msg_type={:#04x} ('{}'), msg_id={}, len={}",
+                                    chunk.msg_type,
+                                    chunk.msg_type as char,
+                                    chunk.msg_id,
+                                    chunk.payload.len()
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!("wilcd: reading startup packet failed: {err}");
+                        }
+                    }
+                }
 
                 // Acknowledge/clear interrupt flags if present
                 if irq != 0 {
@@ -446,11 +484,13 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
                     };
                     let vmm_status = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_STATUS).unwrap_or(0);
                     let vmm_core = sdhci.wilc_read_reg(regs::WILC_VMM_CORE_CTL).unwrap_or(0);
+                    let nmi_state = sdhci.wilc_read_reg(WILC_NMI_STATE_REG).unwrap_or(0);
+                    let init_finished = nmi_state == WILC_M2M_FINISH_INIT_STATE;
                     let fn1_stat = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
                     let fn1_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
 
                     log::info!(
-                        "wilcd: post-startup sync: MISC={post_misc:#010x}, INTR={post_intr:#010x}, notified {notify_reg:#06x}; state: RESET={glb_reset:#010x}, BOOTROM={bootrom_status:#010x}, GP0={gp_reg0:#010x}, GP1={gp_reg1:#010x}, VMM_CTL={vmm_core:#010x}, VMM_STAT={vmm_status:#010x}, Fn1: FE={fn1_stat:#04x}, 04={fn1_04:#04x}"
+                        "wilcd: post-startup sync: MISC={post_misc:#010x}, INTR={post_intr:#010x}, notified {notify_reg:#06x}; state: RESET={glb_reset:#010x}, BOOTROM={bootrom_status:#010x}, NMI_STATE={nmi_state:#010x} (init_finished={init_finished}), GP0={gp_reg0:#010x}, GP1={gp_reg1:#010x}, VMM_CTL={vmm_core:#010x}, VMM_STAT={vmm_status:#010x}, Fn1: FE={fn1_stat:#04x}, 04={fn1_04:#04x}"
                     );
 
                     if fn1_stat != 0 && fn1_stat != 0xFF {

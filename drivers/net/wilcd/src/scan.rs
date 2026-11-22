@@ -87,8 +87,11 @@ pub fn run_scan(sdhci: &mut Sdhci, chip: ChipModel) -> Result<ScanResult> {
     let start_scan = Instant::now();
     let scan_timeout = Duration::from_secs(8);
     let mut scan_complete_received = false;
+    let mut last_scan_log = Instant::now();
+    let mut poll_count: u32 = 0;
 
     while start_scan.elapsed() < scan_timeout {
+        poll_count += 1;
         if let Ok(Some(rx_buf)) = transport::rx_packet(sdhci, chip) {
             let chunks = transport::parse_rx_chunks(&rx_buf);
             for chunk in chunks {
@@ -148,15 +151,31 @@ pub fn run_scan(sdhci: &mut Sdhci, chip: ChipModel) -> Result<ScanResult> {
             break;
         }
 
+        if last_scan_log.elapsed() >= Duration::from_secs(2) {
+            last_scan_log = Instant::now();
+            log::info!(
+                "wilcd: scan in progress ({:?} elapsed, {} networks found so far across {} channels, {} polls)...",
+                start_scan.elapsed(),
+                discovered_networks.len(),
+                discovered_channels.len(),
+                poll_count
+            );
+        }
+
         thread::sleep(Duration::from_millis(10));
     }
 
     // 7. Query Site Survey Results (WID 0x3012) to retrieve firmware AP table
     log::info!("wilcd: querying site survey results (WID 0x3012)...");
     let cmd_results = wid::build_query_cmd(5, wid::WID_SITE_SURVEY_RESULTS);
-    if let Ok(resp) = transport::send_cmd_wait_resp(sdhci, chip, &cmd_results, 5, Duration::from_secs(3)) {
-        if let Some(data) = resp.get(&wid::WID_SITE_SURVEY_RESULTS) {
-            parse_site_survey_results(data, &mut discovered_networks, &mut discovered_channels);
+    match transport::send_cmd_wait_resp(sdhci, chip, &cmd_results, 5, Duration::from_secs(3)) {
+        Ok(resp) => {
+            if let Some(data) = resp.get(&wid::WID_SITE_SURVEY_RESULTS) {
+                parse_site_survey_results(data, &mut discovered_networks, &mut discovered_channels);
+            }
+        }
+        Err(err) => {
+            log::warn!("wilcd: query site survey results (WID 0x3012) returned error: {err}");
         }
     }
 
