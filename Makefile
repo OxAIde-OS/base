@@ -44,7 +44,7 @@ ifeq ($(TARGET),aarch64-unknown-redox)
 	# devicetree platform drivers (started by hwd from hwd.d/*.toml)
 	DRIVERS_BINS += pl061d genetd
 	# SD card (root filesystem): from the initfs hwd.d (hwd-initfs.toml)
-	INITFS_DRIVERS_BINS += sdhcid zynqmp-gpiod wilcd
+	INITFS_DRIVERS_BINS += sdhcid zynqmp-gpiod wilcd bwfmd
 endif
 
 # i915d links drivers/graphics/lkpi/out/liblkpi.a, built for x86_64 by

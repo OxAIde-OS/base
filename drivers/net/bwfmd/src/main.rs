@@ -1,0 +1,414 @@
+/*
+ * Copyright (c) 2010-2016 Broadcom Corporation
+ * Copyright (c) 2018 Patrick Wildt <patrick@blueri.se>
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+//! Broadcom FullMAC SDIO Wi-Fi driver daemon for Raspberry Pi 4 (BCM43455).
+//!
+//! Milestones M1 & M2:
+//! - M1: SDIO bring-up, F1 backplane window access, chip identification, EROM scan, ALP clock.
+//! - M2: ARM CR4 halt, RAM sizing, firmware & NVRAM download, CR4 startup, HT clock, F2 enable,
+//!       SDPCM/BCDC control channel, CLM blob upload, firmware version & MAC address query.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::thread;
+use std::time::Duration;
+
+use dt_interface::{DtDevice, Tree};
+use sdhcid::sdhci::{IrqWait, Sdhci};
+use syscall::{Error, Result, EIO, ETIMEDOUT};
+
+mod bcdc;
+mod chip;
+mod nvram;
+mod sdpcm;
+
+use chip::{Backplane, BWFM_AGENT_CORE_CHIPCOMMON, BWFM_AGENT_CORE_SDIO_DEV, BWFM_SDPCMD_TOSBMAILBOXDATA};
+
+/// Find firmware file (.bin, .txt, .clm_blob) across standard search paths.
+fn find_firmware_file(filename: &str) -> Option<PathBuf> {
+    let candidates = [
+        format!("/usr/lib/firmware/brcm/{filename}"),
+        format!("/lib/firmware/brcm/{filename}"),
+        format!("/scheme/initfs/lib/firmware/{filename}"),
+        format!("/scheme/initfs/lib/firmware/brcm/{filename}"),
+        format!("/usr/lib/firmware/{filename}"),
+    ];
+
+    for path in &candidates {
+        let p = Path::new(path);
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Send a BCDC control command over SDPCM on Function 2 and return the response payload.
+fn bcdc_transceive(
+    sdhci: &mut Sdhci,
+    cc_base: u32,
+    tx_seq: &mut u8,
+    msg: &[u8],
+) -> Result<Vec<u8>> {
+    let frame = sdpcm::pack_control_frame(*tx_seq, msg);
+    *tx_seq = tx_seq.wrapping_add(1);
+
+    // Send control frame on Function 2 (FIFO address from ChipCommon base)
+    sdhci.cmd53_write(2, cc_base, false, &frame)?;
+
+    // Wait and read response frame
+    let mut rx_buf = vec![0u8; 1536];
+    for _ in 0..100 {
+        thread::sleep(Duration::from_millis(5));
+        match sdhci.cmd53_read(2, cc_base, false, &mut rx_buf) {
+            Ok(()) => {
+                if let Ok((chan, _seq, payload)) = sdpcm::unpack_frame(&rx_buf) {
+                    if chan == sdpcm::SDPCM_CHANNEL_CONTROL {
+                        let (status, data) = bcdc::parse_dcmd_response(&payload)
+                            .map_err(|e| {
+                                log::warn!("bwfmd: BCDC parse error: {e}");
+                                Error::new(EIO)
+                            })?;
+                        if status != 0 {
+                            log::warn!("bwfmd: BCDC dcmd returned error status {status}");
+                            return Err(Error::new(EIO));
+                        }
+                        return Ok(data);
+                    }
+                }
+            }
+            Err(e) => {
+                log::debug!("bwfmd: waiting for BCDC response: {e}");
+            }
+        }
+    }
+
+    log::error!("bwfmd: timeout waiting for BCDC response");
+    Err(Error::new(ETIMEDOUT))
+}
+
+fn daemon(daemon: daemon::Daemon) -> ! {
+    common::setup_logging("net", "bwfm", "bwfmd", common::output_level(), common::file_level());
+
+    let device = DtDevice::from_env().expect("bwfmd: not started by hwd (no HWD_DT_PATH)");
+    log::info!("bwfmd: starting Broadcom Wi-Fi driver for {}", device.path);
+
+    // Ensure PIO mode is used for BCM2835 SDHCI
+    unsafe { env::set_var("SDHCI_PIO", "1") };
+
+    let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
+        let tree = Tree::parse(&dtb).ok()?;
+        let node = tree.find_path(&device.path)?;
+        tree.prop_u32(node, "clock-frequency")
+    });
+
+    let base = unsafe { device.map_reg(0) }.expect("bwfmd: failed to map registers");
+    let irq = match device.open_irq(0).map_err(|e| e.to_string()).and_then(|f| {
+        IrqWait::new(f).map_err(|e| format!("{}: irq wait: {e}", device.path))
+    }) {
+        Ok(irq) => Some(irq),
+        Err(err) => {
+            log::warn!("bwfmd: {err}; polling");
+            None
+        }
+    };
+
+    // =========================================================================
+    // MILESTONE 1: SDIO Bring-up and Chip Identification
+    // =========================================================================
+    log::info!("bwfmd: [M1] Initializing SDIO controller and card...");
+    let mut sdhci = match Sdhci::init_sdio(base, dt_clock, irq) {
+        Ok(s) => s,
+        Err(err) => {
+            log::error!("bwfmd: init_sdio failed: {err}");
+            daemon.ready();
+            process::exit(1);
+        }
+    };
+
+    let mut bp = Backplane::new();
+
+    // Request ALP clock
+    log::info!("bwfmd: [M1] Requesting ALP clock...");
+    if let Err(err) = bp.request_alp_clock(&mut sdhci) {
+        log::error!("bwfmd: failed to obtain ALP clock: {err}");
+        daemon.ready();
+        process::exit(1);
+    }
+
+    // Read chip ID and scan EROM table
+    log::info!("bwfmd: [M1] Scanning EROM table...");
+    if let Err(err) = bp.scan_erom(&mut sdhci) {
+        log::error!("bwfmd: EROM scan failed: {err}");
+        daemon.ready();
+        process::exit(1);
+    }
+
+    log::info!(
+        "bwfmd: [M1] Chip ID {:#06x} Rev {}, {} cores discovered",
+        bp.chip_id,
+        bp.chip_rev,
+        bp.cores.len()
+    );
+
+    let cc_core = match bp.get_core(BWFM_AGENT_CORE_CHIPCOMMON) {
+        Some(c) => c,
+        None => {
+            log::error!("bwfmd: ChipCommon core not found");
+            daemon.ready();
+            process::exit(1);
+        }
+    };
+
+    log::info!("bwfmd: M1 complete");
+
+    // Report readiness to initfs daemon manager before waiting for rootfs firmware files
+    daemon.ready();
+
+    // =========================================================================
+    // MILESTONE 2: Firmware Download, Execution, and Verification
+    // =========================================================================
+    log::info!("bwfmd: [M2] Locating firmware files...");
+
+    // Wait up to 60 seconds for firmware files if booting early from initfs
+    let mut bin_path = None;
+    let mut txt_path = None;
+    let mut clm_path = None;
+
+    for _ in 0..60 {
+        bin_path = find_firmware_file("brcmfmac43455-sdio.bin");
+        txt_path = find_firmware_file("brcmfmac43455-sdio.txt");
+        clm_path = find_firmware_file("brcmfmac43455-sdio.clm_blob");
+
+        if bin_path.is_some() && txt_path.is_some() && clm_path.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    let bin_path = match bin_path {
+        Some(p) => p,
+        None => {
+            log::error!("bwfmd: firmware binary brcmfmac43455-sdio.bin not found");
+            process::exit(1);
+        }
+    };
+    let txt_path = match txt_path {
+        Some(p) => p,
+        None => {
+            log::error!("bwfmd: NVRAM text file brcmfmac43455-sdio.txt not found");
+            process::exit(1);
+        }
+    };
+    let clm_path = match clm_path {
+        Some(p) => p,
+        None => {
+            log::error!("bwfmd: CLM blob file brcmfmac43455-sdio.clm_blob not found");
+            process::exit(1);
+        }
+    };
+
+    log::info!("bwfmd: [M2] Firmware binary: {}", bin_path.display());
+    log::info!("bwfmd: [M2] NVRAM file:       {}", txt_path.display());
+    log::info!("bwfmd: [M2] CLM blob:        {}", clm_path.display());
+
+    let bin_data = match fs::read(&bin_path) {
+        Ok(d) => d,
+        Err(err) => {
+            log::error!("bwfmd: failed to read {}: {err}", bin_path.display());
+            process::exit(1);
+        }
+    };
+    let txt_data = match fs::read(&txt_path) {
+        Ok(d) => d,
+        Err(err) => {
+            log::error!("bwfmd: failed to read {}: {err}", txt_path.display());
+            process::exit(1);
+        }
+    };
+    let clm_data = match fs::read(&clm_path) {
+        Ok(d) => d,
+        Err(err) => {
+            log::error!("bwfmd: failed to read {}: {err}", clm_path.display());
+            process::exit(1);
+        }
+    };
+
+    // Halt ARM CR4 core and calculate RAM size
+    if let Err(err) = bp.halt_cr4_and_size_ram(&mut sdhci) {
+        log::error!("bwfmd: failed to halt CR4 and size RAM: {err}");
+        process::exit(1);
+    }
+
+    // Download firmware binary to RAM
+    log::info!("bwfmd: [M2] Downloading firmware ({} bytes) to RAM {:#010x}...", bin_data.len(), bp.rambase);
+    if let Err(err) = bp.write_mem(&mut sdhci, bp.rambase, &bin_data) {
+        log::error!("bwfmd: firmware download failed: {err}");
+        process::exit(1);
+    }
+
+    // Convert and download NVRAM to top of RAM
+    let nvram_bin = nvram::nvram_convert(&txt_data);
+    let nvram_addr = (bp.rambase + bp.ramsize as u32).saturating_sub(nvram_bin.len() as u32);
+    log::info!(
+        "bwfmd: [M2] Downloading NVRAM ({} bytes converted) to RAM {:#010x}...",
+        nvram_bin.len(),
+        nvram_addr
+    );
+    if let Err(err) = bp.write_mem(&mut sdhci, nvram_addr, &nvram_bin) {
+        log::error!("bwfmd: NVRAM download failed: {err}");
+        process::exit(1);
+    }
+
+    // Extract reset vector from the first 4 bytes of the firmware binary
+    let rstvec = if bin_data.len() >= 4 {
+        u32::from_le_bytes(bin_data[0..4].try_into().unwrap())
+    } else {
+        0
+    };
+
+    // Kickstart CR4 core
+    log::info!("bwfmd: [M2] Starting ARM CR4 core (rstvec={rstvec:#010x})...");
+    if let Err(err) = bp.start_cr4(&mut sdhci, rstvec) {
+        log::error!("bwfmd: failed to start ARM CR4 core: {err}");
+        process::exit(1);
+    }
+
+    // Request HT clock
+    log::info!("bwfmd: [M2] Requesting HT clock...");
+    if let Err(err) = bp.request_ht_clock(&mut sdhci) {
+        log::error!("bwfmd: failed to obtain HT clock: {err}");
+        process::exit(1);
+    }
+
+    // Write protocol version 4 to SDIO device core mailbox
+    if let Some(sdio_dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
+        let proto_ver_token = 4u32 << 16;
+        log::info!("bwfmd: [M2] Writing SDPCM mailbox version 4 ({proto_ver_token:#010x}) to core {:#010x}...", sdio_dev.base);
+        if let Err(err) = bp.write_reg32(&mut sdhci, sdio_dev.base + BWFM_SDPCMD_TOSBMAILBOXDATA, proto_ver_token) {
+            log::warn!("bwfmd: mailbox write failed: {err}");
+        }
+    }
+
+    // Enable Function 2
+    log::info!("bwfmd: [M2] Enabling Function 2 (WLAN data)...");
+    let f2_en = sdhci.cmd52_read(0, 0x02).unwrap_or(0);
+    if let Err(err) = sdhci.cmd52_write(0, 0x02, f2_en | (1 << 2)) {
+        log::error!("bwfmd: failed to enable Function 2: {err}");
+        process::exit(1);
+    }
+
+    let f2_start = std::time::Instant::now();
+    loop {
+        let ready = sdhci.cmd52_read(0, 0x03).unwrap_or(0);
+        if ready & (1 << 2) != 0 {
+            log::info!("bwfmd: [M2] Function 2 ready (CCCR 0x03={ready:#04x})");
+            break;
+        }
+        if f2_start.elapsed() > Duration::from_secs(2) {
+            log::error!("bwfmd: timeout waiting for Function 2 ready");
+            process::exit(1);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Set watermark on Function 1
+    let _ = sdhci.cmd52_write(1, 0x10008, 8);
+
+    // Setup SDPCM/BCDC control communication
+    let mut tx_seq = 0u8;
+    let mut reqid = 1u16;
+
+    // Upload CLM blob in chunks
+    log::info!("bwfmd: [M2] Uploading CLM blob ({} bytes)...", clm_data.len());
+    let mut clm_off = 0;
+    let clm_total = clm_data.len();
+    while clm_off < clm_total {
+        let chunk_len = (clm_total - clm_off).min(bcdc::BWFM_DLOAD_MAX_LEN);
+        let chunk = &clm_data[clm_off..clm_off + chunk_len];
+        let is_first = clm_off == 0;
+        let is_last = clm_off + chunk_len == clm_total;
+
+        let clm_msg = bcdc::create_clmload_chunk(reqid, chunk, is_first, is_last);
+        reqid = reqid.wrapping_add(1);
+
+        if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &clm_msg) {
+            log::error!("bwfmd: clmload chunk at offset {clm_off} failed: {err}");
+            process::exit(1);
+        }
+
+        clm_off += chunk_len;
+    }
+    log::info!("bwfmd: [M2] CLM blob uploaded successfully ({clm_total} bytes)");
+
+    // Query firmware version
+    let ver_req = bcdc::create_iovar_get("ver", reqid, 256);
+    reqid = reqid.wrapping_add(1);
+    match bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &ver_req) {
+        Ok(ver_data) => {
+            let ver_str = String::from_utf8_lossy(&ver_data);
+            let cleaned = ver_str.trim_matches(char::from(0)).trim();
+            log::info!("bwfmd: firmware version: {cleaned}");
+        }
+        Err(err) => {
+            log::warn!("bwfmd: failed to query firmware version: {err}");
+        }
+    }
+
+    // Query MAC address
+    let mac_req = bcdc::create_iovar_get("cur_etheraddr", reqid, 6);
+    match bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mac_req) {
+        Ok(mac_data) if mac_data.len() >= 6 => {
+            log::info!(
+                "bwfmd: MAC address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                mac_data[0], mac_data[1], mac_data[2], mac_data[3], mac_data[4], mac_data[5]
+            );
+        }
+        Ok(_) => {
+            log::warn!("bwfmd: cur_etheraddr response was too short");
+        }
+        Err(err) => {
+            log::warn!("bwfmd: failed to query cur_etheraddr: {err}");
+        }
+    }
+
+    log::info!("bwfmd: M2 complete");
+
+    // Driver parked waiting for future M3/M4 events
+    loop {
+        thread::park();
+    }
+}
+
+fn main() {
+    common::init();
+    daemon::Daemon::new(daemon);
+}
+
+#[cfg(test)]
+#[no_mangle]
+pub extern "C" fn redox_munmap_v1(_addr: *mut (), _size: usize) -> isize {
+    0
+}
+
+#[cfg(test)]
+#[no_mangle]
+pub extern "C" fn redox_event_queue_destroy_v1(_fd: usize) -> isize {
+    0
+}

@@ -71,6 +71,7 @@ members = [
     "drivers/net/lan75xxd",
     "drivers/net/mrvl8897d",
     "drivers/net/wilcd",
+    "drivers/net/bwfmd",
     "drivers/net/rtl8139d",
     "drivers/net/rtl8168d",
     "drivers/net/virtio-netd",

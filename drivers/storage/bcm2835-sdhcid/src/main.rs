@@ -35,8 +35,31 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     let fdt = Fdt::new_unaligned(&dtb_data).unwrap();
     println!("DTB model = {}", fdt.root().model());
+
+    // Skip entirely when running on BCM2711 / Raspberry Pi 4, where the
+    // BCM2835 SDHCI controller belongs to the onboard Wi-Fi chip (bwfmd/sdhcid).
+    let is_bcm2711 = fdt
+        .root()
+        .compatible()
+        .all()
+        .any(|c| c == "brcm,bcm2711" || c == "raspberrypi,4-model-b");
+    if is_bcm2711 {
+        println!("bcm2835-sdhcid: bcm2711 / rpi4 board detected; exiting quietly");
+        daemon.ready();
+        process::exit(0);
+    }
+
     let with = ["brcm,bcm2835-sdhci"];
-    let compat_node = fdt.all_compatible(&with).next().unwrap();
+    let Some(compat_node) = fdt.all_compatible(&with).find(|node| {
+        match node.property::<fdt::properties::Status>() {
+            Some(status) => status.is_okay(),
+            None => true,
+        }
+    }) else {
+        println!("bcm2835-sdhcid: no active brcm,bcm2835-sdhci node found; exiting quietly");
+        daemon.ready();
+        process::exit(0);
+    };
     let reg = compat_node
         .reg()
         .unwrap()

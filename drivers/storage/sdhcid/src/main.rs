@@ -24,6 +24,64 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         // Single-threaded here, before anything reads the environment.
         unsafe { std::env::set_var("SDHCI_PIO", "1") };
     }
+    let is_bcm2835 = device
+        .compatible
+        .iter()
+        .any(|c| c == "brcm,bcm2835-sdhci" || c == "brcm,bcm2835-mmc");
+    if is_bcm2835 {
+        log::info!("sdhcid: {}: BCM2835 SDHCI controller detected (Pi 4 Wi-Fi)", device.path);
+        // Single-threaded here, before anything reads the environment.
+        unsafe { std::env::set_var("SDHCI_PIO", "1") };
+
+        // Pinmux & pull check for GPIO 34-39 (ALT3, pin 34 none, 35-39 pull-up)
+        // BCM2711 GPIO register block is at CPU address 0xfe200000
+        unsafe {
+            if let Ok(gpio_ptr) = common::physmap(
+                0xfe200000,
+                0x1000,
+                common::Prot::RW,
+                common::MemoryType::DeviceMemory,
+            ) {
+                let gpfsel3 = gpio_ptr.add(0x0c) as *mut u32;
+                let pup_pdn2 = gpio_ptr.add(0xec) as *mut u32;
+                let before_fsel3 = std::ptr::read_volatile(gpfsel3);
+                let before_pup = std::ptr::read_volatile(pup_pdn2);
+                log::info!(
+                    "sdhcid: rpi4 gpio: before GPFSEL3={before_fsel3:#010x}, PUP_PDN_CNTRL2={before_pup:#010x}"
+                );
+
+                // GPIO 34..=39: set to ALT3 (0b111)
+                let mut new_fsel3 = before_fsel3;
+                for pin in 34..=39 {
+                    let shift = (pin % 10) * 3;
+                    new_fsel3 &= !(0b111 << shift);
+                    new_fsel3 |= 0b111 << shift;
+                }
+                std::ptr::write_volatile(gpfsel3, new_fsel3);
+
+                // GPIO 34: CLK -> no pull (00)
+                // GPIO 35..=39: CMD, DAT0..3 -> pull-up (01)
+                let mut new_pup = before_pup;
+                let shift34 = (34 - 32) * 2;
+                new_pup &= !(0b11 << shift34);
+                for pin in 35..=39 {
+                    let shift = (pin - 32) * 2;
+                    new_pup &= !(0b11 << shift);
+                    new_pup |= 0b01 << shift;
+                }
+                std::ptr::write_volatile(pup_pdn2, new_pup);
+
+                let after_fsel3 = std::ptr::read_volatile(gpfsel3);
+                let after_pup = std::ptr::read_volatile(pup_pdn2);
+                log::info!(
+                    "sdhcid: rpi4 gpio: after GPFSEL3={after_fsel3:#010x}, PUP_PDN_CNTRL2={after_pup:#010x}"
+                );
+                let _ = libredox::call::munmap(gpio_ptr as *mut (), 0x1000);
+            } else {
+                log::warn!("sdhcid: failed to map BCM2711 GPIO registers at 0xfe200000");
+            }
+        }
+    }
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
         let tree = Tree::parse(&dtb).ok()?;
         let node = tree.find_path(&device.path)?;
@@ -80,6 +138,32 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                         cmd.env("INIT_NOTIFY", format!("{notify_fd}"));
                         let err = cmd.exec();
                         log::error!("sdhcid: failed to exec {wilcd_bin}: {err}");
+                        let _ = syscall::write(notify_fd as usize, &[0]);
+                        process::exit(1);
+                    } else if id.manfid.map(|(m, _)| m) == Some(0x02d0) {
+                        log::info!(
+                            "sdhcid: {}: Broadcom/Cypress Wi-Fi detected (manfid {:?}); launching bwfmd",
+                            device.path,
+                            id.manfid
+                        );
+                        let bwfmd_bin = if std::path::Path::new("/scheme/initfs/lib/drivers/bwfmd").exists() {
+                            "/scheme/initfs/lib/drivers/bwfmd"
+                        } else if std::path::Path::new("/usr/lib/drivers/bwfmd").exists() {
+                            "/usr/lib/drivers/bwfmd"
+                        } else {
+                            "bwfmd"
+                        };
+
+                        let notify_fd = daemon.into_raw_fd();
+                        if unsafe { libc::fcntl(notify_fd, libc::F_SETFD, 0) } == -1 {
+                            log::error!("sdhcid: cannot pass INIT_NOTIFY to bwfmd: {}", std::io::Error::last_os_error());
+                        }
+
+                        use std::os::unix::process::CommandExt;
+                        let mut cmd = process::Command::new(bwfmd_bin);
+                        cmd.env("INIT_NOTIFY", format!("{notify_fd}"));
+                        let err = cmd.exec();
+                        log::error!("sdhcid: failed to exec {bwfmd_bin}: {err}");
                         let _ = syscall::write(notify_fd as usize, &[0]);
                         process::exit(1);
                     }
