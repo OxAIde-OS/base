@@ -1,4 +1,7 @@
 //! Firmware parser, loader, and execution for Microchip WILC wireless chips.
+//!
+//! Reference: Microchip Harmony 3 wireless_wifi / ASF under Microchip Software License
+//! Agreement (SLA) and Microchip ATWILC hardware documentation.
 
 use std::collections::BTreeSet;
 use std::thread;
@@ -7,7 +10,7 @@ use std::time::{Duration, Instant};
 use sdhcid::sdhci::Sdhci;
 use syscall::{Error, Result, EIO, EINVAL, ETIMEDOUT};
 
-use crate::regs::*;
+use crate::regs::{self, *};
 
 pub struct FirmwareSection<'a> {
     pub addr: u32,
@@ -190,9 +193,30 @@ pub fn download_firmware(sdhci: &mut Sdhci, fw_bytes: &[u8]) -> Result<FwStats> 
 pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> Result<()> {
     // 1. Configure VMM core for SDIO
     sdhci.wilc_write_reg(WILC_VMM_CORE_CFG, VMM_CORE_CFG_SDIO)?;
-    log::info!("wilcd: configured VMM core register for SDIO");
+    log::info!("wilcd: configured VMM core register for SDIO (0x150014 = {VMM_CORE_CFG_SDIO:#010x})");
 
-    // 2. Release CPU reset (set bit 10 of WILC_GLB_RESET_0)
+    // 2. Chip-specific pre-reset configurations (Harmony 3 / Microchip reference):
+    if chip.is_wilc3000() {
+        // Sleep clock source RTC in WILC_GP_REG_1 (0x14A0)
+        sdhci.wilc_write_reg(WILC_GP_REG_1, WILC_HAVE_SLEEP_CLK_SRC_RTC)?;
+        log::info!("wilcd: configured WILC_GP_REG_1 (0x14A0) = {WILC_HAVE_SLEEP_CLK_SRC_RTC:#010x}");
+
+        // Disable power sequencer in WILC_MISC (0x1428 bit 8)
+        let misc_before = sdhci.wilc_read_reg(WILC_MISC).unwrap_or(0);
+        let misc_after = misc_before & !WILC_MISC_PWR_SEQ_DIS;
+        sdhci.wilc_write_reg(WILC_MISC, misc_after)?;
+        let misc_readback = sdhci.wilc_read_reg(WILC_MISC).unwrap_or(0);
+        log::info!("wilcd: disabled power sequencer in WILC_MISC (0x1428): {misc_before:#010x} -> {misc_readback:#010x}");
+
+        // Enable chip interrupts in WILC_INTR_ENABLE (0x1A00 bits 27..31)
+        let intr_before = sdhci.wilc_read_reg(WILC_INTR_ENABLE).unwrap_or(0);
+        let intr_after = intr_before | (0x1F << 27);
+        sdhci.wilc_write_reg(WILC_INTR_ENABLE, intr_after)?;
+        let intr_readback = sdhci.wilc_read_reg(WILC_INTR_ENABLE).unwrap_or(0);
+        log::info!("wilcd: enabled interrupts in WILC_INTR_ENABLE (0x1A00): {intr_before:#010x} -> {intr_readback:#010x}");
+    }
+
+    // 3. Release CPU reset (set bit 10 of WILC_GLB_RESET_0)
     let mut reset_val = sdhci.wilc_read_reg(WILC_GLB_RESET_0)?;
     reset_val |= GLB_RESET_0_CPU_RESET;
     sdhci.wilc_write_reg(WILC_GLB_RESET_0, reset_val)?;
@@ -294,11 +318,51 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
                     poll_count
                 );
 
-                // Acknowledge/clear interrupt flags on Function 1 if present
+                // Acknowledge/clear interrupt flags if present
                 if irq != 0 {
-                    if let Err(e) = sdhci.cmd52_write(1, irq_reg, irq) {
-                        log::warn!("wilcd: acknowledging IRQ flags {irq:#04x} failed: {e}");
+                    if chip.is_wilc3000() {
+                        // Method 3 (confirmed on board): Function 1 0xFE write 0x00
+                        let _ = sdhci.cmd52_write(1, irq_reg, 0x00);
+                        let post = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+                        log::info!("wilcd: IRQ flags cleared via Function 1 write 0x00: {irq:#04x} -> {post:#04x}");
+                    } else {
+                        let _ = sdhci.cmd52_write(0, regs::WILC1000_SDIO_VMM_TBL_CTRL_REG, irq);
+                        let post = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+                        log::info!("wilcd: verified IRQ flags ack: {irq:#04x} -> {post:#04x}");
                     }
+                }
+
+                // Drain Function 0 data size registers
+                let _ = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_LO);
+                let _ = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_HI);
+
+                // Post-startup verification & host wakeup notify
+                if chip.is_wilc3000() {
+                    let post_misc = sdhci.wilc_read_reg(WILC_MISC).unwrap_or(0);
+                    if (post_misc & WILC_MISC_PWR_SEQ_DIS) != 0 {
+                        log::warn!("wilcd: power sequencer bit re-asserted ({post_misc:#010x}), clearing...");
+                        let _ = sdhci.wilc_write_reg(WILC_MISC, post_misc & !WILC_MISC_PWR_SEQ_DIS);
+                    }
+                    let post_intr = sdhci.wilc_read_reg(WILC_INTR_ENABLE).unwrap_or(0);
+                    if (post_intr & (0x1F << 27)) != (0x1F << 27) {
+                        let _ = sdhci.wilc_write_reg(WILC_INTR_ENABLE, post_intr | (0x1F << 27));
+                    }
+                    let notify_reg = chip.host_wakeup_notify_reg();
+                    let _ = sdhci.wilc_write_reg(notify_reg, 1);
+
+                    // Settle delay for firmware internal RTOS and memory pool initialization
+                    thread::sleep(Duration::from_millis(20));
+
+                    // Diagnostic check of post-startup firmware state
+                    let glb_reset = sdhci.wilc_read_reg(WILC_GLB_RESET_0).unwrap_or(0);
+                    let gp_reg1 = sdhci.wilc_read_reg(WILC_GP_REG_1).unwrap_or(0);
+                    let vmm_status = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_STATUS).unwrap_or(0);
+                    let fn1_stat = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+                    let fn1_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
+
+                    log::info!(
+                        "wilcd: post-startup sync: MISC={post_misc:#010x}, INTR={post_intr:#010x}, notified {notify_reg:#06x}; state: RESET={glb_reset:#010x}, GP1={gp_reg1:#010x}, VMM_STAT={vmm_status:#010x}, Fn1: FE={fn1_stat:#04x}, 04={fn1_04:#04x}"
+                    );
                 }
                 return Ok(());
             }

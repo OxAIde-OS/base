@@ -13,6 +13,9 @@ use sdhcid::sdhci::{IrqWait, Sdhci};
 
 mod fw;
 mod regs;
+mod scan;
+mod transport;
+mod wid;
 
 use crate::regs::ChipModel;
 
@@ -123,7 +126,7 @@ fn chip_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
 
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("net", "wilc", "wilcd", common::output_level(), common::file_level());
-    log::info!("wilcd: starting Microchip WILC SDIO Wi-Fi driver (Milestone 1)");
+    log::info!("wilcd: starting Microchip WILC SDIO Wi-Fi driver (Milestone 2: Scan)");
 
     let device = DtDevice::from_env().expect("wilcd: not started by hwd (no HWD_DT_PATH)");
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
@@ -268,6 +271,20 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         "wilcd: M1 complete: {} firmware running successfully",
         chip.name()
     );
+
+    // 7. Milestone 2: Execute Wi-Fi channel scan and log discovered networks
+    match scan::run_scan(&mut sdhci, chip) {
+        Ok(res) => {
+            log::info!(
+                "wilcd: M2 complete: scan successful: discovered {} network(s) across {} channel(s)",
+                res.network_count,
+                res.channels.len()
+            );
+        }
+        Err(err) => {
+            log::error!("wilcd: M2 FAILED: scan sequence failed: {err}");
+        }
+    }
 
     // Loop waiting for events / subsequent milestone functionality
     loop {
