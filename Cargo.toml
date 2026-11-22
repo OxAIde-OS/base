@@ -65,6 +65,7 @@ members = [
 
     "drivers/net/driver-network",
     "drivers/net/e1000d",
+    "drivers/net/genetd",
     "drivers/net/ixgbed",
     "drivers/net/axged",
     "drivers/net/lan75xxd",

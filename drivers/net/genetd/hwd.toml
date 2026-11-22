@@ -1,0 +1,5 @@
+# BCM2711 (Raspberry Pi 4) GENET v5 Ethernet. Rootfs pass (hwd --spawn).
+[[drivers]]
+name = "Broadcom GENET v5"
+compatible = ["brcm,bcm2711-genet-v5", "brcm,genet-v5"]
+command = ["genetd"]
