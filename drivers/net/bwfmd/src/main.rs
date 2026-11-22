@@ -27,7 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dt_interface::{DtDevice, Tree};
 use sdhcid::sdhci::{IrqWait, Sdhci};
@@ -142,7 +142,35 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
     };
 
+    // =========================================================================
+    // DIAGNOSTIC (Suspect 4): Test CMD53 byte read on Function 0 (CCCR 0x00, 4 bytes)
+    // =========================================================================
+    log::info!("bwfmd: [DIAG] Step 1: Testing CMD53 byte read on Function 0 (CCCR 0x00, 4 bytes)...");
+    let mut cccr_buf = [0u8; 4];
+    match sdhci.cmd53_read(0, 0x00, true, &mut cccr_buf) {
+        Ok(()) => {
+            log::info!(
+                "bwfmd: [DIAG] CMD53 on Function 0 SUCCEEDED: {:02x?} (CCCR rev={:#x}, SD rev={:#x}, IOE={:#x}, IOR={:#x})",
+                cccr_buf,
+                cccr_buf[0],
+                cccr_buf[1],
+                cccr_buf[2],
+                cccr_buf[3]
+            );
+        }
+        Err(err) => {
+            log::error!("bwfmd: [DIAG] CMD53 on Function 0 FAILED: {err}");
+        }
+    }
+
     let mut bp = Backplane::new();
+
+    // =========================================================================
+    // DIAGNOSTIC (Suspect 2): Verify Function 1 ready state (CCCR 0x02/0x03)
+    // =========================================================================
+    let io_en = sdhci.cmd52_read(0, 0x02).unwrap_or(0xFF);
+    let io_rdy = sdhci.cmd52_read(0, 0x03).unwrap_or(0xFF);
+    log::info!("bwfmd: [M1] Function status before ALP request: IOEx (0x02)={io_en:#04x}, IORx (0x03)={io_rdy:#04x}");
 
     // Request ALP clock
     log::info!("bwfmd: [M1] Requesting ALP clock...");
@@ -152,8 +180,94 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         process::exit(1);
     }
 
+    let io_en_post = sdhci.cmd52_read(0, 0x02).unwrap_or(0xFF);
+    let io_rdy_post = sdhci.cmd52_read(0, 0x03).unwrap_or(0xFF);
+    log::info!("bwfmd: [M1] Function status after ALP request: IOEx (0x02)={io_en_post:#04x}, IORx (0x03)={io_rdy_post:#04x}");
+    if io_rdy_post & (1 << 1) == 0 {
+        log::warn!("bwfmd: Function 1 not ready in CCCR 0x03 ({io_rdy_post:#04x})! Waiting up to 1s...");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            let rdy = sdhci.cmd52_read(0, 0x03).unwrap_or(0xFF);
+            if rdy & (1 << 1) != 0 {
+                log::info!("bwfmd: Function 1 became ready (IORx={rdy:#04x}) in {:?}", start.elapsed());
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // =========================================================================
+    // DIAGNOSTIC (Rev4 Point 1): SBADDR set_window to 0x18000000
+    // =========================================================================
+    log::info!("bwfmd: [DIAG] Step 2: Setting SBADDR window to 0x18000000...");
+    if let Err(e) = bp.set_window(&mut sdhci, 0x18000000) {
+        log::error!("bwfmd: [DIAG] Step 2 set_window failed: {e}");
+    }
+
+    // =========================================================================
+    // DIAGNOSTIC (Rev4 Point 3): Test CMD52 byte reads of Chip ID (0x0000 vs 0x8000)
+    // =========================================================================
+    log::info!("bwfmd: [DIAG] Step 4: Testing CMD52 byte reads on Function 1 at 0x0000 and 0x8000...");
+    let c52_0 = [
+        sdhci.cmd52_read(1, 0x0000).unwrap_or(0xff),
+        sdhci.cmd52_read(1, 0x0001).unwrap_or(0xff),
+        sdhci.cmd52_read(1, 0x0002).unwrap_or(0xff),
+        sdhci.cmd52_read(1, 0x0003).unwrap_or(0xff),
+    ];
+    let c52_8k = [
+        sdhci.cmd52_read(1, 0x8000).unwrap_or(0xff),
+        sdhci.cmd52_read(1, 0x8001).unwrap_or(0xff),
+        sdhci.cmd52_read(1, 0x8002).unwrap_or(0xff),
+        sdhci.cmd52_read(1, 0x8003).unwrap_or(0xff),
+    ];
+    let val_0 = u32::from_le_bytes(c52_0);
+    let val_8k = u32::from_le_bytes(c52_8k);
+    log::info!(
+        "bwfmd: [DIAG] CMD52 @0x0000: {:02x?} (val={val_0:#010x}, id={:#06x}), @0x8000: {:02x?} (val={val_8k:#010x}, id={:#06x})",
+        c52_0, (val_0 & 0xffff) as u16,
+        c52_8k, (val_8k & 0xffff) as u16
+    );
+
+    // =========================================================================
+    // DIAGNOSTIC (Rev4 Point 5): Test CMD53 block-mode read on Function 1 (0x8000, 64 bytes)
+    // =========================================================================
+    log::info!("bwfmd: [DIAG] Step 5: Testing CMD53 block read on Function 1 (0x8000, 1 block = 64 bytes)...");
+    let mut block_buf = vec![0u8; 64];
+    match sdhci.cmd53_read(1, 0x8000, true, &mut block_buf) {
+        Ok(()) => {
+            let sig = u32::from_le_bytes([block_buf[0], block_buf[1], block_buf[2], block_buf[3]]);
+            log::info!(
+                "bwfmd: [DIAG] CMD53 block read on Function 1 SUCCEEDED: 1st word = {sig:#010x} (Chip ID {:#06x}, Rev {})",
+                (sig & 0xffff) as u16,
+                ((sig >> 16) & 0xf) as u8
+            );
+            log::info!("bwfmd: [DIAG] 64-byte block dump (first 16 bytes): {:02x?}", &block_buf[..16]);
+        }
+        Err(err) => {
+            log::error!("bwfmd: [DIAG] CMD53 block read on Function 1 FAILED: {err}");
+        }
+    }
+
+    // =========================================================================
+    // DIAGNOSTIC (Rev4 Point 2): Test CMD53 byte read on Function 1 at 0x0000 (no 0x8000 flag, 4 bytes)
+    // =========================================================================
+    log::info!("bwfmd: [DIAG] Step 6: Testing CMD53 byte read on Function 1 at 0x0000 (no 0x8000 flag, 4 bytes)...");
+    let mut no_flag_buf = [0u8; 4];
+    match sdhci.cmd53_read(1, 0x0000, true, &mut no_flag_buf) {
+        Ok(()) => {
+            let sig = u32::from_le_bytes(no_flag_buf);
+            log::info!(
+                "bwfmd: [DIAG] CMD53 byte read @0x0000 SUCCEEDED: {sig:#010x} (Chip ID {:#06x})",
+                (sig & 0xffff) as u16
+            );
+        }
+        Err(err) => {
+            log::error!("bwfmd: [DIAG] CMD53 byte read @0x0000 FAILED: {err}");
+        }
+    }
+
     // Read chip ID and scan EROM table
-    log::info!("bwfmd: [M1] Scanning EROM table...");
+    log::info!("bwfmd: [M1] Scanning EROM table and identifying chip...");
     if let Err(err) = bp.scan_erom(&mut sdhci) {
         log::error!("bwfmd: EROM scan failed: {err}");
         daemon.ready();

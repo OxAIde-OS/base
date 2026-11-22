@@ -247,7 +247,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     );
 
     // 5. Download firmware into chip SRAM
-    let stats = match fw::download_firmware(&mut sdhci, &fw_bytes) {
+    let stats = match fw::download_firmware(&mut sdhci, chip, &fw_bytes) {
         Ok(s) => s,
         Err(err) => {
             log::error!("wilcd: firmware download failed: {err}");
@@ -308,8 +308,16 @@ mod tests {
             Some(ChipModel::Wilc3000(0x0030_00D0))
         );
         assert_eq!(
+            ChipModel::Wilc3000(0x0030_00D0).doorbell_reg(),
+            0x0000_10B8
+        );
+        assert_eq!(
             ChipModel::from_id(0x0010_03A0),
             Some(ChipModel::Wilc1000(0x0010_03A0))
+        );
+        assert_eq!(
+            ChipModel::Wilc1000(0x0010_03A0).doorbell_reg(),
+            0x0000_10A8
         );
         assert_eq!(ChipModel::from_id(0x1234_5678), None);
     }

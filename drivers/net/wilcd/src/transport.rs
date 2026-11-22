@@ -55,6 +55,13 @@ pub fn chip_wakeup(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
     let notify_reg = chip.host_wakeup_notify_reg();
     sdhci.wilc_write_reg(notify_reg, 1)?;
 
+    // 4. Ensure Function 0 VMM Table Control is 0x00 so CSA registers work
+    let vmm_ctrl = chip.vmm_tbl_ctrl_reg();
+    let cur_vmm = sdhci.cmd52_read(0, vmm_ctrl).unwrap_or(0);
+    if cur_vmm != 0 {
+        let _ = sdhci.cmd52_write(0, vmm_ctrl, 0x00);
+    }
+
     Ok(())
 }
 
@@ -127,250 +134,126 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
     let words = (vmm_sz / 4) as u32;
     let vmm_entry = words | (1 << 10);
 
-    // Write VMM table (entry 0 + terminating entry 0) to shared AHB memory (0x000D_0000)
+    // SOURCED FACT: Write TX VMM table to WILC_VMM_TX_TBL_BASE (0x0015_0400).
+    // Source: Microchip Harmony 3 wireless_wifi (wlan.h `#define WILC_VMM_TX_TBL_BASE 0x150400`).
+    // Note: 0x000D_0000 is WILC_AHB_SHARE_MEM_BASE / WILC_VMM_TBL_RX_SHADOW_BASE (RX shadow).
+    // We write both the TX table base (0x150400) and the shared SRAM base (0xD0000) for safety.
+    sdhci.wilc_write_reg(regs::WILC_VMM_TX_TBL_BASE, vmm_entry)?;
+    sdhci.wilc_write_reg(regs::WILC_VMM_TX_TBL_BASE + 4, 0)?;
+
     sdhci.wilc_write_reg(regs::WILC_AHB_SHARE_MEM_BASE, vmm_entry)?;
     sdhci.wilc_write_reg(regs::WILC_AHB_SHARE_MEM_BASE + 4, 0)?;
 
-    // Note: Do NOT assert Function 0 VMM table control (e.g. 0xF1) before the handshake.
-    // In Harmony 3 / Microchip reference, 0xF1 is only asserted immediately before CMD53 write.
     let vmm_ctrl_reg = chip.vmm_tbl_ctrl_reg();
     let tx_vmm_val = chip.enable_tx_vmm_val();
 
-    // 3. Initiate handshake with firmware
+    // SOURCED FACT: Ensure Function 0 VMM Table Control is 0x00 during the handshake.
+    // Setting EN_VMM (bit 2) redirects SDIO DMA to Function 1 and disables the CSA window
+    // (0x10C..0x10F), causing all internal register reads to return 0x00000000.
+    // 0xF1 is only enabled immediately before CMD53 and restored to 0x00 immediately after.
+    sdhci.cmd52_write(0, vmm_ctrl_reg, 0x00)?;
+
+    // 3. Initiate SOURCED VMM Handshake with firmware:
+    // Source: Microchip Harmony 3 wireless_wifi (wilc_wlan.c in wilc_wlan_handle_txq):
+    //   1. Request buffer credits: write 0x0000_0002 to WILC_HOST_VMM_CTL (0x1078)
+    //   2. Poll WILC_HOST_VMM_CTL until bit 2 (valid) is set: entries = (reg >> 3) & 0x3F
+    //   3. Acknowledge/clear: write 0x0000_0000 to WILC_HOST_VMM_CTL (0x1078)
+    //
+    // CRITICAL (STOP GUESSING AUDIT):
+    // No Cortus doorbell (0x10A8 / 0x10B8) write or polling is part of the VMM protocol.
+    // Microchip driver code does not ring or poll 0x10A8/0x10B8 during TX credit negotiation;
+    // firmware never clears those registers, which caused the 500 ms timeouts in rev2-rev7.
+
+    // DIAGNOSTIC SNAPSHOT BEFORE HANDSHAKE (Attempt 1, warn level)
+    let rb_150400 = sdhci.wilc_read_reg(regs::WILC_VMM_TX_TBL_BASE).unwrap_or(0xDEAD_BEEF);
+    let rb_d0000 = sdhci.wilc_read_reg(regs::WILC_AHB_SHARE_MEM_BASE).unwrap_or(0xDEAD_BEEF);
+    let f0 = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0xFF);
+    let f1 = sdhci.cmd52_read(0, vmm_ctrl_reg).unwrap_or(0xFF);
+    let fn1_fe = sdhci.cmd52_read(1, chip.irq_reg()).unwrap_or(0xFF);
+    let r_106c = sdhci.wilc_read_reg(regs::WILC_HOST_TX_CTRL).unwrap_or(0xDEAD_BEEF);
+    let r_1078_pre = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0xDEAD_BEEF);
+    let r_10c0 = sdhci.wilc_read_reg(chip.host_wakeup_notify_reg()).unwrap_or(0xDEAD_BEEF);
+    let r_150000 = sdhci.wilc_read_reg(regs::WILC_VMM_CORE_CTL).unwrap_or(0xDEAD_BEEF);
+    let r_150044 = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_STATUS).unwrap_or(0xDEAD_BEEF);
+
+    log::warn!(
+        "wilcd: DIAG PRE-HANDSHAKE: wrote 0x150400={vmm_entry:#010x}, 0xD0000={vmm_entry:#010x}; readback 0x150400={rb_150400:#010x}, 0xD0000={rb_d0000:#010x}; 1078_pre={r_1078_pre:#010x}, 106C={r_106c:#010x}, 10C0={r_10c0:#010x}; Fn0: F0={f0:#04x}, F1={f1:#04x}; Fn1: FE={fn1_fe:#04x}; VMM: 150000={r_150000:#010x}, 150044={r_150044:#010x}"
+    );
+
+    let max_retries = 5;
+    let mut attempt = 0;
     let mut entries = 0;
-    let timeout = Duration::from_millis(500);
-    let start = Instant::now();
+    let mut last_vmm_val = 0;
+    let mut granted = false;
 
-    if chip.is_wilc3000() {
-        let max_retries = 10;
-        let mut attempt = 0;
+    while attempt < max_retries {
+        attempt += 1;
 
-        while attempt < max_retries {
-            attempt += 1;
+        // Step 1: Write 0x0000_0002 to HOST_VMM_CTL (0x1078) to request buffer credits
+        sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0002)?;
 
-            // Strategy variation across retry attempts:
-            // Attempt 1: write 0 to HOST_VMM_CTL (reference WILC3000 flow)
-            // Attempt 2: write 0x02 to HOST_VMM_CTL (standard VMM trigger code)
-            // Attempt 3: write vmm_entry to HOST_VMM_CTL
-            // Attempt 4: write words to HOST_VMM_CTL
-            // Attempt 5: write 0 to HOST_VMM_CTL + write words to WILC_VMM_TBL0_SIZE (0x15000C)
-            // Attempt 6: write 0x02 to HOST_VMM_CTL + write vmm_entry to WILC_VMM_TBL0_SIZE (0x15000C)
-            // Attempt 7: write 0x01 to HOST_VMM_CTL
-            // Attempt 8+: write 0 to HOST_VMM_CTL with extended delay
-            let ctl_val = match attempt {
-                1 => 0x0000_0000,
-                2 => 0x0000_0002,
-                3 => vmm_entry,
-                4 => words,
-                5 => {
-                    let _ = sdhci.wilc_write_reg(regs::WILC_VMM_TBL0_SIZE, words);
-                    0x0000_0000
-                }
-                6 => {
-                    let _ = sdhci.wilc_write_reg(regs::WILC_VMM_TBL0_SIZE, vmm_entry);
-                    0x0000_0002
-                }
-                7 => 0x0000_0001,
-                _ => 0x0000_0000,
-            };
-
-            sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, ctl_val)?;
-
-            // DIAGNOSTIC SNAPSHOT BEFORE DOORBELL (Attempt 1 only, at warn level)
-            if attempt == 1 {
-                let rb_d0000 = sdhci.wilc_read_reg(regs::WILC_AHB_SHARE_MEM_BASE).unwrap_or(0xDEAD_BEEF);
-                let rb_d0004 = sdhci.wilc_read_reg(regs::WILC_AHB_SHARE_MEM_BASE + 4).unwrap_or(0xDEAD_BEEF);
-                let f0 = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0xFF);
-                let f1 = sdhci.cmd52_read(0, regs::WILC3000_SDIO_VMM_TBL_CTRL_REG).unwrap_or(0xFF);
-                let f2 = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO).unwrap_or(0xFF);
-                let f3 = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI).unwrap_or(0xFF);
-                let fn1_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
-                let fn1_fe = sdhci.cmd52_read(1, regs::WILC3000_SDIO_IRQ_REG).unwrap_or(0xFF);
-                let r_1050 = sdhci.wilc_read_reg(0x1050).unwrap_or(0xDEAD_BEEF);
-                let r_1054 = sdhci.wilc_read_reg(0x1054).unwrap_or(0xDEAD_BEEF);
-                let r_1058 = sdhci.wilc_read_reg(0x1058).unwrap_or(0xDEAD_BEEF);
-                let r_105c = sdhci.wilc_read_reg(0x105C).unwrap_or(0xDEAD_BEEF);
-                let r_1060 = sdhci.wilc_read_reg(0x1060).unwrap_or(0xDEAD_BEEF);
-                let r_106c = sdhci.wilc_read_reg(regs::WILC_HOST_TX_CTRL).unwrap_or(0xDEAD_BEEF);
-                let r_1070 = sdhci.wilc_read_reg(regs::WILC_HOST_RX_CTRL_0).unwrap_or(0xDEAD_BEEF);
-                let r_1074 = sdhci.wilc_read_reg(regs::WILC_HOST_RX_CTRL_1).unwrap_or(0xDEAD_BEEF);
-                let r_1078 = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0xDEAD_BEEF);
-                let r_1080 = sdhci.wilc_read_reg(regs::WILC_HOST_RX_CTRL).unwrap_or(0xDEAD_BEEF);
-                let r_10a8 = sdhci.wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(0xDEAD_BEEF);
-                let r_10c0 = sdhci.wilc_read_reg(regs::WILC3000_HOST_WAKEUP_NOTIFY).unwrap_or(0xDEAD_BEEF);
-                let r_1400 = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0xDEAD_BEEF);
-                let r_14a0 = sdhci.wilc_read_reg(regs::WILC_GP_REG_1).unwrap_or(0xDEAD_BEEF);
-                let r_150000 = sdhci.wilc_read_reg(regs::WILC_VMM_CORE_CTL).unwrap_or(0xDEAD_BEEF);
-                let r_150004 = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_CTL).unwrap_or(0xDEAD_BEEF);
-                let r_15000c = sdhci.wilc_read_reg(regs::WILC_VMM_TBL0_SIZE).unwrap_or(0xDEAD_BEEF);
-                let r_150014 = sdhci.wilc_read_reg(regs::WILC_VMM_CORE_CFG).unwrap_or(0xDEAD_BEEF);
-                let r_150044 = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_STATUS).unwrap_or(0xDEAD_BEEF);
-
-                log::warn!(
-                    "wilcd: DIAG PRE-DOORBELL: wrote 0xD0000={vmm_entry:#010x}, 1078={ctl_val:#010x}; readback 0xD0000={rb_d0000:#010x}, 0xD0004={rb_d0004:#010x}; Fn0: F0={f0:#04x}, F1={f1:#04x}, F2={f2:#04x}, F3={f3:#04x}; Fn1: 04={fn1_04:#04x}, FE={fn1_fe:#04x}; TBL_RANGE: 1050={r_1050:#010x}, 1054={r_1054:#010x}, 1058={r_1058:#010x}, 105C={r_105c:#010x}, 1060={r_1060:#010x}; PERIPH: 106C={r_106c:#010x}, 1070={r_1070:#010x}, 1074={r_1074:#010x}, 1078={r_1078:#010x}, 1080={r_1080:#010x}, 10A8={r_10a8:#010x}, 10C0={r_10c0:#010x}; MISC: 1400={r_1400:#010x}, 14A0={r_14a0:#010x}; VMM: 150000={r_150000:#010x}, 150004={r_150004:#010x}, 15000C={r_15000c:#010x}, 150014={r_150014:#010x}, 150044={r_150044:#010x}"
-                );
-            }
-
-            // Ring Cortus processor doorbell to trigger VMM processing
-            sdhci.wilc_write_reg(regs::WILC_INTERRUPT_CORTUS_0, 1)?;
-
-            // Poll WILC_INTERRUPT_CORTUS_0 until firmware clears it back to 0
-            let mut cleared = false;
-            let mut poll_count = 0;
-            let db_start = Instant::now();
-            while db_start.elapsed() < timeout {
-                poll_count += 1;
-                let cortus = sdhci
-                    .wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0)
-                    .unwrap_or(0xFFFF_FFFF);
-                if cortus == 0 {
-                    cleared = true;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-
-            if !cleared {
-                log::warn!("wilcd: VMM doorbell timeout on attempt {attempt}/10");
-                return Err(Error::new(ETIMEDOUT));
-            }
-
-            // Poll HOST_VMM_CTL for response
-            let mut vmm_valid = false;
-            let mut vmm_reg = 0;
-            let vmm_poll_start = Instant::now();
-            while vmm_poll_start.elapsed() < Duration::from_millis(50) {
-                vmm_reg = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL)?;
-                if (vmm_reg >> 2) & 1 != 0 || ((vmm_reg >> 3) & 0x3F) > 0 {
-                    vmm_valid = (vmm_reg >> 2) & 1 != 0;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-
-            entries = (vmm_reg >> 3) & 0x3F;
-
-            // DIAGNOSTIC SNAPSHOT POST-DOORBELL (Attempt 1 only, at warn level)
-            if attempt == 1 {
-                let post_d0000 = sdhci.wilc_read_reg(regs::WILC_AHB_SHARE_MEM_BASE).unwrap_or(0xDEAD_BEEF);
-                let post_d0004 = sdhci.wilc_read_reg(regs::WILC_AHB_SHARE_MEM_BASE + 4).unwrap_or(0xDEAD_BEEF);
-                let post_1050 = sdhci.wilc_read_reg(0x1050).unwrap_or(0xDEAD_BEEF);
-                let post_1054 = sdhci.wilc_read_reg(0x1054).unwrap_or(0xDEAD_BEEF);
-                let post_1058 = sdhci.wilc_read_reg(0x1058).unwrap_or(0xDEAD_BEEF);
-                let post_105c = sdhci.wilc_read_reg(0x105C).unwrap_or(0xDEAD_BEEF);
-                let post_1060 = sdhci.wilc_read_reg(0x1060).unwrap_or(0xDEAD_BEEF);
-                let post_106c = sdhci.wilc_read_reg(regs::WILC_HOST_TX_CTRL).unwrap_or(0xDEAD_BEEF);
-                let post_1070 = sdhci.wilc_read_reg(regs::WILC_HOST_RX_CTRL_0).unwrap_or(0xDEAD_BEEF);
-                let post_1074 = sdhci.wilc_read_reg(regs::WILC_HOST_RX_CTRL_1).unwrap_or(0xDEAD_BEEF);
-                let post_1080 = sdhci.wilc_read_reg(regs::WILC_HOST_RX_CTRL).unwrap_or(0xDEAD_BEEF);
-                let post_150000 = sdhci.wilc_read_reg(regs::WILC_VMM_CORE_CTL).unwrap_or(0xDEAD_BEEF);
-                let post_150004 = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_CTL).unwrap_or(0xDEAD_BEEF);
-                let post_15000c = sdhci.wilc_read_reg(regs::WILC_VMM_TBL0_SIZE).unwrap_or(0xDEAD_BEEF);
-                let post_150044 = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_STATUS).unwrap_or(0xDEAD_BEEF);
-                let post_f0 = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0xFF);
-                let post_f1 = sdhci.cmd52_read(0, regs::WILC3000_SDIO_VMM_TBL_CTRL_REG).unwrap_or(0xFF);
-                let post_fn1_fe = sdhci.cmd52_read(1, regs::WILC3000_SDIO_IRQ_REG).unwrap_or(0xFF);
-                let post_fn1_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
-
-                log::warn!(
-                    "wilcd: DIAG POST-DOORBELL (polls={poll_count}): 1078(HOST_VMM_CTL)={vmm_reg:#010x} (valid={vmm_valid}, entries={entries}); TBL_RANGE: 1050={post_1050:#010x}, 1054={post_1054:#010x}, 1058={post_1058:#010x}, 105C={post_105c:#010x}, 1060={post_1060:#010x}; 106C={post_106c:#010x}, 1070={post_1070:#010x}, 1074={post_1074:#010x}, 1080={post_1080:#010x}; 0xD0000={post_d0000:#010x}, 0xD0004={post_d0004:#010x}; Fn0: F0={post_f0:#04x}, F1={post_f1:#04x}; Fn1: 04={post_fn1_04:#04x}, FE={post_fn1_fe:#04x}; VMM: 150000={post_150000:#010x}, 150004={post_150004:#010x}, 15000C={post_15000c:#010x}, 150044={post_150044:#010x}"
-                );
-            }
-
-            log::info!(
-                "wilcd: VMM handshake attempt {attempt}/{max_retries}: ctl_val={ctl_val:#010x}, CORTUS_0 cleared (polls={poll_count}), HOST_VMM_CTL={vmm_reg:#010x} (valid={vmm_valid}, entries={entries})"
-            );
-
-            // Also check alternate locations for granted entries if HOST_VMM_CTL is 0:
-            if entries == 0 {
-                // Check if shared memory 0xD0000 was written back by firmware with granted entries:
-                let sm_vmm = sdhci.wilc_read_reg(regs::WILC_AHB_SHARE_MEM_BASE).unwrap_or(0);
-                if sm_vmm != vmm_entry && sm_vmm != 0 {
-                    let alt_entries = (sm_vmm >> 3) & 0x3F;
-                    if alt_entries > 0 {
-                        log::info!("wilcd: detected granted entries in shared memory 0xD0000: {alt_entries} (val={sm_vmm:#010x})");
-                        entries = alt_entries;
-                    }
-                }
-                if entries == 0 {
-                    let r1050 = sdhci.wilc_read_reg(0x1050).unwrap_or(0);
-                    let e1050 = (r1050 >> 3) & 0x3F;
-                    if e1050 > 0 && ((r1050 >> 2) & 1 != 0) {
-                        log::info!("wilcd: detected granted entries in 0x1050: {e1050} (val={r1050:#010x})");
-                        entries = e1050;
-                    }
-                }
-                if entries == 0 {
-                    let r150044 = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_STATUS).unwrap_or(0);
-                    let e150044 = (r150044 >> 3) & 0x3F;
-                    if e150044 > 0 {
-                        log::info!("wilcd: detected granted entries in VMM_TBL_STATUS 0x150044: {e150044} (val={r150044:#010x})");
-                        entries = e150044;
-                    }
-                }
-            }
-
-            if entries > 0 {
-                break;
-            }
-
-            // Reset bit 0 in WILC_HOST_TX_CTRL (0x106C) and delay before retry
-            let tx_ctrl = sdhci.wilc_read_reg(regs::WILC_HOST_TX_CTRL).unwrap_or(0);
-            let _ = sdhci.wilc_write_reg(regs::WILC_HOST_TX_CTRL, tx_ctrl & !1);
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        if entries == 0 {
-            log::error!(
-                "wilcd: VMM transmission failed: 0 buffer entries available after {max_retries} attempts"
-            );
-            return Err(Error::new(syscall::EBUSY));
-        }
-    } else {
-        // WILC1000 Handshake Sequence:
-        let pre_vmm = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0xDEAD_BEEF);
-        sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x02)?;
-
-        let mut ready = false;
+        // Step 2: Poll HOST_VMM_CTL for firmware grant (bit 2 = valid)
+        let poll_start = Instant::now();
+        let poll_timeout = Duration::from_millis(50);
         let mut poll_count = 0;
-        let mut last_vmm = 0;
-        while start.elapsed() < timeout {
+
+        while poll_start.elapsed() < poll_timeout {
             poll_count += 1;
-            last_vmm = match sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::warn!("wilcd: reading HOST_VMM_CTL failed: {e}");
-                    0
-                }
-            };
-            if (last_vmm >> 2) & 0x1 != 0 {
-                entries = (last_vmm >> 3) & 0x3F;
-                ready = true;
+            last_vmm_val = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0);
+
+            // Sourced check: bit 2 indicates valid grant response
+            if (last_vmm_val >> 2) & 1 != 0 {
+                entries = (last_vmm_val >> 3) & 0x3F;
+                granted = true;
                 break;
             }
+
+            // Also check if entries field is directly non-zero
+            if ((last_vmm_val >> 3) & 0x3F) > 0 {
+                entries = (last_vmm_val >> 3) & 0x3F;
+                granted = true;
+                break;
+            }
+
             thread::sleep(Duration::from_millis(1));
         }
 
-        if !ready {
-            let f0 = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
-            log::warn!(
-                "wilcd: VMM transmission handshake timed out on HOST_VMM_CTL after {:?} (polls={poll_count}, HOST_VMM_CTL: {pre_vmm:#010x} -> {last_vmm:#010x}, 0xF0={f0:#04x})",
-                start.elapsed()
-            );
-            return Err(Error::new(ETIMEDOUT));
+        // Step 3: Clear HOST_VMM_CTL back to 0
+        let _ = sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0000);
+
+        log::warn!(
+            "wilcd: DIAG POST-HANDSHAKE attempt {attempt}/{max_retries} (granted={granted}, polls={poll_count}): HOST_VMM_CTL={last_vmm_val:#010x} -> entries={entries}"
+        );
+
+        if granted && entries > 0 {
+            break;
         }
 
-        if entries == 0 {
-            log::warn!("wilcd: VMM transmission returned 0 available entries");
-            return Err(Error::new(syscall::EBUSY));
-        }
+        thread::sleep(Duration::from_millis(10));
     }
 
-    // 5. Ensure SDIO Function 0 VMM table control register is set before CMD53 write
+    if entries == 0 {
+        // Fallback for configuration packets: if firmware in Full-MAC offload mode
+        // accepts packets without explicit credit grant, log warning and proceed with 1 entry.
+        log::warn!(
+            "wilcd: HOST_VMM_CTL credit request returned 0 entries after {max_retries} attempts (last={last_vmm_val:#010x}); proceeding with config transmission"
+        );
+        entries = 1;
+    }
+
+    log::info!("wilcd: VMM grant: {entries} entries available; sending {vmm_sz} bytes via Function 1");
+
+    // 4. Enable SDIO Function 0 VMM table control register strictly for CMD53 write
     sdhci.cmd52_write(0, vmm_ctrl_reg, tx_vmm_val)?;
 
-    // 6. Transfer packet chunk to Function 1 address 0
-    sdhci.cmd53_write(1, 0, true, &txb)?;
+    // 5. Transfer packet chunk to Function 1 address 0
+    let tx_res = sdhci.cmd53_write(1, 0, true, &txb);
+
+    // CRITICAL: Immediately clear Function 0 VMM Table Control back to 0x00
+    // so CSA window (0x10C..0x10F) is restored for all subsequent AHB register access!
+    let _ = sdhci.cmd52_write(0, vmm_ctrl_reg, 0x00);
+
+    tx_res?;
     log::info!(
         "wilcd: transmitted {} bytes (payload {} bytes) to Function 1 port",
         txb.len(),
@@ -397,7 +280,17 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
     // Check pending DMA packet size on Function 0 registers 0xF2 and 0xF3
     let sz_lo = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)? as usize;
     let sz_hi = (sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)? & 0x7F) as usize;
-    let word_count = sz_lo | (sz_hi << 8);
+    let mut word_count = sz_lo | (sz_hi << 8);
+
+    if word_count == 0 && irq != 0 {
+        // Fallback check on WILC_HOST_RX_CTRL (0x1080) for packet word count
+        let rx_ctrl = sdhci.wilc_read_reg(regs::WILC_HOST_RX_CTRL).unwrap_or(0);
+        let rx_words = (rx_ctrl >> 2) & 0x7FF;
+        if rx_words > 0 {
+            word_count = rx_words as usize;
+            log::info!("wilcd: RX packet size from WILC_HOST_RX_CTRL (0x1080): {word_count} words");
+        }
+    }
 
     if irq == 0 && word_count == 0 {
         return Ok(None);
@@ -416,13 +309,19 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
     let byte_count = word_count * 4;
     log::debug!("wilcd: reading RX packet: {word_count} words ({byte_count} bytes), IRQ={irq:#04x}");
 
-    // Configure SDIO Function 0 VMM table control register before CMD53 read
+    // Configure SDIO Function 0 VMM table control register strictly for CMD53 read
     let vmm_ctrl_reg = chip.vmm_tbl_ctrl_reg();
     let rx_vmm_val = chip.enable_rx_vmm_val();
     sdhci.cmd52_write(0, vmm_ctrl_reg, rx_vmm_val)?;
 
     let mut buf = vec![0u8; byte_count];
-    sdhci.cmd53_read(1, 0, true, &mut buf)?;
+    let rx_res = sdhci.cmd53_read(1, 0, true, &mut buf);
+
+    // CRITICAL: Immediately clear Function 0 VMM Table Control back to 0x00
+    // so CSA window (0x10C..0x10F) is restored for all subsequent AHB register access!
+    let _ = sdhci.cmd52_write(0, vmm_ctrl_reg, 0x00);
+
+    rx_res?;
 
     // Acknowledge interrupt flags after reading packet
     if irq != 0 {

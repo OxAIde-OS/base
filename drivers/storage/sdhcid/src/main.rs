@@ -42,8 +42,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 common::Prot::RW,
                 common::MemoryType::DeviceMemory,
             ) {
-                let gpfsel3 = gpio_ptr.add(0x0c) as *mut u32;
-                let pup_pdn2 = gpio_ptr.add(0xec) as *mut u32;
+                // physmap returns *mut (), so cast to *mut u8 for correct byte-offset arithmetic
+                let gpio_base = gpio_ptr as *mut u8;
+                let gpfsel3 = gpio_base.add(0x0c) as *mut u32;
+                let pup_pdn2 = gpio_base.add(0xec) as *mut u32;
                 let before_fsel3 = std::ptr::read_volatile(gpfsel3);
                 let before_pup = std::ptr::read_volatile(pup_pdn2);
                 log::info!(
@@ -53,7 +55,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 // GPIO 34..=39: set to ALT3 (0b111)
                 let mut new_fsel3 = before_fsel3;
                 for pin in 34..=39 {
-                    let shift = (pin % 10) * 3;
+                    let shift = (pin - 30) * 3;
                     new_fsel3 &= !(0b111 << shift);
                     new_fsel3 |= 0b111 << shift;
                 }
@@ -162,6 +164,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                         use std::os::unix::process::CommandExt;
                         let mut cmd = process::Command::new(bwfmd_bin);
                         cmd.env("INIT_NOTIFY", format!("{notify_fd}"));
+                        if let Ok(val) = std::env::var("SDIO_1BIT") {
+                            cmd.env("SDIO_1BIT", val);
+                        }
+                        if let Ok(val) = std::env::var("SDHCI_1BIT") {
+                            cmd.env("SDHCI_1BIT", val);
+                        }
                         let err = cmd.exec();
                         log::error!("sdhcid: failed to exec {bwfmd_bin}: {err}");
                         let _ = syscall::write(notify_fd as usize, &[0]);

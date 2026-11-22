@@ -292,8 +292,9 @@ pub struct Sdhci {
     blocks: u64,
     dma: Option<AdmaState>,
     quirk_32bit: bool,
-    shadow_transfer_mode: Cell<u16>,
-    shadow_block_size: Cell<u16>,
+    shadow_blksz_and_count: Cell<u32>,
+    need_update_blk: Cell<bool>,
+    shadow_cmd_and_mode: Cell<u32>,
     func_block_sizes: [u16; 8],
 }
 
@@ -314,10 +315,16 @@ impl Sdhci {
         let reg_base = if function == 0 { 0x10 } else { function * 0x100 + 0x10 };
         self.cmd52_write(0, reg_base, (size & 0xFF) as u8)?;
         self.cmd52_write(0, reg_base + 1, ((size >> 8) & 0xFF) as u8)?;
+        let r_lsb = self.cmd52_read(0, reg_base).unwrap_or(0xFF);
+        let r_msb = self.cmd52_read(0, reg_base + 1).unwrap_or(0xFF);
+        let r_size = (r_msb as u16) << 8 | (r_lsb as u16);
         if (function as usize) < self.func_block_sizes.len() {
             self.func_block_sizes[function as usize] = size;
         }
-        log::info!("sdhcid: set SDIO function {function} block size to {size}");
+        log::info!(
+            "sdhcid: SDIO fn {function} block size: wrote {size}, readback {r_size} (FBR {reg_base:#x}={r_lsb:#04x}, {:#x}={r_msb:#04x})",
+            reg_base + 1
+        );
         Ok(())
     }
 
@@ -352,25 +359,50 @@ impl Sdhci {
     }
     fn r16(&self, reg: usize) -> u16 {
         if self.quirk_32bit {
-            let aligned = reg & !3;
-            let shift = (reg & 3) * 8;
-            ((self.r32(aligned) >> shift) & 0xFFFF) as u16
+            if (reg == BLOCK_SIZE || reg == BLOCK_COUNT) && self.need_update_blk.get() {
+                let shift = (reg & 3) * 8;
+                ((self.shadow_blksz_and_count.get() >> shift) & 0xFFFF) as u16
+            } else if reg == TRANSFER_MODE || reg == 0x0E { // COMMAND
+                let shift = (reg & 3) * 8;
+                ((self.shadow_cmd_and_mode.get() >> shift) & 0xFFFF) as u16
+            } else {
+                let aligned = reg & !3;
+                let shift = (reg & 3) * 8;
+                ((self.r32(aligned) >> shift) & 0xFFFF) as u16
+            }
         } else {
             unsafe { ptr::read_volatile(self.base.add(reg) as *const u16) }
         }
     }
     fn w16(&self, reg: usize, v: u16) {
         if self.quirk_32bit {
-            if reg == TRANSFER_MODE {
-                self.shadow_transfer_mode.set(v);
+            if reg == BLOCK_SIZE || reg == BLOCK_COUNT {
+                let shift = (reg & 3) * 8;
+                let mut val32 = if self.need_update_blk.get() {
+                    self.shadow_blksz_and_count.get()
+                } else {
+                    self.r32(BLOCK_SIZE)
+                };
+                val32 &= !(0xFFFF << shift);
+                val32 |= u32::from(v) << shift;
+                self.shadow_blksz_and_count.set(val32);
+                self.need_update_blk.set(true);
+            } else if reg == TRANSFER_MODE {
+                let mut val32 = self.shadow_cmd_and_mode.get();
+                val32 &= !0xFFFF;
+                val32 |= u32::from(v);
+                self.shadow_cmd_and_mode.set(val32);
             } else if reg == 0x0E { // COMMAND
-                let combined = (u32::from(v) << 16) | u32::from(self.shadow_transfer_mode.get());
-                self.w32(TRANSFER_MODE, combined);
-            } else if reg == BLOCK_SIZE {
-                self.shadow_block_size.set(v);
-            } else if reg == BLOCK_COUNT {
-                let combined = (u32::from(v) << 16) | u32::from(self.shadow_block_size.get());
-                self.w32(BLOCK_SIZE, combined);
+                let mut val32 = self.shadow_cmd_and_mode.get();
+                val32 &= !0xFFFF_0000;
+                val32 |= u32::from(v) << 16;
+                self.shadow_cmd_and_mode.set(val32);
+
+                if self.need_update_blk.get() {
+                    self.w32(BLOCK_SIZE, self.shadow_blksz_and_count.get());
+                    self.need_update_blk.set(false);
+                }
+                self.w32(TRANSFER_MODE, val32);
             } else {
                 let aligned = reg & !3;
                 let shift = (reg & 3) * 8;
@@ -390,7 +422,7 @@ impl Sdhci {
         unsafe { ptr::write_volatile(self.base.add(reg) as *mut u32, v) };
         if self.quirk_32bit {
             let clk = self.sd_clock().max(100_000);
-            let delay_us = ((2 * 1_000_000) / clk) + 1;
+            let delay_us = (((2 * 1_000_000) / clk) + 1).max(10);
             let start = Instant::now();
             let dur = Duration::from_micros(delay_us as u64);
             while start.elapsed() < dur {
@@ -499,7 +531,17 @@ impl Sdhci {
             }
             None => 0,
         };
-        self.w32(TRANSFER_MODE, (u32::from(cmd) << 16) | u32::from(mode));
+        if self.quirk_32bit {
+            if self.need_update_blk.get() {
+                self.w32(BLOCK_SIZE, self.shadow_blksz_and_count.get());
+                self.need_update_blk.set(false);
+            }
+            let val32 = (u32::from(cmd) << 16) | u32::from(mode);
+            self.shadow_cmd_and_mode.set(val32);
+            self.w32(TRANSFER_MODE, val32);
+        } else {
+            self.w32(TRANSFER_MODE, (u32::from(cmd) << 16) | u32::from(mode));
+        }
 
         let mut status = 0;
         let r = self.wait_irq("command complete", 1000, |s| {
@@ -573,8 +615,9 @@ impl Sdhci {
             blocks: 0,
             dma: None,
             quirk_32bit,
-            shadow_transfer_mode: Cell::new(0),
-            shadow_block_size: Cell::new(0),
+            shadow_blksz_and_count: Cell::new(0),
+            need_update_blk: Cell::new(false),
+            shadow_cmd_and_mode: Cell::new(0),
             func_block_sizes: [512; 8],
         };
         this.reset(RESET_ALL)?;
@@ -953,20 +996,34 @@ impl Sdhci {
 
     /// Wait for buffer read/write ready status.
     fn wait_buffer(&mut self, read: bool) -> Result<()> {
-        let ready = if read { INT_BUF_READ_READY } else { INT_BUF_WRITE_READY };
+        let ready_status = if read { INT_BUF_READ_READY } else { INT_BUF_WRITE_READY };
+        let ready_state = if read { 1 << 11 } else { 1 << 10 }; // Buffer Read Enable / Buffer Write Enable
         let mut status = 0;
         let r = self.wait_irq("buffer ready", 1000, |s| {
             status = s.r32(INT_STATUS);
-            status & (ready | INT_ERROR) != 0
+            let state = s.r32(PRESENT_STATE);
+            (status & (ready_status | INT_ERROR) != 0) || (state & ready_state != 0)
         });
         if r.is_err() || status & INT_ERROR != 0 {
             let state = self.r32(PRESENT_STATE);
-            log::warn!("sdhcid: buffer ready failed: status {status:#010x}, state {state:#010x}");
+            let reg28 = self.r32(HOST_CONTROL1);
+            let clk = self.r16(CLOCK_CONTROL);
+            let int_en = self.r32(INT_STATUS_ENABLE);
+            let sig_en = self.r32(INT_SIGNAL_ENABLE);
+            log::warn!(
+                "sdhcid: buffer ready failed: status {status:#010x}, state {state:#010x} (DAT[3:0]={:#x}, BRE={}, BWE={}, ACT={}), reg28={reg28:#010x} (HC1={:#04x}), clk={clk:#06x} (SD_EN={}), int_en={int_en:#010x}, sig_en={sig_en:#010x}",
+                (state >> 20) & 0xf,
+                (state >> 11) & 1,
+                (state >> 10) & 1,
+                (state >> 9) & 1,
+                (reg28 & 0xff) as u8,
+                clk & CLK_SD_EN != 0
+            );
             self.w32(INT_STATUS, 0xFFFF_FFFF);
             let _ = self.reset(RESET_CMD | RESET_DAT);
             return Err(r.err().unwrap_or_else(|| Error::new(EIO)));
         }
-        self.w32(INT_STATUS, ready);
+        self.w32(INT_STATUS, ready_status);
         Ok(())
     }
 
@@ -1022,18 +1079,37 @@ impl Sdhci {
             arg |= 1 << 26;
         }
 
-        log::debug!(
-            "sdhcid: CMD53 PIO byte transfer: fn {function}:{addr:#x}, count {count}, read {read}, inc {inc}, arg {arg:#010x}"
+        // Verify that SD clock is enabled
+        let clk_ctrl = self.r16(CLOCK_CONTROL);
+        if clk_ctrl & CLK_SD_EN == 0 {
+            log::warn!("sdhcid: SD clock disabled in CLOCK_CONTROL ({clk_ctrl:#06x}); re-enabling CLK_SD_EN");
+            self.w16(CLOCK_CONTROL, clk_ctrl | CLK_SD_EN);
+        }
+
+        let orig_host_ctrl = self.r8(HOST_CONTROL1);
+        let reg28 = self.r32(HOST_CONTROL1);
+        let pstate = self.r32(PRESENT_STATE);
+        log::info!(
+            "sdhcid: CMD53 PIO fn {function}:{addr:#x} len {count} (read={read}): reg28={reg28:#010x} (HC1={:#04x}, PWR={:#04x}), CLK_CTRL={clk_ctrl:#06x} (SD_EN={}), PSTATE={pstate:#010x}",
+            (reg28 & 0xff) as u8,
+            ((reg28 >> 8) & 0xff) as u8,
+            clk_ctrl & CLK_SD_EN != 0
         );
 
-        // PIO path: temporarily clear DMA select in HOST_CONTROL1
-        let orig_host_ctrl = self.r8(HOST_CONTROL1);
-        self.w8(HOST_CONTROL1, orig_host_ctrl & !HOST_CTRL_DMA_MASK);
+        // Only clear DMA select in HOST_CONTROL1 if DMA is configured and active
+        if self.dma.is_some() && (orig_host_ctrl & HOST_CTRL_DMA_MASK != 0) {
+            self.w8(HOST_CONTROL1, orig_host_ctrl & !HOST_CTRL_DMA_MASK);
+        }
+
+        // Ensure interrupt status and signals are enabled for buffer ready
+        self.w32(INT_STATUS_ENABLE, 0xFFFF_FFFF);
+        self.w32(INT_SIGNAL_ENABLE, INT_SIGNALS);
 
         self.w16(BLOCK_SIZE, count as u16);
         self.w16(BLOCK_COUNT, 1);
 
-        let mut mode = XFER_BLOCK_COUNT_EN;
+        // For byte-mode CMD53, block count enable is disabled (length is in command arg)
+        let mut mode = 0;
         if read {
             mode |= XFER_READ;
         }
@@ -1092,11 +1168,9 @@ impl Sdhci {
             }
         }
 
-        // Restore HOST_CONTROL1
+        // Restore HOST_CONTROL1 if DMA is configured
         if let Some(ref dma) = self.dma {
             self.set_dma_select(dma.mode);
-        } else {
-            self.w8(HOST_CONTROL1, orig_host_ctrl);
         }
 
         Ok(())
@@ -1208,6 +1282,9 @@ impl Sdhci {
         }
 
         // PIO path fallback
+        self.w32(INT_STATUS_ENABLE, 0xFFFF_FFFF);
+        self.w32(INT_SIGNAL_ENABLE, INT_SIGNALS);
+
         self.w16(BLOCK_SIZE, blk as u16);
         self.w16(BLOCK_COUNT, num_blocks as u16);
 
@@ -1419,14 +1496,44 @@ impl Sdhci {
             log::info!("sdhcid: SDIO card interrupts enabled: CCCR 0x04 {ien:#04x} -> {ien_after:#04x}");
         }
 
-        // 4-bit bus mode: CCCR 0x07 bits [1:0] = 0b10
+        // Log SDIO card and Function 1 capabilities
+        let cccr8 = this.cmd52_read(0, 0x08).unwrap_or(0xFF);
+        let fbr1_if = this.cmd52_read(0, 0x100).unwrap_or(0xFF);
+        let fbr1_cap = this.cmd52_read(0, 0x102).unwrap_or(0xFF);
+        log::info!(
+            "sdhcid: SDIO capabilities: CCCR 0x08={cccr8:#04x} (SMB={}, SDC={}), FBR1 0x100={fbr1_if:#04x}, 0x102={fbr1_cap:#04x}",
+            (cccr8 >> 1) & 1,
+            cccr8 & 1
+        );
+
+        // Bus width configuration: support forced 1-bit mode via environment (SDIO_1BIT/SDHCI_1BIT)
+        let force_1bit = std::env::var("SDIO_1BIT").is_ok() || std::env::var("SDHCI_1BIT").is_ok();
         let bus_ctrl = this.cmd52_read(0, 0x07)?;
-        this.cmd52_write(0, 0x07, (bus_ctrl & !0x03) | 0x02)?;
-        this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 1));
+        let hc1_before = this.r8(HOST_CONTROL1);
+        if force_1bit {
+            log::info!("sdhcid: forcing 1-bit bus mode (SDIO_1BIT/SDHCI_1BIT set)");
+            this.cmd52_write(0, 0x07, bus_ctrl & !0x03)?;
+            this.w8(HOST_CONTROL1, hc1_before & !(1 << 1));
+        } else {
+            // 4-bit bus mode: CCCR 0x07 bits [1:0] = 0b10
+            this.cmd52_write(0, 0x07, (bus_ctrl & !0x03) | 0x02)?;
+            this.w8(HOST_CONTROL1, hc1_before | (1 << 1));
+        }
+        let cccr7_after = this.cmd52_read(0, 0x07)?;
+        let hc1_after = this.r8(HOST_CONTROL1);
+        log::info!(
+            "sdhcid: bus width config (force_1bit={force_1bit}): CCCR 0x07 {bus_ctrl:#04x} -> {cccr7_after:#04x} (card width bits={:#04b}), HOST_CONTROL1 {hc1_before:#04x} -> {hc1_after:#04x} (host bit 1={})",
+            cccr7_after & 0x03,
+            (hc1_after >> 1) & 1
+        );
 
         // Switch to 25 MHz SDIO clock
         this.set_clock(25_000_000)?;
-        log::info!("sdhcid: SDIO initialized (4-bit, 512-byte blocks, clock {} Hz)", this.sd_clock());
+        log::info!(
+            "sdhcid: SDIO initialized ({}, 512-byte blocks, clock {} Hz)",
+            if (hc1_after & (1 << 1)) != 0 { "4-bit" } else { "1-bit" },
+            this.sd_clock()
+        );
 
         // Setup DMA/ADMA2
         this.setup_dma(caps);
@@ -1824,8 +1931,9 @@ mod tests {
             blocks: 0,
             dma: None,
             quirk_32bit: true,
-            shadow_transfer_mode: Cell::new(0),
-            shadow_block_size: Cell::new(0),
+            shadow_blksz_and_count: Cell::new(0),
+            need_update_blk: Cell::new(false),
+            shadow_cmd_and_mode: Cell::new(0),
             func_block_sizes: [64, 64, 512, 512, 512, 512, 512, 512],
         };
 
@@ -1848,21 +1956,24 @@ mod tests {
         assert_eq!(sdhci.r8(0x28), 0x44);
         assert_eq!(sdhci.r8(0x29), 0xAA);
 
-        // Test 16-bit TRANSFER_MODE and COMMAND shadow:
+        // Test 16-bit TRANSFER_MODE and COMMAND shadow (FreeBSD bcm2835_sdhci model):
         // Writing TRANSFER_MODE (0x0C) should be shadowed
         sdhci.w16(TRANSFER_MODE, 0x1234);
-        assert_eq!(sdhci.shadow_transfer_mode.get(), 0x1234);
-        // Word at 0x0C should not have been updated yet
+        assert_eq!(sdhci.r16(TRANSFER_MODE), 0x1234);
+        // Word at 0x0C should not have been updated in hardware yet
         assert_eq!(sdhci.r32(TRANSFER_MODE), 0);
 
-        // Writing COMMAND (0x0E) should write both as one 32-bit write
-        sdhci.w16(0x0E, 0x5678);
-        assert_eq!(sdhci.r32(TRANSFER_MODE), 0x5678_1234);
-
-        // Test 16-bit BLOCK_SIZE and BLOCK_COUNT shadow:
+        // Writing BLOCK_SIZE and BLOCK_COUNT: queued until command
         sdhci.w16(BLOCK_SIZE, 64);
-        assert_eq!(sdhci.shadow_block_size.get(), 64);
         sdhci.w16(BLOCK_COUNT, 10);
+        assert_eq!(sdhci.r16(BLOCK_SIZE), 64);
+        assert_eq!(sdhci.r16(BLOCK_COUNT), 10);
+        assert_eq!(sdhci.r32(BLOCK_SIZE), 0);
+
+        // Writing COMMAND (0x0E) writes queued BLOCK_SIZE (0x04) and TRANSFER_MODE (0x0C)
+        sdhci.w16(0x0E, 0x5678);
         assert_eq!(sdhci.r32(BLOCK_SIZE), (10 << 16) | 64);
+        assert_eq!(sdhci.r32(TRANSFER_MODE), 0x5678_1234);
+        assert_eq!(sdhci.r16(0x0E), 0x5678);
     }
 }

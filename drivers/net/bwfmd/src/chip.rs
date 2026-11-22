@@ -43,6 +43,72 @@ pub const BWFM_SDIO_SB_OFT_ADDR_MASK: u32 = 0x07FFF;
 pub const BWFM_SDIO_SB_ACCESS_2_4B_FLAG: u32 = 0x08000;
 pub const BWFM_SDIO_SB_OFT_ADDR_PAGE: u32 = 0x08000;
 
+// PL-368 DMP (Device Management Peninsula) descriptor definitions
+// Ported from OpenBSD sys/dev/ic/bwfmreg.h and FreeBSD sys/dev/bhnd/bcma/bcma_eromreg.h
+pub const BWFM_DMP_DESC_MASK: u32 = 0x0000_000F;
+#[allow(dead_code)]
+pub const BWFM_DMP_DESC_EMPTY: u32 = 0x0000_0000;
+#[allow(dead_code)]
+pub const BWFM_DMP_DESC_VALID: u32 = 0x0000_0001;
+pub const BWFM_DMP_DESC_COMPONENT: u32 = 0x0000_0001;
+pub const BWFM_DMP_DESC_MASTER_PORT: u32 = 0x0000_0003;
+pub const BWFM_DMP_DESC_ADDRESS: u32 = 0x0000_0005;
+pub const BWFM_DMP_DESC_ADDRSIZE_GT32: u32 = 0x0000_0008;
+pub const BWFM_DMP_DESC_EOT: u32 = 0x0000_000F;
+
+// Component descriptor CI A & CI B
+pub const BWFM_DMP_COMP_DESIGNER: u32 = 0xFFF0_0000;
+pub const BWFM_DMP_COMP_DESIGNER_S: u32 = 20;
+pub const BWFM_DMP_COMP_PARTNUM: u32 = 0x000F_FF00;
+pub const BWFM_DMP_COMP_PARTNUM_S: u32 = 8;
+#[allow(dead_code)]
+pub const BWFM_DMP_COMP_CLASS: u32 = 0x0000_00F0;
+#[allow(dead_code)]
+pub const BWFM_DMP_COMP_CLASS_S: u32 = 4;
+
+pub const BWFM_DMP_COMP_REVISION: u32 = 0xFF00_0000;
+pub const BWFM_DMP_COMP_REVISION_S: u32 = 24;
+pub const BWFM_DMP_COMP_NUM_SWRAP: u32 = 0x00F8_0000;
+pub const BWFM_DMP_COMP_NUM_SWRAP_S: u32 = 19;
+pub const BWFM_DMP_COMP_NUM_MWRAP: u32 = 0x0007_C000;
+pub const BWFM_DMP_COMP_NUM_MWRAP_S: u32 = 14;
+#[allow(dead_code)]
+pub const BWFM_DMP_COMP_NUM_SPORT: u32 = 0x0000_3E00;
+#[allow(dead_code)]
+pub const BWFM_DMP_COMP_NUM_SPORT_S: u32 = 9;
+#[allow(dead_code)]
+pub const BWFM_DMP_COMP_NUM_MPORT: u32 = 0x0000_01F0;
+#[allow(dead_code)]
+pub const BWFM_DMP_COMP_NUM_MPORT_S: u32 = 4;
+
+// Master port descriptor
+pub const BWFM_DMP_MASTER_PORT_NUM: u32 = 0x0000_0F00;
+pub const BWFM_DMP_MASTER_PORT_NUM_S: u32 = 8;
+
+// Slave address descriptor
+pub const BWFM_DMP_SLAVE_ADDR_BASE: u32 = 0xFFFF_F000;
+#[allow(dead_code)]
+pub const BWFM_DMP_SLAVE_ADDR_BASE_S: u32 = 12;
+#[allow(dead_code)]
+pub const BWFM_DMP_SLAVE_PORT_NUM: u32 = 0x0000_0F00;
+#[allow(dead_code)]
+pub const BWFM_DMP_SLAVE_PORT_NUM_S: u32 = 8;
+pub const BWFM_DMP_SLAVE_TYPE: u32 = 0x0000_00C0;
+pub const BWFM_DMP_SLAVE_TYPE_S: u32 = 6;
+pub const BWFM_DMP_SLAVE_TYPE_SLAVE: u8 = 0;
+#[allow(dead_code)]
+pub const BWFM_DMP_SLAVE_TYPE_BRIDGE: u8 = 1;
+pub const BWFM_DMP_SLAVE_TYPE_SWRAP: u8 = 2;
+pub const BWFM_DMP_SLAVE_TYPE_MWRAP: u8 = 3;
+
+pub const BWFM_DMP_SLAVE_SIZE_TYPE: u32 = 0x0000_0030;
+pub const BWFM_DMP_SLAVE_SIZE_TYPE_S: u32 = 4;
+pub const BWFM_DMP_SLAVE_SIZE_4K: u8 = 0;
+pub const BWFM_DMP_SLAVE_SIZE_8K: u8 = 1;
+#[allow(dead_code)]
+pub const BWFM_DMP_SLAVE_SIZE_16K: u8 = 2;
+pub const BWFM_DMP_SLAVE_SIZE_DESC: u8 = 3;
+
 // ChipCommon registers
 pub const BWFM_CHIP_BASE: u32 = 0x18000000;
 pub const BWFM_CHIP_REG_CHIPID: u32 = 0x00;
@@ -65,8 +131,24 @@ pub const BWFM_AGENT_CORE_SDIO_DEV: u16 = 0x829;
 #[allow(dead_code)]
 pub const BWFM_AGENT_CORE_ARM_CM3: u16 = 0x82A;
 pub const BWFM_AGENT_CORE_ARM_CR4: u16 = 0x83E;
+pub const BWFM_AGENT_CORE_GCI: u16 = 0x840;
 #[allow(dead_code)]
 pub const BWFM_AGENT_CORE_ARM_CA7: u16 = 0x847;
+
+/// Map Broadcom Core ID to human-readable core name.
+pub fn core_name(part_num: u16) -> &'static str {
+    match part_num {
+        BWFM_AGENT_CORE_CHIPCOMMON => "ChipCommon",
+        BWFM_AGENT_CORE_ARM_CR4 => "ARM CR4",
+        BWFM_AGENT_CORE_SDIO_DEV => "SDIO Device",
+        BWFM_AGENT_CORE_80211 => "802.11 D11 MAC",
+        BWFM_AGENT_CORE_PMU => "PMU",
+        BWFM_AGENT_CORE_GCI => "GCI",
+        BWFM_AGENT_INTERNAL_MEM => "Internal Memory",
+        0x83C => "RAM Core",
+        _ => "Unknown Core",
+    }
+}
 
 // ARM CR4 registers
 pub const BWFM_ARMCR4_CAP: u32 = 0x0004;
@@ -114,9 +196,22 @@ impl Backplane {
         if self.current_bar0 == bar0 {
             return Ok(());
         }
-        sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_SBADDRLOW, ((bar0 >> 8) & 0x80) as u8)?;
-        sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_SBADDRMID, ((bar0 >> 16) & 0xff) as u8)?;
-        sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_SBADDRHIGH, ((bar0 >> 24) & 0xff) as u8)?;
+        let w_low = ((bar0 >> 8) & 0x80) as u8;
+        let w_mid = ((bar0 >> 16) & 0xff) as u8;
+        let w_high = ((bar0 >> 24) & 0xff) as u8;
+
+        sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_SBADDRLOW, w_low)?;
+        let r_low = sdhci.cmd52_read(1, BWFM_SDIO_FUNC1_SBADDRLOW).unwrap_or(0xFF);
+
+        sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_SBADDRMID, w_mid)?;
+        let r_mid = sdhci.cmd52_read(1, BWFM_SDIO_FUNC1_SBADDRMID).unwrap_or(0xFF);
+
+        sdhci.cmd52_write(1, BWFM_SDIO_FUNC1_SBADDRHIGH, w_high)?;
+        let r_high = sdhci.cmd52_read(1, BWFM_SDIO_FUNC1_SBADDRHIGH).unwrap_or(0xFF);
+
+        log::info!(
+            "bwfmd: [DIAG] SBADDR set_window({bar0:#010x}): LOW(0x1000A) wrote {w_low:#04x} read {r_low:#04x}, MID(0x1000B) wrote {w_mid:#04x} read {r_mid:#04x}, HIGH(0x1000C) wrote {w_high:#04x} read {r_high:#04x}"
+        );
         self.current_bar0 = bar0;
         Ok(())
     }
@@ -126,10 +221,33 @@ impl Backplane {
         let bar0 = addr & !BWFM_SDIO_SB_OFT_ADDR_MASK;
         self.set_window(sdhci, bar0)?;
 
-        let sdaddr = (addr & BWFM_SDIO_SB_OFT_ADDR_MASK) | BWFM_SDIO_SB_ACCESS_2_4B_FLAG;
+        let oft = addr & BWFM_SDIO_SB_OFT_ADDR_MASK;
+        let sdaddr = oft | BWFM_SDIO_SB_ACCESS_2_4B_FLAG;
         let mut buf = [0u8; 4];
-        sdhci.cmd53_read(1, sdaddr, true, &mut buf)?;
-        Ok(u32::from_le_bytes(buf))
+        match sdhci.cmd53_read(1, sdaddr, true, &mut buf) {
+            Ok(()) => Ok(u32::from_le_bytes(buf)),
+            Err(e) => {
+                log::warn!("bwfmd: CMD53 byte read @{sdaddr:#x} failed ({e}); checking window bounds for fallback...");
+                let window_rem = (BWFM_SDIO_SB_OFT_ADDR_PAGE - oft) as usize;
+                // Only attempt 64-byte block read if it does not cross the 32 KiB window boundary
+                if window_rem >= 64 {
+                    let mut blk = vec![0u8; 64];
+                    if let Ok(()) = sdhci.cmd53_read(1, sdaddr, true, &mut blk) {
+                        let val = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+                        log::info!("bwfmd: CMD53 block read fallback SUCCEEDED! val={val:#010x}");
+                        return Ok(val);
+                    }
+                }
+                log::warn!("bwfmd: trying CMD52 byte reads fallback @{sdaddr:#x}...");
+                let b0 = sdhci.cmd52_read(1, sdaddr)?;
+                let b1 = sdhci.cmd52_read(1, sdaddr + 1)?;
+                let b2 = sdhci.cmd52_read(1, sdaddr + 2)?;
+                let b3 = sdhci.cmd52_read(1, sdaddr + 3)?;
+                let val = u32::from_le_bytes([b0, b1, b2, b3]);
+                log::info!("bwfmd: CMD52 byte reads fallback SUCCEEDED! val={val:#010x}");
+                Ok(val)
+            }
+        }
     }
 
     /// Write 32-bit register to the backplane via Function 1.
@@ -214,7 +332,7 @@ impl Backplane {
             let clk = sdhci.cmd52_read(1, BWFM_SDIO_FUNC1_CHIPCLKCSR)?;
             if clk & BWFM_SDIO_FUNC1_CHIPCLKCSR_ALP_AVAIL != 0 {
                 log::info!("bwfmd: ALP clock available (CHIPCLKCSR={clk:#04x})");
-                return Ok(());
+                break;
             }
             if start.elapsed() > Duration::from_millis(100) {
                 log::error!("bwfmd: timeout waiting for ALP clock (CHIPCLKCSR={clk:#04x})");
@@ -222,6 +340,19 @@ impl Backplane {
             }
             thread::sleep(Duration::from_millis(1));
         }
+
+        // OpenBSD if_bwfm_sdio: Force ALP clock and disable chip internal SDIO pullups
+        sdhci.cmd52_write(
+            1,
+            BWFM_SDIO_FUNC1_CHIPCLKCSR,
+            BWFM_SDIO_FUNC1_CHIPCLKCSR_FORCE_HW_CLKREQ_OFF | BWFM_SDIO_FUNC1_CHIPCLKCSR_FORCE_ALP,
+        )?;
+        thread::sleep(Duration::from_micros(65));
+        sdhci.cmd52_write(1, 0x1000F /* BWFM_SDIO_FUNC1_SDIOPULLUP */, 0)?;
+        let post_clk = sdhci.cmd52_read(1, BWFM_SDIO_FUNC1_CHIPCLKCSR).unwrap_or(0);
+        let pullup = sdhci.cmd52_read(1, 0x1000F).unwrap_or(0);
+        log::info!("bwfmd: ALP clock active (CHIPCLKCSR={post_clk:#04x}, SDIOPULLUP={pullup:#04x})");
+        Ok(())
     }
 
     /// Request HT clock and poll until available.
@@ -249,95 +380,181 @@ impl Backplane {
         self.cores.iter().find(|c| c.id == core_id).copied()
     }
 
+    /// Parse component register base and wrapper base from EROM.
+    /// Ported from OpenBSD sys/dev/ic/bwfm.c (bwfm_chip_dmp_get_regaddr).
+    fn dmp_get_regaddr(
+        &mut self,
+        sdhci: &mut Sdhci,
+        erom: &mut u32,
+        base: &mut u32,
+        wrap: &mut u32,
+    ) -> Result<bool> {
+        *base = 0;
+        *wrap = 0;
+
+        let val = self.read_reg32(sdhci, *erom)?;
+        let mut desc_type = val & BWFM_DMP_DESC_MASK;
+        let wraptype: u8;
+
+        if desc_type == BWFM_DMP_DESC_MASTER_PORT {
+            let mpnum = ((val & BWFM_DMP_MASTER_PORT_NUM) >> BWFM_DMP_MASTER_PORT_NUM_S) as u8;
+            wraptype = BWFM_DMP_SLAVE_TYPE_MWRAP;
+            log::debug!("bwfmd: [EROM] Master port descriptor: {val:#010x} (port {mpnum})");
+            *erom += 4;
+        } else if (desc_type & !BWFM_DMP_DESC_ADDRSIZE_GT32) == BWFM_DMP_DESC_ADDRESS {
+            wraptype = BWFM_DMP_SLAVE_TYPE_SWRAP;
+        } else {
+            log::warn!("bwfmd: [EROM] Unexpected descriptor {val:#010x} (type={desc_type:#x}) at start of regaddr scan");
+            return Ok(false);
+        }
+
+        for _ in 0..64 {
+            let addr_val: u32;
+            loop {
+                let v = self.read_reg32(sdhci, *erom)?;
+                desc_type = v & BWFM_DMP_DESC_MASK;
+                if desc_type == BWFM_DMP_DESC_COMPONENT {
+                    // Reached next component descriptor without consuming it
+                    return Ok(true);
+                }
+                if desc_type == BWFM_DMP_DESC_EOT {
+                    return Ok(false);
+                }
+                *erom += 4;
+                if (desc_type & !BWFM_DMP_DESC_ADDRSIZE_GT32) == BWFM_DMP_DESC_ADDRESS {
+                    addr_val = v;
+                    break;
+                }
+            }
+
+            if desc_type & BWFM_DMP_DESC_ADDRSIZE_GT32 != 0 {
+                // Skip high 32 bits of 64-bit address descriptor
+                *erom += 4;
+            }
+
+            let sztype = ((addr_val & BWFM_DMP_SLAVE_SIZE_TYPE) >> BWFM_DMP_SLAVE_SIZE_TYPE_S) as u8;
+            if sztype == BWFM_DMP_SLAVE_SIZE_DESC {
+                let sz_val = self.read_reg32(sdhci, *erom)?;
+                let sz_type = sz_val & BWFM_DMP_DESC_MASK;
+                if sz_type & BWFM_DMP_DESC_ADDRSIZE_GT32 != 0 {
+                    *erom += 8;
+                } else {
+                    *erom += 4;
+                }
+            }
+
+            if sztype != BWFM_DMP_SLAVE_SIZE_4K && sztype != BWFM_DMP_SLAVE_SIZE_8K {
+                continue;
+            }
+
+            let stype = ((addr_val & BWFM_DMP_SLAVE_TYPE) >> BWFM_DMP_SLAVE_TYPE_S) as u8;
+            if *base == 0 && stype == BWFM_DMP_SLAVE_TYPE_SLAVE {
+                *base = addr_val & BWFM_DMP_SLAVE_ADDR_BASE;
+            }
+            if *wrap == 0 && stype == wraptype {
+                *wrap = addr_val & BWFM_DMP_SLAVE_ADDR_BASE;
+            }
+
+            if *base != 0 && *wrap != 0 {
+                break;
+            }
+        }
+
+        Ok(true)
+    }
+
     /// Scan EROM table to discover all cores.
+    /// Ported from OpenBSD sys/dev/ic/bwfm.c (bwfm_chip_dmp_erom_scan).
     pub fn scan_erom(&mut self, sdhci: &mut Sdhci) -> Result<()> {
+        log::info!(
+            "bwfmd: [M1] Reading chip ID at {:#010x}...",
+            BWFM_CHIP_BASE + BWFM_CHIP_REG_CHIPID
+        );
         let sig = self.read_reg32(sdhci, BWFM_CHIP_BASE + BWFM_CHIP_REG_CHIPID)?;
         self.chip_id = (sig & 0xffff) as u16;
         self.chip_rev = ((sig >> 16) & 0xf) as u8;
         log::info!(
-            "bwfmd: signature at 0x18000000 = {sig:#010x} (Chip ID {:#06x}, Rev {})",
+            "bwfmd: [M1] Chip ID register at 0x18000000 = {sig:#010x} (Chip ID {:#06x}, Rev {})",
             self.chip_id,
             self.chip_rev
         );
 
-        let mut erom = self.read_reg32(sdhci, BWFM_CHIP_BASE + BWFM_CHIP_REG_EROMPTR)?;
-        log::info!("bwfmd: EROM pointer = {erom:#010x}");
+        let erom_ptr = self.read_reg32(sdhci, BWFM_CHIP_BASE + BWFM_CHIP_REG_EROMPTR)?;
+        log::info!("bwfmd: EROM pointer = {erom_ptr:#010x}");
+
+        // Dump first 32 raw EROM words for hardware diagnostic
+        log::info!("bwfmd: [DIAG] Raw EROM dump (first 32 words from {erom_ptr:#010x}):");
+        for i in 0..32 {
+            let w_addr = erom_ptr + (i as u32) * 4;
+            let w_val = self.read_reg32(sdhci, w_addr)?;
+            log::info!(
+                "bwfmd: [DIAG] EROM[{i:02}] @{w_addr:#010x} = {w_val:#010x} (type={:#x})",
+                w_val & BWFM_DMP_DESC_MASK
+            );
+        }
 
         self.cores.clear();
+        let mut erom = erom_ptr;
+        let mut desc_type = 0u32;
 
         for _ in 0..64 {
-            let val = self.read_reg32(sdhci, erom)?;
-            let desc_type = val & 0x03;
-            erom += 4;
-
-            if desc_type == 0x03 {
-                // End of table (EOT)
+            if desc_type == BWFM_DMP_DESC_EOT {
                 break;
             }
 
-            if desc_type != 0x01 {
-                continue;
-            }
-
-            // Component descriptor
-            let part_num = ((val >> 16) & 0x3fff) as u16;
-
-            let val2 = self.read_reg32(sdhci, erom)?;
+            let mut val = self.read_reg32(sdhci, erom)?;
+            desc_type = val & BWFM_DMP_DESC_MASK;
             erom += 4;
-            let rev = ((val2 >> 24) & 0xff) as u8;
-            let nmw = ((val2 >> 0) & 0x1f) as u8;
-            let nsw = ((val2 >> 5) & 0x3f) as u8;
 
-            if nmw + nsw == 0 && part_num != BWFM_AGENT_CORE_PMU {
+            if desc_type == BWFM_DMP_DESC_EOT {
+                break;
+            }
+            if desc_type != BWFM_DMP_DESC_COMPONENT {
                 continue;
             }
 
-            // Discover register base and wrap base
-            let mut base = 0u32;
-            let mut wrap = 0u32;
-            let wraptype = if nmw > 0 { 2u8 } else { 0u8 }; // MWRAP or SWRAP
+            // Component descriptor word 1 (CI A):
+            // Bits [31:20] Designer, [19:8] Part Number, [7:4] Class, [3:0] Type (1)
+            let part_num = ((val & BWFM_DMP_COMP_PARTNUM) >> BWFM_DMP_COMP_PARTNUM_S) as u16;
+            let designer = ((val & BWFM_DMP_COMP_DESIGNER) >> BWFM_DMP_COMP_DESIGNER_S) as u16;
 
-            for _ in 0..32 {
-                let addr_val = self.read_reg32(sdhci, erom)?;
-                let a_type = addr_val & 0x03;
-                if a_type == 0x01 {
-                    // Next component
-                    erom -= 4;
-                    break;
-                }
-                if a_type == 0x03 {
-                    // EOT
-                    break;
-                }
-                erom += 4;
+            // Component descriptor word 2 (CI B):
+            // Bits [31:24] Revision, [23:19] Slave Wrappers, [18:14] Master Wrappers, [3:0] Type (1)
+            val = self.read_reg32(sdhci, erom)?;
+            desc_type = val & BWFM_DMP_DESC_MASK;
+            erom += 4;
 
-                if a_type == 0x00 {
-                    let stype = ((addr_val >> 6) & 0x07) as u8;
-                    let addr_base = addr_val & 0xffff_f000;
-                    if base == 0 && stype == 0 {
-                        base = addr_base;
-                    }
-                    if wrap == 0 && stype == wraptype {
-                        wrap = addr_base;
-                    }
-                }
-                if base != 0 && wrap != 0 {
-                    break;
-                }
+            if desc_type != BWFM_DMP_DESC_COMPONENT {
+                log::warn!(
+                    "bwfmd: CI B at {:#010x} is not component descriptor ({val:#010x}, type={desc_type:#x})",
+                    erom - 4
+                );
+                return Err(Error::new(EIO));
             }
 
-            let core_name = match part_num {
-                BWFM_AGENT_CORE_CHIPCOMMON => "ChipCommon",
-                BWFM_AGENT_CORE_ARM_CR4 => "ARM CR4",
-                BWFM_AGENT_CORE_SDIO_DEV => "SDIO Device",
-                BWFM_AGENT_CORE_80211 => "802.11 D11 MAC",
-                BWFM_AGENT_CORE_PMU => "PMU",
-                BWFM_AGENT_INTERNAL_MEM => "Internal Memory",
-                _ => "Unknown Core",
-            };
+            let rev = ((val & BWFM_DMP_COMP_REVISION) >> BWFM_DMP_COMP_REVISION_S) as u8;
+            let nmw = ((val & BWFM_DMP_COMP_NUM_MWRAP) >> BWFM_DMP_COMP_NUM_MWRAP_S) as u8;
+            let nsw = ((val & BWFM_DMP_COMP_NUM_SWRAP) >> BWFM_DMP_COMP_NUM_SWRAP_S) as u8;
 
             log::info!(
-                "bwfmd: core {part_num:#05x} ({core_name}) rev {rev}: base {base:#010x}, wrap {wrap:#010x}"
+                "bwfmd: [EROM] Component: core {part_num:#05x} (designer {designer:#05x}) rev {rev}, nmw={nmw}, nsw={nsw}"
+            );
+
+            if nmw + nsw == 0 && part_num != BWFM_AGENT_CORE_PMU && part_num != BWFM_AGENT_CORE_GCI {
+                log::info!("bwfmd: [EROM] Skipping core {part_num:#05x} (no wrappers and not PMU/GCI)");
+                continue;
+            }
+
+            let mut base = 0u32;
+            let mut wrap = 0u32;
+            if !self.dmp_get_regaddr(sdhci, &mut erom, &mut base, &mut wrap)? {
+                log::warn!("bwfmd: [EROM] dmp_get_regaddr failed for core {part_num:#05x}");
+                continue;
+            }
+
+            let name = core_name(part_num);
+            log::info!(
+                "bwfmd: core {part_num:#05x} ({name}) rev {rev}: base {base:#010x}, wrap {wrap:#010x}"
             );
 
             self.cores.push(CoreInfo {
@@ -459,5 +676,56 @@ impl Backplane {
         self.reset_core(sdhci, cr4, BWFM_AGENT_IOCTL_ARMCR4_CPUHALT, 0, 0)?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dmp_constants() {
+        assert_eq!(BWFM_DMP_DESC_MASK, 0x0F);
+        assert_eq!(BWFM_DMP_DESC_COMPONENT, 0x01);
+        assert_eq!(BWFM_DMP_DESC_MASTER_PORT, 0x03);
+        assert_eq!(BWFM_DMP_DESC_ADDRESS, 0x05);
+        assert_eq!(BWFM_DMP_DESC_ADDRSIZE_GT32, 0x08);
+        assert_eq!(BWFM_DMP_DESC_EOT, 0x0F);
+
+        assert_eq!(core_name(BWFM_AGENT_CORE_CHIPCOMMON), "ChipCommon");
+        assert_eq!(core_name(BWFM_AGENT_CORE_ARM_CR4), "ARM CR4");
+        assert_eq!(core_name(BWFM_AGENT_CORE_SDIO_DEV), "SDIO Device");
+        assert_eq!(core_name(BWFM_AGENT_CORE_80211), "802.11 D11 MAC");
+        assert_eq!(core_name(BWFM_AGENT_CORE_PMU), "PMU");
+    }
+
+    #[test]
+    fn test_dmp_ci_parsing() {
+        // CI A: Designer=0x424 (Broadcom), PartNum=0x800 (ChipCommon), Type=1 (Component)
+        let ci_a: u32 = (0x424 << 20) | (0x800 << 8) | 0x01;
+        let part_num = ((ci_a & BWFM_DMP_COMP_PARTNUM) >> BWFM_DMP_COMP_PARTNUM_S) as u16;
+        let designer = ((ci_a & BWFM_DMP_COMP_DESIGNER) >> BWFM_DMP_COMP_DESIGNER_S) as u16;
+        assert_eq!(part_num, 0x800);
+        assert_eq!(designer, 0x424);
+
+        // CI B: Rev=6, nsw=1, nmw=0, Type=1
+        let ci_b: u32 = (6 << 24) | (1 << 19) | (0 << 14) | 0x01;
+        let rev = ((ci_b & BWFM_DMP_COMP_REVISION) >> BWFM_DMP_COMP_REVISION_S) as u8;
+        let nsw = ((ci_b & BWFM_DMP_COMP_NUM_SWRAP) >> BWFM_DMP_COMP_NUM_SWRAP_S) as u8;
+        let nmw = ((ci_b & BWFM_DMP_COMP_NUM_MWRAP) >> BWFM_DMP_COMP_NUM_MWRAP_S) as u8;
+        assert_eq!(rev, 6);
+        assert_eq!(nsw, 1);
+        assert_eq!(nmw, 0);
+
+        // Address descriptor: Base 0x18000000, 4K, Slave
+        let addr_desc: u32 = 0x1800_0000 | (BWFM_DMP_SLAVE_TYPE_SLAVE as u32) << 6 | (BWFM_DMP_SLAVE_SIZE_4K as u32) << 4 | BWFM_DMP_DESC_ADDRESS;
+        assert_eq!(addr_desc & BWFM_DMP_DESC_MASK, BWFM_DMP_DESC_ADDRESS);
+        assert_eq!(addr_desc & BWFM_DMP_SLAVE_ADDR_BASE, 0x1800_0000);
+
+        // Wrapper descriptor: Base 0x18100000, 4K, SWRAP
+        let wrap_desc: u32 = 0x1810_0000 | (BWFM_DMP_SLAVE_TYPE_SWRAP as u32) << 6 | (BWFM_DMP_SLAVE_SIZE_4K as u32) << 4 | BWFM_DMP_DESC_ADDRESS;
+        assert_eq!(wrap_desc & BWFM_DMP_DESC_MASK, BWFM_DMP_DESC_ADDRESS);
+        assert_eq!(wrap_desc & BWFM_DMP_SLAVE_ADDR_BASE, 0x1810_0000);
+        assert_eq!(((wrap_desc & BWFM_DMP_SLAVE_TYPE) >> BWFM_DMP_SLAVE_TYPE_S) as u8, BWFM_DMP_SLAVE_TYPE_SWRAP);
     }
 }

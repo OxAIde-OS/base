@@ -10,6 +10,18 @@ pub const WILC1000_CHIP_ID_REG: u32 = 0x0000_1000;
 pub const WILC_GLB_RESET_0: u32 = 0x0000_1400;
 pub const GLB_RESET_0_CPU_RESET: u32 = 1 << 10;
 
+// Cortus Processor Boot & Reset Multiplexer Registers
+// Sources: Microchip Harmony 3 wireless_wifi / ASF under Microchip SLA (wlan.h / wilc_wlan.c)
+pub const WILC_CORTUS_RESET_MUX_SEL: u32 = 0x0000_1118;
+pub const WILC_CORTUS_RESET_MUX_SEL_BIT: u32 = 1 << 0;
+
+pub const WILC_CORTUS_BOOT_REGISTER: u32 = 0x000C_0000;
+pub const WILC3000_CORTUS_BOOT_REGISTER_2: u32 = 0x004F_0000;
+pub const WILC_CORTUS_BOOT_FROM_IRAM: u32 = 0x71;
+
+pub const WILC3000_BOOTROM_STATUS: u32 = 0x0002_07AC;
+pub const WILC_GP_REG_0: u32 = 0x0000_149C;
+
 #[allow(dead_code)]
 pub const WILC_PIN_MUX_0: u32 = 0x0000_1408;
 
@@ -39,10 +51,13 @@ pub const WILC_VMM_CORE_CFG: u32 = 0x0015_0014;
 pub const VMM_CORE_CFG_SDIO: u32 = 1 << 3;
 
 // VMM Core registers (base 0x0015_0000)
+// Source: Microchip Harmony 3 wireless_wifi (wlan.h line `#define WILC_VMM_BASE 0x150000`)
 pub const WILC_VMM_CORE_CTL: u32 = 0x0015_0000;
+#[allow(dead_code)]
 pub const WILC_VMM_TBL_CTL: u32 = 0x0015_0004;
 #[allow(dead_code)]
 pub const WILC_VMM_TBL_ENTRY: u32 = 0x0015_0008;
+#[allow(dead_code)]
 pub const WILC_VMM_TBL0_SIZE: u32 = 0x0015_000C;
 #[allow(dead_code)]
 pub const WILC_VMM_TO_HOST_SIZE: u32 = 0x0015_0010;
@@ -50,23 +65,45 @@ pub const WILC_VMM_TO_HOST_SIZE: u32 = 0x0015_0010;
 pub const WILC_VMM_TBL_ACTIVE: u32 = 0x0015_0040;
 pub const WILC_VMM_TBL_STATUS: u32 = 0x0015_0044;
 
-// AHB Shared Memory Base for VMM Table
+// Transmit and Receive VMM Table Base Addresses
+// Source: Microchip Harmony 3 wireless_wifi (wlan.h `#define WILC_VMM_TX_TBL_BASE 0x150400`)
+pub const WILC_VMM_TX_TBL_BASE: u32 = 0x0015_0400;
+#[allow(dead_code)]
+pub const WILC_VMM_RX_TBL_BASE: u32 = 0x0015_0500;
+
+// AHB Shared Memory Base for VMM Table / RX Shadow Table
+// Source: Microchip Harmony 3 wireless_wifi (wlan.h `#define WILC_AHB_SHARE_MEM_BASE 0xd0000`,
+// `#define WILC_VMM_TBL_RX_SHADOW_BASE WILC_AHB_SHARE_MEM_BASE`)
 pub const WILC_AHB_SHARE_MEM_BASE: u32 = 0x000D_0000;
 
-// Host VMM Control, TX Control, RX Control, and Cortus Interrupt (internal AHB peripheral registers accessed via CSA)
+// Host VMM Control, TX Control, RX Control (internal AHB peripheral registers accessed via CSA)
+// Source: Microchip Harmony 3 wireless_wifi (wlan.h line `#define WILC_HOST_VMM_CTL (WILC_PERIPH_REG_BASE + 0x78)`)
 pub const WILC_HOST_TX_CTRL: u32 = 0x0000_106C;
+#[allow(dead_code)]
 pub const WILC_HOST_RX_CTRL_0: u32 = 0x0000_1070;
+#[allow(dead_code)]
 pub const WILC_HOST_RX_CTRL_1: u32 = 0x0000_1074;
 pub const WILC_HOST_VMM_CTL: u32 = 0x0000_1078;
 pub const WILC_HOST_RX_CTRL: u32 = 0x0000_1080;
 #[allow(dead_code)]
 pub const WILC_HOST_RX_EXTRA_SIZE: u32 = 0x0000_1084;
+
+// Cortus Processor Interrupt registers (Legacy/Diagnostic).
+// AUDIT NOTE FOR REV8: Un-sourced in the VMM transmission path. The Harmony 3 / ASF
+// driver NEVER writes to or polls 0x10A8 / 0x10B8 during VMM buffer negotiation.
+// Firmware does not clear these registers; polling them caused 500 ms timeouts in rev2-rev7.
+#[allow(dead_code)]
+pub const WILC1000_INTERRUPT_CORTUS_0: u32 = 0x0000_10A8;
+#[allow(dead_code)]
+pub const WILC3000_INTERRUPT_CORTUS_0: u32 = 0x0000_10B8;
+#[allow(dead_code)]
 pub const WILC_INTERRUPT_CORTUS_0: u32 = 0x0000_10A8;
 
 /// Configuration packet header offset in transmission buffers (Ethernet + IP + UDP framing offset).
 pub const ETH_CONFIG_PKT_HDR_OFFSET: usize = 76;
 
 // Host Wakeup / Sleep Notification registers (internal AHB peripheral registers accessed via CSA)
+// Source: Microchip ATWILC3000 Hardware Architecture & Power Management routines
 pub const WILC3000_HOST_WAKEUP_NOTIFY: u32 = 0x0000_10C0;
 pub const WILC3000_HOST_SLEEP_NOTIFY: u32 = 0x0000_10BC;
 pub const WILC1000_HOST_WAKEUP_NOTIFY: u32 = 0x0000_10B0;
@@ -148,6 +185,13 @@ impl ChipModel {
         match self {
             ChipModel::Wilc1000(_) => 0x1F,
             ChipModel::Wilc3000(_) => 0x0F,
+        }
+    }
+
+    pub fn doorbell_reg(self) -> u32 {
+        match self {
+            ChipModel::Wilc1000(_) => WILC1000_INTERRUPT_CORTUS_0,
+            ChipModel::Wilc3000(_) => WILC3000_INTERRUPT_CORTUS_0,
         }
     }
 

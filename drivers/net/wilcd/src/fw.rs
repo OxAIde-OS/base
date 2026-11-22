@@ -57,9 +57,34 @@ pub fn parse_firmware(buf: &[u8]) -> Result<Vec<FirmwareSection<'_>>> {
     Ok(sections)
 }
 
+/// Initialize Cortus processor boot registers and reset multiplexer.
+/// Reference: Microchip Harmony 3 wireless_wifi (wilc_wlan.c `init_chip`)
+pub fn init_chip(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
+    // 1. Select software Cortus reset multiplexer (0x1118 bit 0 = 1)
+    let mux_val = sdhci.wilc_read_reg(WILC_CORTUS_RESET_MUX_SEL).unwrap_or(0);
+    sdhci.wilc_write_reg(WILC_CORTUS_RESET_MUX_SEL, mux_val | WILC_CORTUS_RESET_MUX_SEL_BIT)?;
+    let mux_rb = sdhci.wilc_read_reg(WILC_CORTUS_RESET_MUX_SEL).unwrap_or(0);
+    log::info!("wilcd: configured Cortus reset mux 0x1118: {mux_val:#010x} -> {mux_rb:#010x}");
+
+    // 2. Set Cortus boot register to boot from IRAM (0xC0000 = 0x71)
+    sdhci.wilc_write_reg(WILC_CORTUS_BOOT_REGISTER, WILC_CORTUS_BOOT_FROM_IRAM)?;
+    let boot_rb = sdhci.wilc_read_reg(WILC_CORTUS_BOOT_REGISTER).unwrap_or(0);
+    log::info!("wilcd: configured Cortus boot reg 0xC0000: {boot_rb:#010x}");
+
+    // 3. For WILC3000, configure secondary boot register and read Boot ROM status
+    if chip.is_wilc3000() {
+        sdhci.wilc_write_reg(WILC3000_CORTUS_BOOT_REGISTER_2, WILC_CORTUS_BOOT_FROM_IRAM)?;
+        let boot2_rb = sdhci.wilc_read_reg(WILC3000_CORTUS_BOOT_REGISTER_2).unwrap_or(0);
+        let bootrom_stat = sdhci.wilc_read_reg(WILC3000_BOOTROM_STATUS).unwrap_or(0);
+        log::info!("wilcd: WILC3000 secondary boot reg 0x4F0000={boot2_rb:#010x}, Boot ROM status 0x207AC={bootrom_stat:#010x}");
+    }
+
+    Ok(())
+}
+
 /// Hold the Wi-Fi CPU in reset, write each firmware section to internal SRAM,
 /// and verify download completion.
-pub fn download_firmware(sdhci: &mut Sdhci, fw_bytes: &[u8]) -> Result<FwStats> {
+pub fn download_firmware(sdhci: &mut Sdhci, chip: ChipModel, fw_bytes: &[u8]) -> Result<FwStats> {
     let start_time = Instant::now();
     let sections = parse_firmware(fw_bytes)?;
     log::info!(
@@ -67,6 +92,9 @@ pub fn download_firmware(sdhci: &mut Sdhci, fw_bytes: &[u8]) -> Result<FwStats> 
         fw_bytes.len(),
         sections.len()
     );
+
+    // 0. Initialize Cortus boot registers and reset multiplexer
+    init_chip(sdhci, chip)?;
 
     // 1. Assert CPU reset (clear bit 10 of WILC_GLB_RESET_0)
     let mut reset_val = sdhci.wilc_read_reg(WILC_GLB_RESET_0)?;
@@ -195,7 +223,10 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
     sdhci.wilc_write_reg(WILC_VMM_CORE_CFG, VMM_CORE_CFG_SDIO)?;
     log::info!("wilcd: configured VMM core register for SDIO (0x150014 = {VMM_CORE_CFG_SDIO:#010x})");
 
-    // 2. Chip-specific pre-reset configurations (Harmony 3 / Microchip reference):
+    // 2. Re-arm Cortus boot registers and reset multiplexer
+    init_chip(sdhci, chip)?;
+
+    // 3. Chip-specific pre-reset configurations (Harmony 3 / Microchip reference):
     if chip.is_wilc3000() {
         // Sleep clock source RTC in WILC_GP_REG_1 (0x14A0)
         sdhci.wilc_write_reg(WILC_GP_REG_1, WILC_HAVE_SLEEP_CLK_SRC_RTC)?;
@@ -216,14 +247,37 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
         log::info!("wilcd: enabled interrupts in WILC_INTR_ENABLE (0x1A00): {intr_before:#010x} -> {intr_readback:#010x}");
     }
 
-    // 3. Release CPU reset (set bit 10 of WILC_GLB_RESET_0)
+    // 4. Clear stale IRQ flags BEFORE releasing CPU reset
+    let irq_reg = chip.irq_reg();
+    let pre_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+    let pre_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
+    log::info!("wilcd: pre-reset IRQ state: Fn1 {irq_reg:#04x}={pre_fe:#04x}, 0x04={pre_04:#04x}");
+    if pre_fe != 0 {
+        let _ = sdhci.cmd52_write(1, irq_reg, 0x00);
+        let post_pre_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+        log::info!("wilcd: cleared pre-reset stale IRQ flags: {pre_fe:#04x} -> {post_pre_fe:#04x}");
+    }
+    let _ = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_LO);
+    let _ = sdhci.cmd52_read(0, WILC_SDIO_DATA_SZ_HI);
+
+    // 5. Clean pulse and release CPU reset (clear bit 10, then set bit 10 of WILC_GLB_RESET_0)
     let mut reset_val = sdhci.wilc_read_reg(WILC_GLB_RESET_0)?;
+    reset_val &= !GLB_RESET_0_CPU_RESET;
+    sdhci.wilc_write_reg(WILC_GLB_RESET_0, reset_val)?;
+    thread::sleep(Duration::from_millis(1));
+
     reset_val |= GLB_RESET_0_CPU_RESET;
     sdhci.wilc_write_reg(WILC_GLB_RESET_0, reset_val)?;
-    log::info!("wilcd: released Wi-Fi CPU reset; starting firmware execution");
+    log::info!("wilcd: pulsed and released Wi-Fi CPU reset; starting firmware execution");
 
-    // 3. Settle delay: allow the internal CPU and buses to initialize
-    thread::sleep(Duration::from_millis(10));
+    // 6. Re-assert Cortus boot registers immediately after release
+    let _ = sdhci.wilc_write_reg(WILC_CORTUS_BOOT_REGISTER, WILC_CORTUS_BOOT_FROM_IRAM);
+    if chip.is_wilc3000() {
+        let _ = sdhci.wilc_write_reg(WILC3000_CORTUS_BOOT_REGISTER_2, WILC_CORTUS_BOOT_FROM_IRAM);
+    }
+
+    // 7. Settle delay: allow the internal CPU to jump from Boot ROM to downloaded firmware and start RTOS
+    thread::sleep(Duration::from_millis(50));
 
     // Verify CPU reset bit and Function 0 wakeup status
     match sdhci.wilc_read_reg(WILC_GLB_RESET_0) {
@@ -243,6 +297,34 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
             log::warn!("wilcd: post-reset 0xF0 read failed: {err}");
         }
     }
+
+    // 8. Notify host wakeup
+    let notify_reg = chip.host_wakeup_notify_reg();
+    let _ = sdhci.wilc_write_reg(notify_reg, 1);
+    log::info!("wilcd: host wakeup notified on {notify_reg:#06x}");
+
+    // 9. Diagnostic Pre-Poll State Snapshot
+    let d_reset = sdhci.wilc_read_reg(WILC_GLB_RESET_0).unwrap_or(0);
+    let d_gp0 = sdhci.wilc_read_reg(WILC_GP_REG_0).unwrap_or(0);
+    let d_gp1 = sdhci.wilc_read_reg(WILC_GP_REG_1).unwrap_or(0);
+    let d_bootrom = if chip.is_wilc3000() {
+        sdhci.wilc_read_reg(WILC3000_BOOTROM_STATUS).unwrap_or(0)
+    } else {
+        0
+    };
+    let d_boot1 = sdhci.wilc_read_reg(WILC_CORTUS_BOOT_REGISTER).unwrap_or(0);
+    let d_boot2 = if chip.is_wilc3000() {
+        sdhci.wilc_read_reg(WILC3000_CORTUS_BOOT_REGISTER_2).unwrap_or(0)
+    } else {
+        0
+    };
+    let d_vmm_stat = sdhci.wilc_read_reg(WILC_VMM_TBL_STATUS).unwrap_or(0);
+    let d_vmm_ctl = sdhci.wilc_read_reg(WILC_VMM_CORE_CTL).unwrap_or(0);
+    let d_fn1_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+    let d_fn1_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
+    log::warn!(
+        "wilcd: DIAG PRE-POLL SNAPSHOT: RESET={d_reset:#010x}, BOOTROM={d_bootrom:#010x}, BOOT_C0000={d_boot1:#010x}, BOOT_4F0000={d_boot2:#010x}, GP0={d_gp0:#010x}, GP1={d_gp1:#010x}, VMM_CTL={d_vmm_ctl:#010x}, VMM_STAT={d_vmm_stat:#010x}, Fn1: FE={d_fn1_fe:#04x}, 04={d_fn1_04:#04x}"
+    );
 
     // 4. Polling loop with retry window
     let irq_reg = chip.irq_reg();
@@ -355,14 +437,27 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
 
                     // Diagnostic check of post-startup firmware state
                     let glb_reset = sdhci.wilc_read_reg(WILC_GLB_RESET_0).unwrap_or(0);
+                    let gp_reg0 = sdhci.wilc_read_reg(WILC_GP_REG_0).unwrap_or(0);
                     let gp_reg1 = sdhci.wilc_read_reg(WILC_GP_REG_1).unwrap_or(0);
+                    let bootrom_status = if chip.is_wilc3000() {
+                        sdhci.wilc_read_reg(WILC3000_BOOTROM_STATUS).unwrap_or(0)
+                    } else {
+                        0
+                    };
                     let vmm_status = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_STATUS).unwrap_or(0);
+                    let vmm_core = sdhci.wilc_read_reg(regs::WILC_VMM_CORE_CTL).unwrap_or(0);
                     let fn1_stat = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
                     let fn1_04 = sdhci.cmd52_read(1, 0x04).unwrap_or(0xFF);
 
                     log::info!(
-                        "wilcd: post-startup sync: MISC={post_misc:#010x}, INTR={post_intr:#010x}, notified {notify_reg:#06x}; state: RESET={glb_reset:#010x}, GP1={gp_reg1:#010x}, VMM_STAT={vmm_status:#010x}, Fn1: FE={fn1_stat:#04x}, 04={fn1_04:#04x}"
+                        "wilcd: post-startup sync: MISC={post_misc:#010x}, INTR={post_intr:#010x}, notified {notify_reg:#06x}; state: RESET={glb_reset:#010x}, BOOTROM={bootrom_status:#010x}, GP0={gp_reg0:#010x}, GP1={gp_reg1:#010x}, VMM_CTL={vmm_core:#010x}, VMM_STAT={vmm_status:#010x}, Fn1: FE={fn1_stat:#04x}, 04={fn1_04:#04x}"
                     );
+
+                    if fn1_stat != 0 && fn1_stat != 0xFF {
+                        let _ = sdhci.cmd52_write(1, irq_reg, 0x00);
+                        let post_fe = sdhci.cmd52_read(1, irq_reg).unwrap_or(0xFF);
+                        log::info!("wilcd: post-startup sync cleared Fn1 0xFE: {fn1_stat:#04x} -> {post_fe:#04x}");
+                    }
                 }
                 return Ok(());
             }
