@@ -123,15 +123,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     });
 
     let base = unsafe { device.map_reg(0) }.expect("bwfmd: failed to map registers");
-    let irq = match device.open_irq(0).map_err(|e| e.to_string()).and_then(|f| {
-        IrqWait::new(f).map_err(|e| format!("{}: irq wait: {e}", device.path))
-    }) {
-        Ok(irq) => Some(irq),
-        Err(err) => {
-            log::warn!("bwfmd: {err}; polling");
-            None
-        }
-    };
+    // GIC SPI 126 is shared with emmc2 (root SD) and devicetree IRQs are
+    // exclusive: leave it to the root card and poll (see sdhcid main.rs).
+    let irq: Option<IrqWait> = None;
+    log::info!("bwfmd: {}: polling (interrupt line shared with emmc2)", device.path);
 
     // =========================================================================
     // MILESTONE 1: SDIO Bring-up and Chip Identification

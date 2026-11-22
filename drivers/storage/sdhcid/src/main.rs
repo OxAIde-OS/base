@@ -93,7 +93,13 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let addr = device.regs.first().map(|r| r.0).unwrap_or(0);
 
     // Without the interrupt the driver polls (and keeps a core busy).
-    let irq = match device.open_irq(0).map_err(|e| e.to_string()).and_then(|f| {
+    // BCM2711: emmc (Wi-Fi) shares GIC SPI 126 with emmc2 (root SD), and
+    // devicetree IRQs are exclusive: leave the line to the root card and
+    // poll the Wi-Fi controller.
+    let irq = if is_bcm2835 {
+        log::info!("sdhcid: {}: interrupt line shared with emmc2, polling", device.path);
+        None
+    } else { match device.open_irq(0).map_err(|e| e.to_string()).and_then(|f| {
         sdhci::IrqWait::new(f).map_err(|e| format!("{}: irq wait: {e}", device.path))
     }) {
         Ok(irq) => Some(irq),
@@ -101,7 +107,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             log::warn!("sdhcid: {err}; polling");
             None
         }
-    };
+    } };
     log::info!("sdhcid: {}: {}", device.path, if irq.is_some() { "interrupt driven" } else { "polled" });
 
     let card = match sdhci::Sdhci::new(base, dt_clock, irq) {
