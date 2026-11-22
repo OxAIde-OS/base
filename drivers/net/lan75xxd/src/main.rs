@@ -86,6 +86,12 @@ struct UsbEthernet {
 }
 
 impl NetworkAdapter for UsbEthernet {
+    /// Carrier from the link thread's PHY poll (once a second), so netstack
+    /// can fail routes over when the cable is pulled.
+    fn link_up(&mut self) -> Option<bool> {
+        Some(self.link_up.load(Ordering::Relaxed))
+    }
+
     fn mac_address(&mut self) -> [u8; 6] {
         self.mac
     }
