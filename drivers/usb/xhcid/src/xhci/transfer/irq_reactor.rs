@@ -359,7 +359,7 @@ impl<const N: usize> IrqReactor<N> {
             return EventProcessResult::NoEvent;
         }
         // The event is valid: read its other fields only after that.
-        super::barrier::dma_rmb();
+        crate::xhci::barrier::dma_rmb();
 
         trace!(
             "Found event TRB at index {} with type {} and cycle bit {}: {:?}",
@@ -694,7 +694,7 @@ impl<const N: usize> IrqReactor<N> {
                 let e = unsafe {
                     core::ptr::read_unaligned(
                         core::ptr::addr_of!(ctx.endpoints)
-                            .cast::<super::context::EndpointContext<N>>()
+                            .cast::<crate::xhci::context::EndpointContext<N>>()
                             .add(dci as usize - 1),
                     )
                 };
