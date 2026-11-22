@@ -6,8 +6,8 @@ use log::debug;
 use syscall::error::Result;
 use syscall::PAGE_SIZE;
 
-use super::ring::Ring;
-use super::Xhci;
+use crate::xhci::ring::Ring;
+use crate::xhci::Xhci;
 
 pub const CONTEXT_32: usize = 0;
 pub const CONTEXT_64: usize = 1;

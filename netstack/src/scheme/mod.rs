@@ -8,6 +8,7 @@ use std::str::FromStr;
 use libredox::{flag, Fd};
 use redox_scheme::scheme::{IntoTag, Op, SchemeResponse, SchemeState, SchemeSync};
 use redox_scheme::{CallerCtx, RequestKind, Response, SignalBehavior, Socket};
+#[expect(clippy::single_component_path_imports)]
 use smoltcp;
 use smoltcp::iface::{Config, Interface as SmoltcpInterface};
 use smoltcp::phy::Tracer;
@@ -73,11 +74,11 @@ pub struct Smolnetd {
 }
 
 impl Smolnetd {
-    pub const MAX_PACKET_SIZE: usize = 2048;
     pub const SOCKET_BUFFER_SIZE: usize = 128; //packets
     pub const MIN_CHECK_TIMEOUT: Duration = Duration::from_millis(10);
     pub const MAX_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
+    #[expect(clippy::too_many_arguments, reason = "all needed")]
     pub fn new(
         event_queue: Rc<EventQueue<EventSource>>,
         ip_file: Socket,
@@ -372,7 +373,7 @@ where
         Ok(Self {
             scheme: SocketScheme::<SocketT>::new(name, iface, route_table, socket_set, scheme_file)
                 .map_err(|e| {
-                    Error::from_syscall_error(e, &format!("failed to initialize {} scheme", name))
+                    Error::from_syscall_error(e, format!("failed to initialize {name} scheme"))
                 })?,
             state: SchemeState::new(),
             wait_queue: Vec::new(),
@@ -409,9 +410,7 @@ where
                     self.scheme
                         .scheme_file
                         .write_response(resp, SignalBehavior::Restart)
-                        .map_err(|e| {
-                            Error::from_syscall_error(e.into(), "failed to write response")
-                        })?;
+                        .map_err(|e| Error::from_syscall_error(e, "failed to write response"))?;
                     continue;
                 }
                 RequestKind::RecvFd(req) => {
@@ -419,9 +418,7 @@ where
                     self.scheme
                         .scheme_file
                         .write_response(resp, SignalBehavior::Restart)
-                        .map_err(|e| {
-                            Error::from_syscall_error(e.into(), "failed to write response")
-                        })?;
+                        .map_err(|e| Error::from_syscall_error(e, "failed to write response"))?;
                     continue;
                 }
                 RequestKind::OnClose { id } => {
@@ -455,9 +452,7 @@ where
                             Response::err(syscall::EOPNOTSUPP, req),
                             SignalBehavior::Restart,
                         )
-                        .map_err(|e| {
-                            Error::from_syscall_error(e.into(), "failed to write response")
-                        })?;
+                        .map_err(|e| Error::from_syscall_error(e, "failed to write response"))?;
                     continue;
                 }
             };
@@ -486,7 +481,7 @@ where
                                     SignalBehavior::Restart,
                                 )
                                 .map_err(|e| {
-                                    Error::from_syscall_error(e.into(), "failed to write response")
+                                    Error::from_syscall_error(e, "failed to write response")
                                 })?;
                             return Err(Error::from_syscall_error(
                                 err,
@@ -506,11 +501,12 @@ where
                 .scheme
                 .scheme_file
                 .write_response(resp, SignalBehavior::Restart)
-                .map_err(|e| Error::from_syscall_error(e.into(), "failed to write response"))?;
+                .map_err(|e| Error::from_syscall_error(e, "failed to write response"))?;
         };
         Ok(result)
     }
 
+    #[expect(clippy::useless_conversion, reason = "cur_time.tv_nsec is i32 on i586")]
     pub fn notify_sockets(&mut self) -> Result<()> {
         let cur_time = libredox::call::clock_gettime(flag::CLOCK_MONOTONIC)
             .map_err(|e| Error::from_syscall_error(e.into(), "Can't get time"))?;
@@ -529,7 +525,7 @@ where
             };
             if events > 0 {
                 post_fevent(&scheme.scheme_file, fd, events)
-                    .map_err(|e| Error::from_syscall_error(e.into(), "failed to post fevent"))?;
+                    .map_err(|e| Error::from_syscall_error(e, "failed to post fevent"))?;
             }
         }
         // Wake up blocking queue
@@ -556,7 +552,7 @@ where
                                 SignalBehavior::Restart,
                             )
                             .map_err(|e| {
-                                Error::from_syscall_error(e.into(), "failed to write response")
+                                Error::from_syscall_error(e, "failed to write response")
                             })?;
                         continue;
                     }
@@ -564,7 +560,7 @@ where
                         Some(until)
                             if (until.tv_sec < cur_time.tv_sec
                                 || (until.tv_sec == cur_time.tv_sec
-                                    && i64::from(until.tv_nsec) < i64::from(cur_time.tv_nsec))) =>
+                                    && i64::from(until.tv_nsec) < cur_time.tv_nsec.into())) =>
                         {
                             let (op, _) = queue.swap_remove(i).packet;
                             let _ = scheme
@@ -574,7 +570,7 @@ where
                                     SignalBehavior::Restart,
                                 )
                                 .map_err(|e| {
-                                    Error::from_syscall_error(e.into(), "failed to write response")
+                                    Error::from_syscall_error(e, "failed to write response")
                                 })?;
                         }
                         _ => {
@@ -587,18 +583,14 @@ where
                     let _ = scheme
                         .scheme_file
                         .write_response(Response::new(r, op), SignalBehavior::Restart)
-                        .map_err(|e| {
-                            Error::from_syscall_error(e.into(), "failed to write response")
-                        })?;
+                        .map_err(|e| Error::from_syscall_error(e, "failed to write response"))?;
                 }
                 SchemeResponse::Opened(o) => {
                     let (op, _) = queue.swap_remove(i).packet;
                     let _ = scheme
                         .scheme_file
                         .write_response(Response::open_dup_like(o, op), SignalBehavior::Restart)
-                        .map_err(|e| {
-                            Error::from_syscall_error(e.into(), "failed to write response")
-                        })?;
+                        .map_err(|e| Error::from_syscall_error(e, "failed to write response"))?;
                 }
                 SchemeResponse::RegularAndNotifyOnDetach(status) => {
                     let (op, _) = queue.swap_remove(i).packet;
@@ -608,9 +600,7 @@ where
                             Response::new_notify_on_detach(status, op),
                             SignalBehavior::Restart,
                         )
-                        .map_err(|e| {
-                            Error::from_syscall_error(e.into(), "failed to write response")
-                        })?;
+                        .map_err(|e| Error::from_syscall_error(e, "failed to write response"))?;
                 }
             }
         }

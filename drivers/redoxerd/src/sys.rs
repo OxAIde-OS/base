@@ -85,7 +85,7 @@ mod imp {
 
         let addr = unsafe { physmap(reg.address, reg.len, Prot::RW, MemoryType::Uncacheable) }
             .expect("unable to physmap redoxer device");
-        let q = qemu_exit::RISCV64::new(addr.expose_provenance() as u64);
+        let q = unsafe { qemu_exit::RISCV64::new(addr.expose_provenance() as u64) };
         if success {
             q.exit(51);
         } else {
