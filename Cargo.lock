@@ -3592,6 +3592,7 @@ dependencies = [
  "dt-interface",
  "libredox 0.2.0",
  "log",
+ "redox-log",
  "redox_event",
  "redox_syscall 0.9.5",
  "sdhcid",
