@@ -883,43 +883,34 @@ impl super::scheme::Socket for Socket {
     }
 
     fn recvfd_inner(
-        scheme: &UdsScheme<Self>,
         socket_rc: &RefCell<Self>,
         recvfd_request: &RecvFdRequest,
-    ) -> Result<OpenResult> {
+    ) -> Result<Vec<usize>, Result<OpenResult>> {
         let mut socket = socket_rc.borrow_mut();
-
-        if recvfd_request.num_fds() == 0 {
-            return Ok(OpenResult::OtherSchemeMultiple { num_fds: 0 });
-        }
 
         match socket.state {
             State::Established | State::Accepted => {
-                let connection = socket.require_connected_connection(MsgFlags::default())?;
+                let connection = socket
+                    .require_connected_connection(MsgFlags::default())
+                    .map_err(Err)?;
 
-                if connection.fds.len() < recvfd_request.num_fds() {
-                    return if connection.is_peer_shutdown {
-                        Ok(OpenResult::OtherSchemeMultiple { num_fds: 0 }) // EOF, no data to read
-                    } else if socket.flags & O_NONBLOCK == O_NONBLOCK {
-                        Err(Error::new(EAGAIN))
+                if connection.fds.len() < recvfd_request.num_fds() && !connection.is_peer_shutdown {
+                    return if socket.flags & O_NONBLOCK == O_NONBLOCK {
+                        Err(Err(Error::new(EAGAIN)))
                     } else {
-                        Ok(OpenResult::WouldBlock)
+                        Err(Ok(OpenResult::WouldBlock))
                     };
                 }
 
-                let fds: Vec<usize> = connection.fds.drain(..recvfd_request.num_fds()).collect();
-                if let Err(e) = recvfd_request.move_fd(scheme.socket, FmoveFdFlags::empty(), &fds) {
-                    eprintln!("recvfd_inner: move_fd failed with error: {:?}", e);
-                    return Err(Error::new(EPROTO));
-                }
-
-                Ok(OpenResult::OtherSchemeMultiple {
-                    num_fds: recvfd_request.num_fds(),
-                })
+                let fds: Vec<usize> = connection
+                    .fds
+                    .drain(..cmp::min(connection.fds.len(), recvfd_request.num_fds()))
+                    .collect();
+                Ok(fds)
             }
-            State::Closed => Err(Error::new(EPIPE)),
-            State::Listening => Err(Error::new(EOPNOTSUPP)),
-            _ => Err(Error::new(ENOTCONN)),
+            State::Closed => Err(Err(Error::new(EPIPE))),
+            State::Listening => Err(Err(Error::new(EOPNOTSUPP))),
+            _ => Err(Err(Error::new(ENOTCONN))),
         }
     }
 

@@ -110,10 +110,9 @@ pub trait Socket: Sized {
         new_fds: &[usize],
     ) -> Result<()>;
     fn recvfd_inner(
-        scheme: &UdsScheme<Self>,
         socket: &RefCell<Self>,
         recvfd_request: &RecvFdRequest,
-    ) -> Result<OpenResult>;
+    ) -> Result<Vec<usize>, Result<OpenResult>>;
     fn read_inner(&mut self, buf: &mut [u8], flags: u32) -> Result<usize>;
 
     fn handle_closure(scheme: &mut UdsScheme<Self>, id: usize, socket_rc: Rc<RefCell<Self>>);
@@ -427,7 +426,23 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
     }
 
     fn on_recvfd(&mut self, recvfd_request: &RecvFdRequest) -> Result<OpenResult> {
-        S::recvfd_inner(self, self.get_socket(recvfd_request.id())?, recvfd_request)
+        if recvfd_request.num_fds() == 0 {
+            return Ok(OpenResult::OtherSchemeMultiple { num_fds: 0 });
+        }
+
+        match S::recvfd_inner(self.get_socket(recvfd_request.id())?, recvfd_request) {
+            Ok(fds) => {
+                if let Err(e) = recvfd_request.move_fd(&self.socket, FmoveFdFlags::empty(), &fds) {
+                    eprintln!("recvfd_inner: move_fd failed with error: {:?}", e);
+                    return Err(Error::new(EPROTO));
+                }
+
+                Ok(OpenResult::OtherSchemeMultiple {
+                    num_fds: recvfd_request.num_fds(),
+                })
+            }
+            Err(err) => err,
+        }
     }
 
     fn fcntl(&mut self, id: usize, cmd: usize, arg: usize, _ctx: &CallerCtx) -> Result<usize> {

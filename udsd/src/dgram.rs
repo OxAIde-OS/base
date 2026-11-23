@@ -542,33 +542,21 @@ impl super::scheme::Socket for Socket {
     }
 
     fn recvfd_inner(
-        scheme: &UdsScheme<Self>,
         socket_rc: &RefCell<Self>,
         recvfd_request: &RecvFdRequest,
-    ) -> Result<OpenResult> {
-        if recvfd_request.num_fds() == 0 {
-            return Ok(OpenResult::OtherSchemeMultiple { num_fds: 0 });
-        }
-
+    ) -> Result<Vec<usize>, Result<OpenResult>> {
         let mut socket = socket_rc.borrow_mut();
 
         if socket.fds.len() < recvfd_request.num_fds() {
             return if socket.flags & O_NONBLOCK == O_NONBLOCK {
-                Ok(OpenResult::WouldBlock)
+                Err(Err(Error::new(EAGAIN)))
             } else {
-                Err(Error::new(EWOULDBLOCK))
+                Err(Ok(OpenResult::WouldBlock))
             };
         }
 
         let fds: Vec<usize> = socket.fds.drain(..recvfd_request.num_fds()).collect();
-        if let Err(e) = recvfd_request.move_fd(scheme.socket, FmoveFdFlags::empty(), &fds) {
-            eprintln!("recvfd_inner: move_fd failed with error: {:?}", e);
-            return Err(Error::new(EPROTO));
-        }
-
-        Ok(OpenResult::OtherSchemeMultiple {
-            num_fds: recvfd_request.num_fds(),
-        })
+        Ok(fds)
     }
 
     fn read_inner(&mut self, buf: &mut [u8], flags: u32) -> Result<usize> {
