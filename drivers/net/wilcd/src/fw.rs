@@ -19,6 +19,7 @@
 //! Atmel/Microchip WILC1000/3000 Firmware Loading & Execution Bring-Up.
 //!
 //! Sourced strictly from Atmel WILC3000 Linux driver release v11.3:
+//!   - `wilc_wlan.c`: `init_chip` (lines 2074-2140)
 //!   - `wilc_wlan.c`: `wilc_wlan_firmware_download` (lines 1467-1540)
 //!   - `wilc_wlan.c`: `wilc_wlan_start` (lines 1650-1733)
 //!   - `wilc_sdio.c`: `sdio_sync_ext` (lines 1072-1102)
@@ -41,6 +42,50 @@ pub struct FwStats {
     pub total_bytes: usize,
     pub sections: usize,
     pub elapsed: Duration,
+}
+
+/// Initialise chip hardware prior to firmware download.
+/// Sourced strictly from v11.3 `wilc_wlan.c:2074-2140` (`init_chip`).
+pub fn init_chip(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
+    log::info!("wilcd: initializing chip per v11.3 wilc_wlan.c:init_chip()...");
+    transport::acquire_bus(sdhci, chip)?;
+
+    // 1. Read chip ID from 0x3B0000 (wilc_wlan.c:2080)
+    let chipid = sdhci.wilc_read_reg(regs::WILC3000_CHIP_ID_REG).unwrap_or(0);
+    log::info!("wilcd: init_chip: chip ID from 0x3B0000 = {chipid:#010x}");
+
+    // 2. Read bootrom status from 0x207AC (wilc_wlan.c:2083)
+    let bootrom_sts = sdhci.wilc_read_reg(regs::WILC_BOOTROM_STS).unwrap_or(0);
+    log::info!("wilcd: init_chip: bootrom status (0x207AC) = {bootrom_sts:#010x}");
+
+    // 3. Set cortus reset register to register control: 0x1118 |= (1 << 0) (wilc_wlan.c:2087-2097)
+    let r1118 = sdhci.wilc_read_reg(regs::WILC_CORTUS_RESET_MUX).unwrap_or(0);
+    sdhci.wilc_write_reg(regs::WILC_CORTUS_RESET_MUX, r1118 | 1)?;
+    let r1118_after = sdhci.wilc_read_reg(regs::WILC_CORTUS_RESET_MUX).unwrap_or(0);
+    log::info!("wilcd: init_chip: cortus reset mux (0x1118): {r1118:#010x} -> {r1118_after:#010x}");
+
+    // 4. Avoid booting from BT boot ROM: 0x3B0090 |= (1 << 0) (wilc_wlan.c:2104-2115)
+    if chip.is_wilc3000() {
+        let r3b90 = sdhci.wilc_read_reg(regs::WILC3000_BT_BOOT_ROM).unwrap_or(0);
+        sdhci.wilc_write_reg(regs::WILC3000_BT_BOOT_ROM, r3b90 | 1)?;
+        let r3b90_after = sdhci.wilc_read_reg(regs::WILC3000_BT_BOOT_ROM).unwrap_or(0);
+        log::info!("wilcd: init_chip: BT boot ROM control (0x3B0090): {r3b90:#010x} -> {r3b90_after:#010x}");
+    }
+
+    // 5. Write branch instruction to IRAM (0x71 trap) at 0xC0000 and 0x4F0000 (wilc_wlan.c:2118-2134)
+    sdhci.wilc_write_reg(regs::WILC_WIFI_BOOT_VEC, regs::WILC_CORTUS_TRAP_INST)?;
+    let c0000_rb = sdhci.wilc_read_reg(regs::WILC_WIFI_BOOT_VEC).unwrap_or(0);
+    log::info!("wilcd: init_chip: trap (0x71) at 0xC0000: readback {c0000_rb:#010x}");
+
+    if chip.is_wilc3000() {
+        sdhci.wilc_write_reg(regs::WILC_BT_BOOT_VEC, regs::WILC_CORTUS_TRAP_INST)?;
+        let f0000_rb = sdhci.wilc_read_reg(regs::WILC_BT_BOOT_VEC).unwrap_or(0);
+        log::info!("wilcd: init_chip: trap (0x71) at 0x4F0000: readback {f0000_rb:#010x}");
+    }
+
+    transport::release_bus(sdhci, chip)?;
+    log::info!("wilcd: init_chip complete");
+    Ok(())
 }
 
 /// Parse firmware image into contiguous loadable sections.
@@ -173,6 +218,19 @@ pub fn download_firmware(sdhci: &mut Sdhci, _chip: ChipModel, fw_bytes: &[u8]) -
         sections.len()
     );
 
+    // Baseline sample of code (0x60000) and data (0x30068) RAM while CPU is in reset
+    let c0 = sdhci.wilc_read_reg(0x60000).unwrap_or(0);
+    let c1 = sdhci.wilc_read_reg(0x60004).unwrap_or(0);
+    let c2 = sdhci.wilc_read_reg(0x60008).unwrap_or(0);
+    let c3 = sdhci.wilc_read_reg(0x6000C).unwrap_or(0);
+    let d0 = sdhci.wilc_read_reg(0x30068).unwrap_or(0);
+    let d1 = sdhci.wilc_read_reg(0x3006C).unwrap_or(0);
+    let d2 = sdhci.wilc_read_reg(0x30070).unwrap_or(0);
+    let d3 = sdhci.wilc_read_reg(0x30074).unwrap_or(0);
+    log::info!(
+        "wilcd: baseline RAM sample (pre-release): code [0x60000..]={c0:#010x} {c1:#010x} {c2:#010x} {c3:#010x}, data [0x30068..]={d0:#010x} {d1:#010x} {d2:#010x} {d3:#010x}"
+    );
+
     Ok(FwStats {
         total_bytes: total_payload,
         sections: sections.len(),
@@ -228,11 +286,39 @@ pub fn start_firmware(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
     let reset_rb = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0);
     log::info!("wilcd: released Wi-Fi CPU reset (0x1400: readback {reset_rb:#010x})");
 
+    // Post-release RAM sample: check if CPU modified RAM immediately upon release
+    let c0 = sdhci.wilc_read_reg(0x60000).unwrap_or(0);
+    let c1 = sdhci.wilc_read_reg(0x60004).unwrap_or(0);
+    let c2 = sdhci.wilc_read_reg(0x60008).unwrap_or(0);
+    let c3 = sdhci.wilc_read_reg(0x6000C).unwrap_or(0);
+    let d0 = sdhci.wilc_read_reg(0x30068).unwrap_or(0);
+    let d1 = sdhci.wilc_read_reg(0x3006C).unwrap_or(0);
+    let d2 = sdhci.wilc_read_reg(0x30070).unwrap_or(0);
+    let d3 = sdhci.wilc_read_reg(0x30074).unwrap_or(0);
+    log::info!(
+        "wilcd: post-release RAM sample: code [0x60000..]={c0:#010x} {c1:#010x} {c2:#010x} {c3:#010x}, data [0x30068..]={d0:#010x} {d1:#010x} {d2:#010x} {d3:#010x}"
+    );
+
     // Release bus allowing sleep per wilc_wlan.c line 1730
     transport::release_bus(sdhci, chip)?;
 
-    // 6. linux_wlan.c lines 933-947: Wait up to 500 ms for firmware's MAC status indication
-    let mac_status = transport::wait_mac_ready(sdhci, chip, Duration::from_millis(500))?;
+    // 6. Re-enable SDIO card interrupt in CCCR 0x04 before waiting.
+    //    sdhcid enables IEN during init, but after firmware is downloaded and PMU is active
+    //    the firmware may have reset internal state. Ensure master IEN (bit 0) + Fn1 IEN (bit 1).
+    {
+        let ien = sdhci.cmd52_read(0, 0x04).unwrap_or(0);
+        log::info!("wilcd: CCCR 0x04 (IEN) before wait = {ien:#04x}");
+        if (ien & 0x03) != 0x03 {
+            let _ = sdhci.cmd52_write(0, 0x04, ien | 0x03);
+            let ien_after = sdhci.cmd52_read(0, 0x04).unwrap_or(0);
+            log::info!("wilcd: CCCR 0x04 (IEN) written {:#04x} -> {ien_after:#04x}", ien | 0x03);
+        }
+    }
+
+    // 7. linux_wlan.c lines 933-947: Wait up to 2 s for firmware's MAC status indication
+    //    (reference says 500 ms but we extend to 2 s for diagnostics; the firmware sends the
+    //    indication asynchronously via the normal RX path once it completes initialization)
+    let mac_status = transport::wait_mac_ready(sdhci, chip, Duration::from_secs(2))?;
     log::info!("wilcd: firmware start confirmed: MAC status = {mac_status}");
 
     Ok(())

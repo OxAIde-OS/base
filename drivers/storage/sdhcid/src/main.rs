@@ -126,6 +126,23 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                     );
                     if id.manfid == Some((0x0296, 0x5347)) {
                         log::info!("sdhcid: {}: Microchip WILC detected; launching wilcd", device.path);
+                        if let Ok(dtb) = dt_interface::read_dtb() {
+                            if let Ok(tree) = Tree::parse(&dtb) {
+                                if let Some(n) = tree.find_path(&device.path) {
+                                    let children = &tree.nodes[n].children;
+                                    if children.is_empty() {
+                                        log::info!("sdhcid: {}: node has no child nodes in DT (no wifi/wilc child node)", device.path);
+                                    } else {
+                                        for &c in children {
+                                            log::info!("sdhcid: {}: child node '{}':", device.path, tree.nodes[c].name);
+                                            for (pname, pval) in &tree.nodes[c].props {
+                                                log::info!("sdhcid:   prop '{pname}': {} bytes", pval.len());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let wilcd_bin = if std::path::Path::new("/scheme/initfs/lib/drivers/wilcd").exists() {
                             "/scheme/initfs/lib/drivers/wilcd"
                         } else if std::path::Path::new("/usr/lib/drivers/wilcd").exists() {

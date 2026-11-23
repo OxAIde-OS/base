@@ -39,6 +39,14 @@ pub const WILC_GP_REG_1: u32 = 0x0000_14A0;
 // v11.3 default build defines only WILC_HAVE_USE_PMU (wilc_wlan.h line 140)
 pub const WILC_HAVE_USE_PMU: u32 = 1 << 1; // 0x02
 
+// Cortus Reset and Boot Control registers (wilc_wlan.c lines 2083-2134: init_chip)
+pub const WILC_CORTUS_RESET_MUX: u32 = 0x0000_1118; // Cortus reset register control (bit 0)
+pub const WILC3000_BT_BOOT_ROM: u32 = 0x003B_0090;  // BT boot ROM avoid / reset control (bit 0)
+pub const WILC_BOOTROM_STS: u32 = 0x0002_07AC;      // Bootrom status
+pub const WILC_WIFI_BOOT_VEC: u32 = 0x000C_0000;    // Wi-Fi Cortus reset vector / trap
+pub const WILC_BT_BOOT_VEC: u32 = 0x004F_0000;      // BT Cortus reset vector / trap
+pub const WILC_CORTUS_TRAP_INST: u32 = 0x71;        // Branch instruction trap (0x71)
+
 // Host TX / RX / VMM Control registers
 pub const WILC_HOST_TX_CTRL: u32 = WILC_PERIPH_REG_BASE + 0x6C; // 0x106C
 pub const WILC_HOST_RX_CTRL_0: u32 = WILC_PERIPH_REG_BASE + 0x70; // 0x1070

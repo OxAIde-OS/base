@@ -18,9 +18,9 @@
 
 //! Userspace driver daemon for Atmel/Microchip WILC1000/3000 SDIO Wi-Fi controllers.
 //!
-//! Revision 14: Rebuilt strictly from Atmel Linux driver release v11.3 and matched
-//! firmware v11.03. Eliminates all SAM baremetal HIF artifacts, corrects WILC_GP_REG_1
-//! configuration, enforces clean CPU reset sequence, and verifies WID version query.
+//! Revision 17: End-to-end v11.3 start path audit, init_chip implementation (0x1118,
+//! 0x3B0090, 0xC0000, 0x4F0000), CPU execution and memory modification diagnostics,
+//! and corrected deinit order.
 
 mod fw;
 mod regs;
@@ -98,12 +98,43 @@ fn chip_pre_probe_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
 
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("net", "wilc", "wilcd", common::output_level(), common::file_level());
-    log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 15: Driver v11.3 + Firmware v11.03)");
+    log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 17: Driver v11.3 + Firmware v11.03)");
 
     let device = DtDevice::from_env().expect("wilcd: not started by hwd (no HWD_DT_PATH)");
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
         let tree = Tree::parse(&dtb).ok()?;
         let node = tree.find_path(&device.path)?;
+
+        // Log DT node properties relevant to IRQ variant determination
+        // In-band vs OOB GPIO IRQ: check for 'irq-gpio'/'interrupt-gpios' in this or child nodes
+        log::info!("wilcd: DT node {}: checking interrupt configuration...", device.path);
+        let irq_gpio_present = tree.nodes.iter().any(|n| {
+            n.props.iter().any(|(name, _)| *name == "irq-gpio" || *name == "interrupt-gpios")
+        });
+        if irq_gpio_present {
+            log::warn!("wilcd: DT has irq-gpio/interrupt-gpios: out-of-band GPIO IRQ variant would apply");
+        } else {
+            log::info!("wilcd: DT has NO irq-gpio/interrupt-gpios: in-band SDIO IRQ variant applies (Makefile default: CONFIG_WILC3000_HW_OOB_INTR=n)");
+        }
+        // Log child node names and key properties
+        let children: Vec<_> = tree.nodes[node].children.iter()
+            .map(|&ci| &tree.nodes[ci])
+            .collect();
+        if children.is_empty() {
+            log::info!("wilcd: DT node {} has no child nodes (confirms no WILC-specific DT configuration)", device.path);
+        } else {
+            for child in children {
+                log::info!("wilcd: DT child node: {}", child.name);
+                for (pname, pval) in &child.props {
+                    if pval.len() <= 32 {
+                        log::info!("wilcd:   prop {}: {:02x?}", pname, pval);
+                    } else {
+                        log::info!("wilcd:   prop {}: ({} bytes)", pname, pval.len());
+                    }
+                }
+            }
+        }
+
         tree.prop_u32(node, "clock-frequency")
     });
 
@@ -215,11 +246,19 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         fw_bytes.len()
     );
 
-    // 5. Download firmware into chip SRAM
+    // 5. Initialize chip hardware per v11.3 wilc_wlan.c:init_chip()
+    if let Err(err) = fw::init_chip(&mut sdhci, chip) {
+        log::error!("wilcd: init_chip failed: {err}");
+        transport::deinit_chip(&mut sdhci, chip);
+        process::exit(1);
+    }
+
+    // 6. Download firmware into chip SRAM
     let stats = match fw::download_firmware(&mut sdhci, chip, &fw_bytes) {
         Ok(s) => s,
         Err(err) => {
             log::error!("wilcd: firmware download failed: {err}");
+            transport::deinit_chip(&mut sdhci, chip);
             process::exit(1);
         }
     };
@@ -230,13 +269,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         stats.elapsed
     );
 
-    // 6. Start firmware execution strictly per Atmel v11.3 driver release
+    // 7. Start firmware execution strictly per Atmel v11.3 driver release
     if let Err(err) = fw::start_firmware(&mut sdhci, chip) {
         log::error!("wilcd: firmware startup failed: {err}");
+        transport::deinit_chip(&mut sdhci, chip);
         process::exit(1);
     }
 
-    // 7. Query firmware version (WID 0x3001) per linux_wlan.c lines 1702-1712
+    // 8. Query firmware version (WID 0x3001) per linux_wlan.c lines 1702-1712
     log::info!("wilcd: querying firmware version (WID 0x3001)...");
     let cmd_ver = wid::build_query_cmd(1, wid::WID_FIRMWARE_VERSION);
     let fw_version_str = match transport::send_cmd_wait_resp(&mut sdhci, chip, &cmd_ver, 1, Duration::from_secs(2)) {
@@ -253,6 +293,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
         Err(err) => {
             log::error!("wilcd: firmware version query timed out ({err})");
+            transport::deinit_chip(&mut sdhci, chip);
             process::exit(1);
         }
     };
@@ -333,5 +374,15 @@ mod tests {
         assert_eq!(sections[0].data, &[0x11, 0x22, 0x33, 0x44]);
         assert_eq!(sections[1].addr, 0x0003_0068);
         assert_eq!(sections[1].data, &[0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn test_rev17_init_chip_constants() {
+        assert_eq!(regs::WILC_CORTUS_RESET_MUX, 0x1118);
+        assert_eq!(regs::WILC3000_BT_BOOT_ROM, 0x3B0090);
+        assert_eq!(regs::WILC_BOOTROM_STS, 0x207AC);
+        assert_eq!(regs::WILC_WIFI_BOOT_VEC, 0xC0000);
+        assert_eq!(regs::WILC_BT_BOOT_VEC, 0x4F0000);
+        assert_eq!(regs::WILC_CORTUS_TRAP_INST, 0x71);
     }
 }

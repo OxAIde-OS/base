@@ -381,20 +381,88 @@ pub fn parse_rx_chunks(buf: &[u8]) -> Vec<RxChunk> {
     chunks
 }
 
-/// Wait up to `timeout` (typically 500 ms) for the firmware's asynchronous MAC status
-/// indication (WID_STATUS).
+/// Wait up to `timeout` for the firmware's asynchronous MAC status indication (WID_STATUS).
+///
+/// IRQ variant decision (sourced from v11.3 Makefile):
+///   `CONFIG_WILC3000_HW_OOB_INTR` only adds `-DWILC_SDIO_IRQ_GPIO` when set (default n).
+///   Ultra96-V2 DT node `mmc@ff170000` has no child node and no `irq-gpio` property.
+///   Therefore: **in-band SDIO IRQ** is the correct variant.
+///
+/// Per-poll diagnostic: reads Fn0 0xF2 (sz_lo), Fn0 0xF3 (sz_hi), and Fn1 0x04 (IRQ flags).
+///   - Fn0 0xF2/0xF3 = DMA word count (in-band `sdio_read_size`, wilc_sdio.c:702-725)
+///   - Fn1 0x04 = IRQ flag register (in-band `sdio_read_int`, wilc_sdio.c:750-760):
+///       bit0=DATA_INT, bit2=INT_1, bit3=INT_2, bit4=INT_3, bit5=INT_4, bit6=INT_5
+///
 /// Sourced strictly from Atmel v11.3:
 ///   - `linux_wlan.c:921-956` (`linux_wlan_start_firmware`)
 ///   - `linux_wlan.c:569-587` (`linux_wlan_mac_indicate`)
 ///   - `wilc_wlan_cfg.c:355-370` (`wilc_wlan_parse_info_frame`)
 pub fn wait_mac_ready(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> Result<u8> {
-    log::info!("wilcd: waiting for firmware MAC status indication (up to {:?})...", timeout);
+    log::info!(
+        "wilcd: waiting for firmware MAC status indication (up to {:?})...",
+        timeout
+    );
+    log::info!(
+        "wilcd: IRQ variant decision: in-band SDIO IRQ (reference Makefile default: CONFIG_WILC3000_HW_OOB_INTR=n; Ultra96 DT mmc@ff170000 has no irq-gpio)"
+    );
     let start = Instant::now();
     let mut poll_count = 0;
 
     while start.elapsed() < timeout {
         poll_count += 1;
-        if let Some(rx_buf) = rx_packet(sdhci, chip)? {
+
+        // Bracket register access with chip_wakeup / chip_allow_sleep
+        acquire_bus(sdhci, chip)?;
+
+        // Diagnostic registers per v11.3 reference:
+        let r1400 = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0xFFFF_FFFF);
+        let r14a0 = sdhci.wilc_read_reg(regs::WILC_GP_REG_1).unwrap_or(0xFFFF_FFFF);
+        let r1428 = sdhci.wilc_read_reg(regs::WILC_MISC).unwrap_or(0xFFFF_FFFF);
+        let r149c = sdhci.wilc_read_reg(regs::WILC_GP_REG_0).unwrap_or(0xFFFF_FFFF);
+        let r207ac = sdhci.wilc_read_reg(regs::WILC_BOOTROM_STS).unwrap_or(0xFFFF_FFFF);
+        let r10a8 = sdhci.wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(0xFFFF_FFFF);
+        let r1118 = sdhci.wilc_read_reg(regs::WILC_CORTUS_RESET_MUX).unwrap_or(0xFFFF_FFFF);
+
+        // Read in-band IRQ status: Function 1 0x04 (wilc_sdio.c non-GPIO sdio_read_int)
+        let fn1_irq = sdhci.cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0xFF);
+        // Read out-of-band GPIO-variant IRQ status: Function 0 0xFE (wilc_sdio.c GPIO sdio_read_int)
+        let fn0_fe = sdhci.cmd52_read(0, regs::WILC3000_SDIO_IRQ_REG).unwrap_or(0xFF);
+        // Read DMA word count: Function 0 0xF2 (sz_lo), 0xF3 (sz_hi)
+        let sz_lo = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO).unwrap_or(0xFF);
+        let sz_hi = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI).unwrap_or(0xFF);
+        let word_count = (sz_lo as u32) | ((sz_hi as u32) << 8);
+
+        // Memory sample to see if CPU has executed and modified code/data RAM
+        let c0 = sdhci.wilc_read_reg(0x60000).unwrap_or(0);
+        let d0 = sdhci.wilc_read_reg(0x30068).unwrap_or(0);
+
+        log::info!(
+            "wilcd: poll #{poll_count} ({:?}): 0x1400={r1400:#010x} 0x14A0={r14a0:#010x} 0x1428={r1428:#010x} 0x149C={r149c:#010x} 0x207AC={r207ac:#010x} 0x10A8={r10a8:#010x} 0x1118={r1118:#010x} | Fn1:0x04={fn1_irq:#04x} Fn0:0xFE={fn0_fe:#04x} sz={sz_lo:#04x}/{sz_hi:#04x}({word_count}) | mem: [0x60000]={c0:#010x} [0x30068]={d0:#010x}",
+            start.elapsed()
+        );
+
+        let rx_buf_opt = if word_count > 0 {
+            let byte_count = (word_count & 0x7FFF) * 4;
+            // Enable VMM RX mode: write ENABLE_RX_VMM (0x06) to Function 0 0xF1 (wilc_wlan.c line 1402)
+            sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_RX_VMM)?;
+            let mut buf = vec![0u8; byte_count as usize];
+            let rx_res = sdhci.cmd53_read(1, 0x00, true, &mut buf);
+            // Restore Function 0 0xF1 to 0x00 immediately
+            let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
+            match rx_res {
+                Ok(()) => Some(buf),
+                Err(e) => {
+                    log::warn!("wilcd: CMD53 read error: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        release_bus(sdhci, chip)?;
+
+        if let Some(rx_buf) = rx_buf_opt {
             let chunks = parse_rx_chunks(&rx_buf);
             for chunk in chunks {
                 if chunk.msg_type == MSG_TYPE_STATUS_INFO {
@@ -425,11 +493,51 @@ pub fn wait_mac_ready(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
                 }
             }
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(50));
     }
 
     log::error!("wilcd: firmware MAC status indication timed out after {timeout:?} ({poll_count} polls)");
     Err(Error::new(ETIMEDOUT))
+}
+
+/// Perform a clean chip deinit on failure/exit to avoid wedging the card across reboots.
+///
+/// Without this, the chip is left in 4-bit SDIO + PMU sleep mode; subsequent Linux boots
+/// (which send 1-bit CMD0/CMD5) fail with `mmc1: error -110 whilst initialising SDIO card`.
+///
+/// Sourced from Atmel v11.3:
+///   - `wilc_wlan.c:1744-1858` (`wilc_wlan_stop`): halt CPU via WILC_GLB_RESET_0 bit 10
+///   - `wilc_sdio.c:485-502` (`sdio_deinit`): CCCR 0x06 write 0x08 (RES = SDIO card reset)
+pub fn deinit_chip(sdhci: &mut Sdhci, chip: ChipModel) {
+    log::info!("wilcd: deinit_chip: halting CPU and resetting SDIO card to avoid wedge");
+
+    // 1. Wake chip so we can write registers (acquire_bus)
+    let _ = acquire_bus(sdhci, chip);
+
+    // 2. Halt the Wi-Fi CPU: clear bit 10 of WILC_GLB_RESET_0 (wilc_wlan_stop)
+    if let Ok(reg) = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0) {
+        let halted = reg & !regs::GLB_RESET_0_CPU_RESET;
+        let _ = sdhci.wilc_write_reg(regs::WILC_GLB_RESET_0, halted);
+        let rb = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0);
+        log::info!("wilcd: deinit_chip: CPU halted: 0x1400 = {rb:#010x}");
+    }
+
+    // 3. Clear 0xF0 and 0xF1 to fully disarm wakeup BEFORE card reset
+    let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, 0x00);
+    let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
+    log::info!("wilcd: deinit_chip: cleared 0xF0 and 0xF1 wakeup registers");
+
+    // 4. Release bus allowing sleep
+    let _ = release_bus(sdhci, chip);
+
+    // 5. SDIO card soft reset via CCCR 0x06 bit 3 (RES) LAST — sdio_deinit (wilc_sdio.c:485-502)
+    //    This resets bus width to 1-bit, disables functions, restores card to power-on state.
+    //    The card may not reply to this write; result is ignored per reference.
+    //    After this write, the card is unselected and in 1-bit state so no further CMD52 writes succeed.
+    let _ = sdhci.cmd52_write(0, 0x06, 0x08);
+    log::info!("wilcd: deinit_chip: SDIO card reset via CCCR 0x06 = 0x08 (RES)");
+
+    log::info!("wilcd: deinit_chip: done; card is now in 1-bit power-on state");
 }
 
 /// Send a configuration command frame and wait for matching response WIDs.
