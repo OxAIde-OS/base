@@ -18,11 +18,12 @@
 
 //! Userspace driver daemon for Atmel/Microchip WILC1000/3000 SDIO Wi-Fi controllers.
 //!
-//! Revision 17: End-to-end v11.3 start path audit, init_chip implementation (0x1118,
-//! 0x3B0090, 0xC0000, 0x4F0000), CPU execution and memory modification diagnostics,
-//! and corrected deinit order.
+//! Revision 18: Site-survey & network info parsing fix, RX ack / IRQ=0 polling fix,
+//! WPA2-PSK network association via firmware supplicant, and network.wlan0 scheme.
 
+mod connect;
 mod fw;
+mod net;
 mod regs;
 mod scan;
 mod transport;
@@ -98,7 +99,7 @@ fn chip_pre_probe_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
 
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("net", "wilc", "wilcd", common::output_level(), common::file_level());
-    log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 17: Driver v11.3 + Firmware v11.03)");
+    log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 22: Correct config framing, active scan queue drain, SSID padding fix, factory efuse MAC)");
 
     let device = DtDevice::from_env().expect("wilcd: not started by hwd (no HWD_DT_PATH)");
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
@@ -213,8 +214,6 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         chip.raw_id()
     );
 
-    daemon.ready();
-
     // 4. Locate firmware binary
     let explicit_fw = env::args().nth(1);
     let fw_path = match (0..120).find_map(|i| {
@@ -277,9 +276,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     }
 
     // 8. Query firmware version (WID 0x3001) per linux_wlan.c lines 1702-1712
-    log::info!("wilcd: querying firmware version (WID 0x3001)...");
-    let cmd_ver = wid::build_query_cmd(1, wid::WID_FIRMWARE_VERSION);
-    let fw_version_str = match transport::send_cmd_wait_resp(&mut sdhci, chip, &cmd_ver, 1, Duration::from_secs(2)) {
+    let seq_ver = transport::alloc_seq();
+    log::info!("wilcd: querying firmware version (WID 0x3001, seq {seq_ver})...");
+    let cmd_ver = wid::build_query_cmd(seq_ver, wid::WID_FIRMWARE_VERSION);
+    let fw_version_str = match transport::send_cmd_wait_resp(&mut sdhci, chip, &cmd_ver, seq_ver, Duration::from_secs(2)) {
         Ok(resp) => {
             if let Some(v) = resp.get(&wid::WID_FIRMWARE_VERSION) {
                 let s = String::from_utf8_lossy(v);
@@ -304,24 +304,101 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         fw_version_str
     );
 
-    // 8. Milestone 2: Execute Wi-Fi channel scan and report discovered network summary
-    match scan::run_scan(&mut sdhci, chip) {
+    // 8. Device MAC address configuration
+    // Query factory efuse MAC address from firmware (WID 0x300C)
+    // Sourced from v11.3 linux_wlan.c:1826 and black-box trace (HW_HAS_EFUSED_MAC_ADDR).
+    // The Ultra96-V2 ATWILC3000 chip has a factory efuse MAC address (F8:F0:05:79:71:62).
+    let seq_query_mac = transport::alloc_seq();
+    log::info!("wilcd: querying factory efuse MAC address (WID 0x300C, seq {seq_query_mac})...");
+    let cmd_mac = wid::build_query_cmd(seq_query_mac, wid::WID_MAC_ADDR);
+    let mut mac_addr = [0u8; 6];
+    let mut mac_valid = false;
+    match transport::send_cmd_wait_resp(&mut sdhci, chip, &cmd_mac, seq_query_mac, Duration::from_secs(2)) {
+        Ok(resp) => {
+            if let Some(mac_bytes) = resp.get(&wid::WID_MAC_ADDR) {
+                log::info!("wilcd: WID_MAC_ADDR query response ({} bytes)", mac_bytes.len());
+                if mac_bytes.len() >= 6 {
+                    if mac_bytes[..6].iter().any(|&b| b != 0) && mac_bytes[..6].iter().any(|&b| b != 0xFF) {
+                        mac_addr.copy_from_slice(&mac_bytes[..6]);
+                        mac_valid = true;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            log::warn!("wilcd: failed to query factory MAC address: {err}");
+        }
+    }
+
+    if !mac_valid {
+        // Fallback: locally administered address derived from chip ID
+        let chip_id_val = chip.chip_id();
+        let chip_bytes = chip_id_val.to_be_bytes();
+        let host_mac = [
+            0x02,          // Locally administered (bit 1=1), unicast (bit 0=0)
+            chip_bytes[1], // 0x30
+            chip_bytes[2], // 0x00
+            chip_bytes[3], // 0xd0
+            0x01,          // device 1
+            0x00,          // interface 0
+        ];
+        let seq_set_mac = transport::alloc_seq();
+        log::info!("wilcd: programming fallback locally administered host MAC (seq {seq_set_mac})...");
+        let set_mac_cmd = wid::build_set_cmd(seq_set_mac, wid::WID_MAC_ADDR, wid::WidVal::Str(host_mac.to_vec()));
+        if let Err(e) = transport::send_cmd_wait_resp(&mut sdhci, chip, &set_mac_cmd, seq_set_mac, Duration::from_secs(2)) {
+            log::warn!("wilcd: failed to program fallback host MAC address ({e})");
+        }
+        mac_addr = host_mac;
+    }
+
+    log::info!(
+        "wilcd: device MAC address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]
+    );
+
+    // 9. Pre-load Wi-Fi credentials from /etc/net/wifi.toml so target SSID can be probed during scan
+    let creds = connect::load_wifi_credentials();
+    let target_ssid = creds.as_ref().map(|(s, _)| s.as_str());
+
+    // 10. Milestone 2: Execute Wi-Fi channel scan and report discovered network summary
+    let scan_res = match scan::run_scan(&mut sdhci, chip, target_ssid) {
         Ok(scan_result) => {
             log::info!(
                 "wilcd: M2 complete: active scan found {} networks on channels {:?}",
                 scan_result.network_count,
                 scan_result.channels
             );
+            scan_result
         }
         Err(err) => {
             log::error!("wilcd: M2 scan failed: {err}");
+            scan::ScanResult {
+                network_count: 0,
+                channels: Default::default(),
+                networks: Vec::new(),
+            }
+        }
+    };
+
+    // 11. Milestone 3: Connect via firmware supplicant
+    let mut associated = false;
+    let mut connected_bssid = [0xFFu8; 6];
+    if let Some((ssid, psk)) = creds {
+        match connect::connect_wifi(&mut sdhci, chip, &scan_res, &ssid, &psk) {
+            Ok((bssid, ch)) => {
+                associated = true;
+                connected_bssid = bssid;
+                log::info!("wilcd: M3 complete: successfully connected to Wi-Fi on channel {ch}");
+            }
+            Err(err) => {
+                log::error!("wilcd: M3 association failed: {err}; interface will start unassociated");
+            }
         }
     }
 
-    log::info!("wilcd: driver execution complete; entering idle sleep loop");
-    loop {
-        thread::park();
-    }
+    // 11. Milestone 4: Serve network scheme `network.wlan0` to the Redox network stack
+    let adapter = net::WilcdAdapter::new(sdhci, chip, mac_addr, associated, connected_bssid);
+    net::run_network_scheme(adapter, daemon);
 }
 
 fn main() {

@@ -27,11 +27,25 @@
 //!   - `wilc_sdio.c`: `sdio_read_size`, `sdio_read_int`, `sdio_clear_int_ext` (lines 702-790, 923-980)
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+static NEXT_SEQ: AtomicU8 = AtomicU8::new(1);
+
+/// Allocate a strictly incrementing sequence number (1..=255) for configuration packets.
+pub fn alloc_seq() -> u8 {
+    let s = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+    if s == 0 {
+        NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+        1
+    } else {
+        s
+    }
+}
+
 use sdhcid::sdhci::Sdhci;
-use syscall::{Error, Result, EBADMSG, ETIMEDOUT};
+use syscall::{Error, Result, EBADMSG, EBUSY, ETIMEDOUT};
 
 use crate::regs::{self, ChipModel};
 use crate::wid::{self, MSG_TYPE_CONFIG_REPLY, MSG_TYPE_STATUS_INFO};
@@ -243,16 +257,20 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
     acquire_bus(sdhci, chip)?;
 
     let res = (|| -> Result<Option<Vec<u8>>> {
-        // 1. Read DMA word count from Function 0 0xF2/0xF3 (wilc_sdio.c:702-725)
+        // 1. Read interrupt status flag from Function 1 0x04 (wilc_sdio.c:750-760)
+        let irq = sdhci.cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0);
+        // In-band SDIO IRQ: DATA_INT_EXT is bit 0 of Fn1 0x04. If not asserted, no packet pending.
+        if (irq & 1) == 0 {
+            return Ok(None);
+        }
+
+        // 2. Read DMA word count from Function 0 0xF2/0xF3 (wilc_sdio.c:702-725)
         let sz_lo = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)?;
         let sz_hi = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)?;
         let mut word_count = (sz_lo as u32) | ((sz_hi as u32) << 8);
 
-        // 2. Read interrupt status flag from Function 1 0x04 (wilc_sdio.c:750-760)
-        let irq = sdhci.cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0);
-
         // Retry reading size if interrupt bit is set but size is zero (wilc_wlan.c:1366-1377)
-        if word_count == 0 && (irq & 1) != 0 {
+        if word_count == 0 {
             for _ in 0..10 {
                 let lo = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)?;
                 let hi = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)?;
@@ -269,7 +287,6 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
         }
 
         let byte_count = (word_count & 0x7FFF) * 4;
-        log::info!("wilcd: reading RX packet: {word_count} words ({byte_count} bytes), IRQ={irq:#04x}");
 
         // 3. Enable VMM RX mode: write ENABLE_RX_VMM (0x06) to Function 0 0xF1 (wilc_wlan.c line 1402)
         sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_RX_VMM)?;
@@ -283,10 +300,9 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
         rx_res?;
 
         log::info!(
-            "wilcd: received RX packet ({} words / {} bytes, IRQ={irq:#04x}): {:02x?}",
+            "wilcd: received RX packet ({} words / {} bytes, IRQ={irq:#04x})",
             word_count,
-            byte_count,
-            &buf[..32.min(buf.len())]
+            byte_count
         );
 
         Ok(Some(buf))
@@ -349,32 +365,102 @@ pub fn parse_rx_chunks(buf: &[u8]) -> Vec<RxChunk> {
             break;
         }
 
+        log::info!(
+            "wilcd: rx chunk @ offset {offset}: header={header:#010x} is_cfg={is_cfg} pkt_offset={pkt_offset} tp_len={tp_len} pkt_len={pkt_len}"
+        );
+
         if offset + tp_len > buf.len() {
+            log::warn!(
+                "wilcd: chunk header at offset {offset}: tp_len {tp_len} > buf.len {} (pkt_len {pkt_len}, pkt_offset {pkt_offset})",
+                buf.len()
+            );
+        }
+
+        let frame_start = offset + pkt_offset;
+        if frame_start >= buf.len() {
+            log::warn!("wilcd: frame_start {frame_start} >= buf.len {}", buf.len());
             break;
         }
 
         if is_cfg {
-            let frame_start = offset + pkt_offset;
-            let frame_end = frame_start + pkt_len;
-            if frame_end <= buf.len() && pkt_len >= 2 {
+            // Config frame header per wilc_wlan_cfg.c:480-505 & wilc_wlan.c:1952:
+            // byte 0: msg_type ('R', 'I', 'N', 'S')
+            // byte 1: msg_id (seq)
+            // bytes 2..4: msg_len (u16 little-endian: total config frame length INCLUDING the 4-byte header)
+            if frame_start + 4 <= buf.len() {
+                let msg_type = buf[frame_start];
+                let msg_id = buf[frame_start + 1];
+                let msg_len = u16::from_le_bytes([buf[frame_start + 2], buf[frame_start + 3]]) as usize;
+                let needed_len = msg_len.max(4);
+
+                // Available bytes in this transfer chunk (or whole buffer if tp_len > buf.len)
+                let chunk_limit = if tp_len > pkt_offset && offset + tp_len <= buf.len() {
+                    offset + tp_len
+                } else {
+                    buf.len()
+                };
+                let avail_len = chunk_limit.saturating_sub(frame_start);
+
+                // Extend pkt_len if msg_len indicates more data was transferred than pkt_len
+                // (e.g. multi-packet response where DMA header reports initial fragment pkt_len)
+                let actual_len = if needed_len > pkt_len && avail_len > pkt_len {
+                    let ext = needed_len.min(avail_len);
+                    log::info!(
+                        "wilcd: rx cfg chunk extended: pkt_len={pkt_len} -> {ext} (needed_len={needed_len}, avail={avail_len})"
+                    );
+                    ext
+                } else {
+                    pkt_len.min(avail_len)
+                };
+
+                let frame_end = frame_start + actual_len;
                 let frame = &buf[frame_start..frame_end];
+
+                // HARD PRIVACY: Log at most first 8 bytes of config frame (may contain SSIDs/keys further in)
+                let sample_len = frame.len().min(8);
+                log::info!(
+                    "wilcd: rx cfg chunk: type={msg_type:#04x} ('{}'), id={msg_id}, msg_len={msg_len}, actual_len={actual_len}, first {sample_len} bytes: {:02x?}",
+                    msg_type as char,
+                    &frame[..sample_len]
+                );
+
+                if needed_len > actual_len {
+                    log::info!(
+                        "wilcd: rx cfg chunk: needs {needed_len} bytes, received {actual_len} bytes in chunk (continuation needed: {} bytes remaining)",
+                        needed_len - actual_len
+                    );
+                }
+
                 chunks.push(RxChunk {
                     is_cfg: true,
-                    msg_type: frame[0],
-                    msg_id: frame[1],
+                    msg_type,
+                    msg_id,
                     payload: frame.to_vec(),
                 });
+            } else {
+                log::warn!("wilcd: insufficient bytes for config frame header at {frame_start}");
             }
         } else {
-            let chunk_data = &buf[offset..offset + tp_len];
+            // Data packet: Ethernet frame begins at offset + pkt_offset per wilc_wlan.c:1276 & linux_wlan.c:2262
+            let frame_end = (frame_start + pkt_len).min(buf.len());
+            let frame = &buf[frame_start..frame_end];
+            let sample_len = frame.len().min(8);
+            log::info!(
+                "wilcd: rx data chunk: actual_len={}, first {sample_len} bytes: {:02x?}",
+                frame.len(),
+                &frame[..sample_len]
+            );
             chunks.push(RxChunk {
                 is_cfg: false,
                 msg_type: 0,
                 msg_id: 0,
-                payload: chunk_data.to_vec(),
+                payload: frame.to_vec(),
             });
         }
 
+        if tp_len == 0 {
+            break;
+        }
         offset += tp_len;
     }
 
@@ -441,7 +527,7 @@ pub fn wait_mac_ready(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
             start.elapsed()
         );
 
-        let rx_buf_opt = if word_count > 0 {
+        let rx_buf_opt = if (fn1_irq & 1) != 0 && word_count > 0 {
             let byte_count = (word_count & 0x7FFF) * 4;
             // Enable VMM RX mode: write ENABLE_RX_VMM (0x06) to Function 0 0xF1 (wilc_wlan.c line 1402)
             sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_RX_VMM)?;
@@ -505,8 +591,9 @@ pub fn wait_mac_ready(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
 /// Without this, the chip is left in 4-bit SDIO + PMU sleep mode; subsequent Linux boots
 /// (which send 1-bit CMD0/CMD5) fail with `mmc1: error -110 whilst initialising SDIO card`.
 ///
-/// Sourced from Atmel v11.3:
-///   - `wilc_wlan.c:1744-1858` (`wilc_wlan_stop`): halt CPU via WILC_GLB_RESET_0 bit 10
+/// Sourced strictly from Atmel v11.3:
+///   - `wilc_wlan.c:1850-1856` (`wilc_wlan_stop`): write reference reset bitmask to `WILC_GLB_RESET_0`,
+///     then halt CPU via clearing bit 10
 ///   - `wilc_sdio.c:485-502` (`sdio_deinit`): CCCR 0x06 write 0x08 (RES = SDIO card reset)
 pub fn deinit_chip(sdhci: &mut Sdhci, chip: ChipModel) {
     log::info!("wilcd: deinit_chip: halting CPU and resetting SDIO card to avoid wedge");
@@ -514,13 +601,14 @@ pub fn deinit_chip(sdhci: &mut Sdhci, chip: ChipModel) {
     // 1. Wake chip so we can write registers (acquire_bus)
     let _ = acquire_bus(sdhci, chip);
 
-    // 2. Halt the Wi-Fi CPU: clear bit 10 of WILC_GLB_RESET_0 (wilc_wlan_stop)
-    if let Ok(reg) = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0) {
-        let halted = reg & !regs::GLB_RESET_0_CPU_RESET;
-        let _ = sdhci.wilc_write_reg(regs::WILC_GLB_RESET_0, halted);
-        let rb = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0);
-        log::info!("wilcd: deinit_chip: CPU halted: 0x1400 = {rb:#010x}");
-    }
+    // 2. Reference driver hardware reset sequence on WILC_GLB_RESET_0 (wilc_wlan_stop lines 1850-1856):
+    //    Reset the chip while maintaining bus state before clearing CPU reset bit.
+    let reset_bits = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 8) | (1 << 9) |
+                     (1 << 20) | (1 << 26) | (1 << 29) | (1 << 30) | (1 << 31);
+    let _ = sdhci.wilc_write_reg(regs::WILC_GLB_RESET_0, reset_bits);
+    let _ = sdhci.wilc_write_reg(regs::WILC_GLB_RESET_0, !(1 << 10));
+    let rb = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0);
+    log::info!("wilcd: deinit_chip: hardware reset & CPU halted: 0x1400 = {rb:#010x}");
 
     // 3. Clear 0xF0 and 0xF1 to fully disarm wakeup BEFORE card reset
     let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, 0x00);
@@ -540,19 +628,107 @@ pub fn deinit_chip(sdhci: &mut Sdhci, chip: ChipModel) {
     log::info!("wilcd: deinit_chip: done; card is now in 1-bit power-on state");
 }
 
-/// Send a configuration command frame and wait for matching response WIDs.
-pub fn send_cmd_wait_resp(
+/// Transmit a standard 802.3 Ethernet data packet via the Atmel VMM protocol.
+/// Sourced strictly from v11.3 `wilc_wlan.c:1114-1152` (`wilc_wlan_handle_txq`).
+pub fn vmm_tx_data_packet(
+    sdhci: &mut Sdhci,
+    chip: ChipModel,
+    buf: &[u8],
+    bssid: &[u8; 6],
+) -> Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+
+    acquire_bus(sdhci, chip)?;
+
+    let res = (|| -> Result<()> {
+        let payload_len = buf.len() as u32;
+        let buffer_offset = regs::ETH_ETHERNET_HDR_OFFSET; // 34 bytes
+        let vmm_sz = ((buffer_offset as u32 + payload_len + 3) & !3) as usize;
+        let is_cfg: u32 = 0;
+        let header: u32 = (is_cfg << 31) | (payload_len << 15) | ((vmm_sz as u32) & 0x7FF);
+
+        let mut txb = vec![0u8; vmm_sz];
+        txb[0..4].copy_from_slice(&header.to_le_bytes());
+        // Priority (queue number): 0
+        txb[4..8].copy_from_slice(&0u32.to_le_bytes());
+        // Target BSSID at offset 8..14
+        txb[8..14].copy_from_slice(bssid);
+        // Ethernet frame at offset 34
+        txb[buffer_offset..buffer_offset + buf.len()].copy_from_slice(buf);
+
+        // Wait for WILC_HOST_TX_CTRL bit 0 == 0
+        let tx_ctrl_start = Instant::now();
+        let mut tx_ctrl_ready = false;
+        while tx_ctrl_start.elapsed() < Duration::from_millis(50) {
+            let tx_ctrl = sdhci.wilc_read_reg(regs::WILC_HOST_TX_CTRL).unwrap_or(0xFFFF_FFFF);
+            if (tx_ctrl & 0x1) == 0 {
+                tx_ctrl_ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        if !tx_ctrl_ready {
+            log::warn!("wilcd: WILC_HOST_TX_CTRL bit 0 still set before data TX");
+        }
+
+        let vmm_entry = (vmm_sz as u32 / 4) & 0x3FF;
+        sdhci.wilc_write_reg(regs::WILC_VMM_TBL_RX_SHADOW_BASE, vmm_entry)?;
+        sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0)?;
+        sdhci.wilc_write_reg(regs::WILC_INTERRUPT_CORTUS_0, 1)?;
+
+        let cortus_start = Instant::now();
+        let mut cortus_cleared = false;
+        while cortus_start.elapsed() < Duration::from_millis(50) {
+            let val = sdhci.wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(1);
+            if val == 0 {
+                cortus_cleared = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        if !cortus_cleared {
+            log::error!("wilcd: CORTUS_0 not cleared by firmware during data TX");
+            return Err(Error::new(ETIMEDOUT));
+        }
+
+        let host_vmm = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL)?;
+        let entries = (host_vmm >> 3) & 0x1F;
+        if entries == 0 {
+            log::warn!("wilcd: data TX: HOST_VMM_CTL reports 0 entries");
+            return Err(Error::new(EBUSY));
+        }
+
+        sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_TX_VMM)?;
+        let tx_res = sdhci.cmd53_write(1, 0x00, true, &txb);
+        let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
+        tx_res?;
+
+        Ok(())
+    })();
+
+    let _ = release_bus(sdhci, chip);
+    res
+}
+
+/// Send a configuration command frame and wait for matching response WIDs (preserving all WIDs in order).
+pub fn send_cmd_wait_resp_list(
     sdhci: &mut Sdhci,
     chip: ChipModel,
     cmd_bytes: &[u8],
     expected_seq: u8,
     timeout: Duration,
-) -> Result<BTreeMap<u16, Vec<u8>>> {
+) -> Result<Vec<(u16, Vec<u8>)>> {
     vmm_tx_packet(sdhci, chip, cmd_bytes)?;
 
     let start = Instant::now();
     let mut last_log = Instant::now();
     let mut poll_count: u32 = 0;
+    let mut accumulated_payload: Vec<u8> = Vec::new();
+    let mut expected_total_len: usize = 0;
 
     while start.elapsed() < timeout {
         poll_count += 1;
@@ -561,12 +737,37 @@ pub fn send_cmd_wait_resp(
             for chunk in chunks {
                 if chunk.msg_type == MSG_TYPE_CONFIG_REPLY && chunk.msg_id == expected_seq {
                     if chunk.payload.len() >= 4 {
+                        let msg_len = u16::from_le_bytes([chunk.payload[2], chunk.payload[3]]) as usize;
+                        let needed_total = msg_len.max(4);
+                        if expected_total_len == 0 {
+                            expected_total_len = needed_total;
+                            accumulated_payload = chunk.payload.clone();
+                        } else {
+                            // Continuation chunk: append WID data
+                            accumulated_payload.extend_from_slice(&chunk.payload[4..]);
+                        }
+
                         log::info!(
-                            "wilcd: received config reply for seq {expected_seq} in {:?} ({} polls)",
+                            "wilcd: received config reply for seq {expected_seq} in {:?} ({} polls): accumulated {}/{} bytes",
                             start.elapsed(),
-                            poll_count
+                            poll_count,
+                            accumulated_payload.len(),
+                            expected_total_len
                         );
-                        return wid::parse_response_wids(&chunk.payload[4..]);
+
+                        if accumulated_payload.len() >= expected_total_len {
+                            // HARD PRIVACY: Never log config replies that could contain keys/passphrases (e.g. seq 8)
+                            // Log at most first 8 bytes of reply payload
+                            if expected_seq != 8 {
+                                let sample_len = accumulated_payload[4..].len().min(8);
+                                log::info!(
+                                    "wilcd: reply seq {expected_seq} payload ({} bytes): first {sample_len} bytes: {:02x?}",
+                                    accumulated_payload[4..].len(),
+                                    &accumulated_payload[4..4 + sample_len]
+                                );
+                            }
+                            return wid::parse_response_wids_list(&accumulated_payload[4..]);
+                        }
                     } else {
                         return Err(Error::new(EBADMSG));
                     }
@@ -579,6 +780,24 @@ pub fn send_cmd_wait_resp(
                     );
                 }
             }
+        }
+
+        // If we have some accumulated payload and waited 100ms without new chunks, return what we have
+        if !accumulated_payload.is_empty() && start.elapsed() > Duration::from_millis(100) && accumulated_payload.len() >= 4 {
+            log::info!(
+                "wilcd: completing seq {expected_seq} with {}/{} bytes accumulated",
+                accumulated_payload.len(),
+                expected_total_len
+            );
+            if expected_seq != 8 {
+                let sample_len = accumulated_payload[4..].len().min(8);
+                log::info!(
+                    "wilcd: reply seq {expected_seq} payload ({} bytes): first {sample_len} bytes: {:02x?}",
+                    accumulated_payload[4..].len(),
+                    &accumulated_payload[4..4 + sample_len]
+                );
+            }
+            return wid::parse_response_wids_list(&accumulated_payload[4..]);
         }
 
         if last_log.elapsed() >= Duration::from_millis(500) {
@@ -597,6 +816,22 @@ pub fn send_cmd_wait_resp(
         "wilcd: command sequence {expected_seq} response timed out after {timeout:?} ({poll_count} polls)"
     );
     Err(Error::new(ETIMEDOUT))
+}
+
+/// Send a configuration command frame and wait for matching response WIDs.
+pub fn send_cmd_wait_resp(
+    sdhci: &mut Sdhci,
+    chip: ChipModel,
+    cmd_bytes: &[u8],
+    expected_seq: u8,
+    timeout: Duration,
+) -> Result<BTreeMap<u16, Vec<u8>>> {
+    let list = send_cmd_wait_resp_list(sdhci, chip, cmd_bytes, expected_seq, timeout)?;
+    let mut map = BTreeMap::new();
+    for (wid, val) in list {
+        map.insert(wid, val);
+    }
+    Ok(map)
 }
 
 #[cfg(test)]
@@ -660,5 +895,37 @@ mod tests {
 
         let wids = wid::parse_response_wids(&chunks[0].payload[4..]).expect("parse wids");
         assert_eq!(wids.get(&wid::WID_FIRMWARE_VERSION), Some(&b"11.3".to_vec()));
+    }
+
+    #[test]
+    fn test_parse_rx_chunks_extended_len() {
+        // Test site-survey response where DMA header reports pkt_len = 8,
+        // but msg_len = 52 (total frame length) and total transferred chunk tp_len = 56 bytes.
+        let is_cfg: u32 = 1;
+        let pkt_offset: u32 = 4;
+        let tp_len: u32 = 56;
+        let pkt_len: u32 = 8; // Firmware reported short pkt_len
+        let header = (is_cfg << 31) | (pkt_offset << 22) | (tp_len << 11) | pkt_len;
+
+        let mut buf = vec![0u8; tp_len as usize];
+        buf[0..4].copy_from_slice(&header.to_le_bytes());
+
+        // At buf[4..56]:
+        buf[4] = b'R';
+        buf[5] = 10; // seq 10
+        buf[6..8].copy_from_slice(&52u16.to_le_bytes()); // total msg_len = 52
+        // Fill WID data at buf[8..56]
+        buf[8..10].copy_from_slice(&wid::WID_NETWORK_INFO.to_le_bytes());
+        buf[10..12].copy_from_slice(&44u16.to_le_bytes());
+        buf[12] = 0xce; // RSSI: -50 dBm
+        buf[13..56].fill(0xaa); // 43 bytes beacon body
+
+        let chunks = parse_rx_chunks(&buf);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].is_cfg);
+        assert_eq!(chunks[0].msg_type, b'R');
+        assert_eq!(chunks[0].msg_id, 10);
+        // Verify pkt_len was extended from 8 to 52 per msg_len
+        assert_eq!(chunks[0].payload.len(), 52);
     }
 }

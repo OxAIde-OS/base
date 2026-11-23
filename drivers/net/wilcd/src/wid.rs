@@ -23,6 +23,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+#[allow(unused_imports)]
 use syscall::{Error, Result, EBADMSG};
 
 // Message types in WILC host interface
@@ -56,6 +57,7 @@ pub const WID_KEY_ID: u16 = 0x0009;
 pub const WID_QOS_ENABLE: u16 = 0x000A;
 pub const WID_POWER_MANAGEMENT: u16 = 0x000B;
 pub const WID_802_11I_MODE: u16 = 0x000C;
+pub const WID_11I_MODE: u16 = 0x000C;
 pub const WID_AUTH_TYPE: u16 = 0x000D;
 pub const WID_SITE_SURVEY: u16 = 0x000E;
 pub const WID_LISTEN_INTERVAL: u16 = 0x000F;
@@ -66,11 +68,21 @@ pub const WID_START_SCAN_REQ: u16 = 0x001E;
 pub const WID_RSSI: u16 = 0x001F;
 pub const WID_JOIN_REQ: u16 = 0x0020;
 
+pub const WID_ACTIVE_SCAN_TIME: u16 = 0x100C;
+pub const WID_PASSIVE_SCAN_TIME: u16 = 0x100D;
+pub const WID_SITE_SURVEY_SCAN_TIME: u16 = 0x100E;
+
+pub const WID_SSID: u16 = 0x3000;
 pub const WID_FIRMWARE_VERSION: u16 = 0x3001;
-pub const WID_MAC_ADDR: u16 = 0x3003;
-pub const WID_SSID: u16 = 0x3005;
+pub const WID_BSSID: u16 = 0x3003;
+pub const WID_11I_PSK: u16 = 0x3008;
+pub const WID_SSID_PROBE_REQ: u16 = 0x3997;
+pub const WID_MAC_ADDR: u16 = 0x300C;
 pub const WID_FIRMWARE_INFO: u16 = 0x3010;
 pub const WID_SITE_SURVEY_RESULTS: u16 = 0x3012;
+pub const WID_JOIN_REQ_EXTENDED: u16 = 0x3998;
+pub const WID_SCAN_CHANNEL_LIST: u16 = 0x4084;
+pub const WID_NETWORK_INFO: u16 = 0x4005;
 
 /// Extract the WID type from bits 12..14 of the WID ID.
 #[inline]
@@ -183,10 +195,22 @@ pub fn build_query_cmd(seq: u8, wid: u16) -> Vec<u8> {
     build_frame(CMD_TYPE_QUERY, seq, &payload)
 }
 
+/// Build a QUERY ('Q') configuration frame for multiple WID elements.
+pub fn build_multi_query_cmd(seq: u8, wids: &[u16]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(wids.len() * 2);
+    for &wid in wids {
+        payload.extend_from_slice(&wid.to_le_bytes());
+    }
+    build_frame(CMD_TYPE_QUERY, seq, &payload)
+}
+
 /// Construct a full 4-byte-aligned configuration packet with 8-byte header.
+/// Sourced from v11.3 `wilc_wlan.c:1956`: `total_len = p->cfg_frame_offset + 4 + DRIVER_HANDLER_SIZE`.
+/// `hdr.total_len` carries the exact unpadded packet length, while the buffer is padded to 4 bytes for SDIO.
 fn build_frame(cmd_type: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
     let raw_len = WilcCmdHdr::SIZE + payload.len();
-    let total_len = ((raw_len + 3) & !3) as u16;
+    let total_len = raw_len as u16;
+    let padded_len = (raw_len + 3) & !3;
 
     let hdr = WilcCmdHdr {
         cmd_type,
@@ -195,26 +219,39 @@ fn build_frame(cmd_type: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
         driver_handler: 0,
     };
 
-    let mut frame = Vec::with_capacity(total_len as usize);
+    let mut frame = Vec::with_capacity(padded_len);
     frame.extend_from_slice(&hdr.to_bytes());
     frame.extend_from_slice(payload);
-    frame.resize(total_len as usize, 0); // 4-byte padding
+    frame.resize(padded_len, 0); // 4-byte padding
     frame
 }
 
-/// Parse WID elements from a configuration reply payload.
+/// Parse WID elements from a configuration reply payload preserving all elements in order.
 /// Sourced from v11.3 `wilc_wlan_cfg.c:264-350` (`wilc_wlan_parse_response_frame`).
-pub fn parse_response_wids(payload: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>> {
-    let mut res = BTreeMap::new();
+pub fn parse_response_wids_list(payload: &[u8]) -> Result<Vec<(u16, Vec<u8>)>> {
+    let mut res = Vec::new();
     let mut curr = 0;
 
     while curr + 4 <= payload.len() {
         let wid = u16::from_le_bytes(payload[curr..curr + 2].try_into().unwrap());
+        if wid == 0 || wid == 0xFFFF {
+            break;
+        }
         let len = u16::from_le_bytes(payload[curr + 2..curr + 4].try_into().unwrap()) as usize;
         curr += 4;
 
         if curr + len > payload.len() {
-            return Err(Error::new(EBADMSG));
+            log::warn!(
+                "wilcd: WID {wid:#06x} len {len} > remaining payload bytes ({}); preserving available bytes",
+                payload.len() - curr
+            );
+            let val_bytes = if payload.len() > curr {
+                payload[curr..].to_vec()
+            } else {
+                Vec::new()
+            };
+            res.push((wid, val_bytes));
+            break;
         }
 
         let val_bytes = payload[curr..curr + len].to_vec();
@@ -225,10 +262,22 @@ pub fn parse_response_wids(payload: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>> {
             curr += 1;
         }
 
-        res.insert(wid, val_bytes);
+        res.push((wid, val_bytes));
     }
 
     Ok(res)
+}
+
+/// Parse WID elements from a configuration reply payload into a map.
+/// Note: if duplicate WIDs exist (e.g. multi-fragment survey results), the last one wins;
+/// use `parse_response_wids_list` to retain all fragments.
+pub fn parse_response_wids(payload: &[u8]) -> Result<BTreeMap<u16, Vec<u8>>> {
+    let list = parse_response_wids_list(payload)?;
+    let mut map = BTreeMap::new();
+    for (wid, val) in list {
+        map.insert(wid, val);
+    }
+    Ok(map)
 }
 
 #[cfg(test)]
@@ -251,8 +300,9 @@ mod tests {
         assert_eq!(cmd[0], CMD_TYPE_WRITE);
         assert_eq!(cmd[1], 1);
         let total_len = u16::from_le_bytes(cmd[2..4].try_into().unwrap());
-        // 8-byte header + 2-byte WID + 2-byte len + 1-byte val = 13 bytes -> padded to 16
-        assert_eq!(total_len, 16);
+        // 8-byte header + 2-byte WID + 2-byte len + 1-byte val = 13 bytes (unpadded total_len)
+        assert_eq!(total_len, 13);
+        assert_eq!(cmd.len(), 16); // padded to 4 bytes for SDIO
         assert_eq!(cmd[8..10], WID_SCAN_TYPE.to_le_bytes());
         assert_eq!(cmd[10..12], 1u16.to_le_bytes()); // 16-bit length = 1
         assert_eq!(cmd[12], 1); // val = 1
@@ -265,9 +315,9 @@ mod tests {
         assert_eq!(cmd[0], CMD_TYPE_QUERY);
         assert_eq!(cmd[1], 2);
         let total_len = u16::from_le_bytes(cmd[2..4].try_into().unwrap());
-        assert_eq!(total_len, 12); // 8 header + 2 element + 2 padding
+        assert_eq!(total_len, 10); // 8 header + 2 element (unpadded per wilc_wlan.c:1956)
         assert_eq!(cmd[8..10], WID_FIRMWARE_VERSION.to_le_bytes());
-        assert_eq!(cmd.len(), 12);
+        assert_eq!(cmd.len(), 12); // 4-byte aligned for SDIO CMD53
     }
 
     #[test]
@@ -286,5 +336,22 @@ mod tests {
         let map = parse_response_wids(&sample).expect("parse wids");
         assert_eq!(map.get(&WID_STATUS), Some(&vec![5]));
         assert_eq!(map.get(&WID_FIRMWARE_VERSION), Some(&b"test".to_vec()));
+    }
+
+    #[test]
+    fn test_parse_response_wids_list_trailing_padding() {
+        let mut sample = Vec::new();
+        // Element 1: WID_STATUS (char, len 1, val 5)
+        sample.extend_from_slice(&WID_STATUS.to_le_bytes());
+        sample.extend_from_slice(&1u16.to_le_bytes());
+        sample.push(5);
+
+        // Trailing 4 bytes of zeros (e.g. 4-byte frame alignment padding)
+        sample.extend_from_slice(&[0, 0, 0, 0]);
+
+        let list = parse_response_wids_list(&sample).expect("parse wids with padding");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, WID_STATUS);
+        assert_eq!(list[0].1, vec![5]);
     }
 }

@@ -85,6 +85,8 @@ pub const WILC_VMM_TBL_RX_SHADOW_BASE: u32 = WILC_AHB_SHARE_MEM_BASE; // 0x000D_
 
 // Configuration packet header offset in transmission buffers (Ethernet + IP + UDP framing offset)
 pub const ETH_CONFIG_PKT_HDR_OFFSET: usize = 76;
+// Ethernet packet header offset for normal data frames (wilc_wlan.h:43-47)
+pub const ETH_ETHERNET_HDR_OFFSET: usize = 34;
 
 // SDIO Function 0 Vendor-Unique registers (accessed directly via CMD52 on Function 0)
 pub const WILC_SDIO_WAKEUP_REG: u32 = 0xF0;
@@ -142,6 +144,10 @@ impl ChipModel {
         match self {
             ChipModel::Wilc1000(id) | ChipModel::Wilc3000(id) => id,
         }
+    }
+
+    pub fn chip_id(self) -> u32 {
+        self.raw_id()
     }
 
     pub fn is_wilc1000(self) -> bool {
