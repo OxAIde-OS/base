@@ -1,7 +1,7 @@
 //! Traced SDIO bus access. Every CMD52/CMD53 wilcd issues is recorded in memory (a ring of up to
 //! 200 000 entries, a few hundred ns per command) and a background thread writes them to a FILE
 //! (never to the log/serial console, so tracing does not change the timing):
-//! `/tmp/wilc-trace.txt`, else `/var/log/wilc-trace.txt`. Lines use the decode-mmc-trace.py format
+//! `/var/log/wilc-trace.txt` (root fs, survives a reboot), else `/tmp/wilc-trace.txt`. Lines use the decode-mmc-trace.py format
 //! (`    12.345 ms  CMD52 W fn0 0x000f1 <= 0x06 -> 0x06`, time = ms since wilcd start). Only arguments and
 //! the CMD52 byte are recorded, never CMD53 data (so no SSID, BSSID, PSK, PMK or key bytes).
 //!
@@ -48,6 +48,20 @@ struct Recorder {
 }
 static REC: Mutex<Recorder> = Mutex::new(Recorder { buf: VecDeque::new(), base_seq: 0, post_start: None });
 
+/// Append a timestamped line to /tmp/wilc-notes.txt (else /var/log/wilc-notes.txt) and echo it on stderr.
+/// Independent of the async logger and of the trace writer, so it still works when those are stuck.
+/// Never pass SSID/BSSID/key material.
+pub fn note(msg: &str) {
+    let line = format!("{:10.3} ms  {msg}\n", now_us() as f64 / 1000.0);
+    eprint!("wilcd-note: {line}");
+    // Both: /var/log is on the root fs (survives a reboot), /tmp is RAM but may be the only writable place.
+    for path in ["/var/log/wilc-notes.txt", "/tmp/wilc-notes.txt"] {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
 pub fn init_trace() {
     T0.get_or_init(Instant::now);
     let _ = std::thread::Builder::new().name("wilcd-trace-writer".into()).spawn(writer_thread);
@@ -93,7 +107,7 @@ fn format_rec(r: &Rec) -> String {
 }
 
 fn open_trace_file() -> Option<(std::fs::File, &'static str)> {
-    for path in ["/tmp/wilc-trace.txt", "/var/log/wilc-trace.txt"] {
+    for path in ["/var/log/wilc-trace.txt", "/tmp/wilc-trace.txt"] {
         if let Ok(f) = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path) {
             return Some((f, path));
         }
@@ -109,7 +123,7 @@ fn writer_thread() {
     let mut written: u64 = 0;
     let mut last_report = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_millis(1000));
+        std::thread::sleep(Duration::from_millis(200));
         if !enabled {
             match std::fs::read_to_string("/etc/net/wilc-trace") {
                 Ok(t) => {
@@ -178,6 +192,32 @@ fn desc53(rw: char, func: u32, addr: u32, inc: bool, len: usize, block: usize) -
 
 fn tracing() -> bool {
     true
+}
+
+/// Linux reads/writes the function 1 FIFO port at address 0 as whole 512-byte BLOCKS first and then
+/// the remainder in BYTE mode, BOTH at address 0 (trace-scan: `block inc count=2 bytes=1024` then
+/// `byte inc count=168`). sdhcid's cmd53_read/write would advance the address for the tail (+0x400),
+/// which is not what the chip's FIFO port expects, so the two parts are issued as separate calls.
+pub fn fn1_read(sdhci: &mut Sdhci, buf: &mut [u8]) -> Result<()> {
+    let n = buf.len() / 512 * 512;
+    if n > 0 {
+        sdhci.bus_cmd53_read(1, 0, true, &mut buf[..n])?;
+    }
+    if n < buf.len() {
+        sdhci.bus_cmd53_read(1, 0, true, &mut buf[n..])?;
+    }
+    Ok(())
+}
+
+pub fn fn1_write(sdhci: &mut Sdhci, buf: &[u8]) -> Result<()> {
+    let n = buf.len() / 512 * 512;
+    if n > 0 {
+        sdhci.bus_cmd53_write(1, 0, true, &buf[..n])?;
+    }
+    if n < buf.len() {
+        sdhci.bus_cmd53_write(1, 0, true, &buf[n..])?;
+    }
+    Ok(())
 }
 
 pub trait Bus {

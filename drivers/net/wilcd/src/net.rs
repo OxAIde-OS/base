@@ -24,7 +24,8 @@
 //! Sourced from Atmel WILC3000 Linux driver release v11.3 (wilc_wlan.c:1114-1152, 1240-1300).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::process;
@@ -41,54 +42,144 @@ const TX_QUEUE_MAX: usize = 64;
 /// Upper bound on bus time spent sending queued frames per poll_hw call.
 const TX_BUDGET: Duration = Duration::from_millis(30);
 
-// Main-thread progress markers for the hang monitor.
-static PHASE: AtomicU32 = AtomicU32::new(0);
-static PHASE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+// Progress markers for the hang monitor. wilcd runs two threads: the I/O thread owns the SDIO bus (RX, TX
+// drain, stats, firmware queries) and the scheme thread serves smolnetd from shared queues only, so no
+// netstack request can ever wait for the bus.
+static IO_PHASE: AtomicU32 = AtomicU32::new(0);
+static IO_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static SCH_PHASE: AtomicU32 = AtomicU32::new(0);
+static SCH_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static SCH_OP: AtomicU32 = AtomicU32::new(0);
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-const PH_IDLE: u32 = 1;
-const PH_RX: u32 = 2;
-const PH_TX: u32 = 3;
-const PH_SCHEME: u32 = 4;
+// I/O thread phases
+const IO_SLEEP: u32 = 1;
+const IO_RX: u32 = 2;
+const IO_TX: u32 = 3;
+const IO_STATS: u32 = 4;
+const IO_FWQ: u32 = 5;
+// scheme thread phases
+const SC_IDLE: u32 = 1;
+const SC_TICK: u32 = 2;
+// scheme operations (SCH_OP)
+const OP_NONE: u32 = 0;
+const OP_LINK: u32 = 10;
+const OP_MAC: u32 = 11;
+const OP_READ: u32 = 12;
+const OP_WRITE: u32 = 13;
+const OP_AVAIL: u32 = 14;
 
-fn mark(phase: u32) {
-    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    PHASE.store(phase, Ordering::Relaxed);
-    PHASE_SINCE_MS.store(now, Ordering::Relaxed);
+fn now_ms() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Separate thread: logs once per stall when the main loop stays in one phase for 3 s.
-fn spawn_hang_monitor() {
-    let _ = thread::Builder::new().name("wilcd-hang".into()).spawn(|| {
-        let mut reported: u64 = u64::MAX;
+fn mark_io(phase: u32) {
+    IO_PHASE.store(phase, Ordering::Relaxed);
+    IO_SINCE_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+fn mark_sch(phase: u32) {
+    SCH_PHASE.store(phase, Ordering::Relaxed);
+    SCH_SINCE_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+fn io_phase_name(p: u32) -> &'static str {
+    match p {
+        IO_SLEEP => "io sleep",
+        IO_RX => "RX poll (bus)",
+        IO_TX => "TX drain (bus)",
+        IO_STATS => "stats",
+        IO_FWQ => "firmware counter query (bus)",
+        _ => "?",
+    }
+}
+
+fn op_name(o: u32) -> &'static str {
+    match o {
+        OP_LINK => "link_up",
+        OP_MAC => "mac_address",
+        OP_READ => "read_packet",
+        OP_WRITE => "write_packet",
+        OP_AVAIL => "available_for_read",
+        _ => "driver-network tick internals (request/response socket I/O)",
+    }
+}
+
+/// Separate thread: reports once per stall when the I/O thread or the scheme thread stays in one
+/// phase for 3 s. The report goes to the notes files (std::fs only) and to the async log.
+fn spawn_hang_monitor(shared: Arc<Shared>) {
+    let _ = thread::Builder::new().name("wilcd-hang".into()).spawn(move || {
+        let mut rep_io: u64 = u64::MAX;
+        let mut rep_sc: u64 = u64::MAX;
         loop {
             thread::sleep(Duration::from_millis(500));
-            let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
-            let since = PHASE_SINCE_MS.load(Ordering::Relaxed);
-            let phase = PHASE.load(Ordering::Relaxed);
-            if phase == 0 {
-                continue;
+            let now = now_ms();
+            // I/O thread
+            let (ph, since) = (IO_PHASE.load(Ordering::Relaxed), IO_SINCE_MS.load(Ordering::Relaxed));
+            if ph != 0 && ph != IO_SLEEP {
+                if now.saturating_sub(since) >= 3000 && rep_io != since {
+                    rep_io = since;
+                    let m = format!("[HANG] I/O thread in phase {ph} ({}) for {} ms", io_phase_name(ph), now - since);
+                    crate::bus::note(&m);
+                    log::error!("wilcd: {m}");
+                } else if now.saturating_sub(since) < 3000 && rep_io != u64::MAX {
+                    rep_io = u64::MAX;
+                    crate::bus::note(&format!("[HANG] I/O thread moving again (phase {ph})"));
+                }
             }
-            if now.saturating_sub(since) >= 3000 && reported != since {
-                reported = since;
-                log::error!(
-                    "wilcd: [HANG] main loop in phase {} ({}) for {} ms",
-                    phase,
-                    match phase {
-                        PH_IDLE => "event queue wait",
-                        PH_RX => "RX poll",
-                        PH_TX => "TX drain",
-                        PH_SCHEME => "scheme tick",
-                        _ => "?",
-                    },
-                    now - since
-                );
-            } else if now.saturating_sub(since) < 3000 && reported != u64::MAX {
-                log::warn!("wilcd: [HANG] main loop moving again (phase {phase})");
-                reported = u64::MAX;
+            // scheme thread
+            let (ph, since) = (SCH_PHASE.load(Ordering::Relaxed), SCH_SINCE_MS.load(Ordering::Relaxed));
+            if ph == SC_TICK {
+                if now.saturating_sub(since) >= 3000 && rep_sc != since {
+                    rep_sc = since;
+                    let op = SCH_OP.load(Ordering::Relaxed);
+                    let m = format!(
+                        "[HANG] scheme thread in tick for {} ms, last op {} ({}); write calls {}, read calls {}, rx queue {}, tx queue {}",
+                        now - since,
+                        op,
+                        op_name(op),
+                        shared.write_calls.load(Ordering::Relaxed),
+                        shared.read_calls.load(Ordering::Relaxed),
+                        shared.rx.lock().map(|q| q.len()).unwrap_or(0),
+                        shared.tx.lock().map(|q| q.len()).unwrap_or(0),
+                    );
+                    crate::bus::note(&m);
+                    log::error!("wilcd: {m}");
+                } else if now.saturating_sub(since) < 3000 && rep_sc != u64::MAX {
+                    rep_sc = u64::MAX;
+                    crate::bus::note("[HANG] scheme thread moving again");
+                }
             }
         }
     });
 }
+
+/// State shared between the I/O thread and the scheme thread (never held across bus or socket calls).
+pub struct Shared {
+    pub rx: Mutex<VecDeque<Vec<u8>>>,
+    pub tx: Mutex<VecDeque<Vec<u8>>>,
+    pub link: AtomicBool,
+    pub write_calls: AtomicU64,
+    pub read_calls: AtomicU64,
+    pub tx_queue_drops: AtomicU64,
+    pub rx_queue_drops: AtomicU64,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            rx: Mutex::new(VecDeque::new()),
+            tx: Mutex::new(VecDeque::new()),
+            link: AtomicBool::new(false),
+            write_calls: AtomicU64::new(0),
+            read_calls: AtomicU64::new(0),
+            tx_queue_drops: AtomicU64::new(0),
+            rx_queue_drops: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Frames the scheme thread may have queued for the I/O thread / the I/O thread for the stack.
+const RX_QUEUE_MAX: usize = 512;
 
 use crate::bus::Bus;
 use crate::regs::ChipModel;
@@ -101,17 +192,14 @@ pub struct WilcdAdapter {
     pub mac: [u8; 6],
     pub associated: bool,
     pub bssid: [u8; 6],
-    pub rx_queue: VecDeque<Vec<u8>>,
+    pub shared: Arc<Shared>,
     pub tx_bytes: usize,
     pub rx_bytes: usize,
     pub last_stats_log: Instant,
     /// Host WPA2 supplicant (None when the firmware's internal supplicant is used).
     pub wpa: Option<crate::wpa::Wpa>,
-    pub tx_queue: VecDeque<Vec<u8>>,
-    pub tx_queue_drops: u64,
     pub tx_errors: u64,
-    pub write_calls: u64,
-    pub read_calls: u64,
+    pub last_rx_data: Instant,
     pub poll_calls: u64,
     pub stats_prev_rx_polls: u64,
     /// RX polling strategy (see PollMode).
@@ -161,16 +249,13 @@ impl WilcdAdapter {
             mac,
             associated,
             bssid,
-            rx_queue: VecDeque::new(),
+            shared: Arc::new(Shared::new()),
             tx_bytes: 0,
             rx_bytes: 0,
             last_stats_log: Instant::now(),
             wpa,
-            tx_queue: VecDeque::new(),
-            tx_queue_drops: 0,
             tx_errors: 0,
-            write_calls: 0,
-            read_calls: 0,
+            last_rx_data: Instant::now() - Duration::from_secs(1),
             poll_calls: 0,
             stats_prev_rx_polls: 0,
             poll_mode: PollMode::from_file(),
@@ -182,7 +267,7 @@ impl WilcdAdapter {
     }
 
     pub fn poll_hw(&mut self) {
-        mark(PH_RX);
+        mark_io(IO_RX);
         self.poll_calls += 1;
         let mut packets = 0;
         let mut reads = 0;
@@ -229,7 +314,20 @@ impl WilcdAdapter {
             match rx {
                 Ok(Some(buf)) => {
                     let mut chunks = std::mem::take(&mut stashed);
-                    chunks.extend(transport::parse_rx_chunks(&buf));
+                    let parsed = transport::parse_rx_chunks(&buf);
+                    if buf.len() > 1600 {
+                        static BIG: AtomicU32 = AtomicU32::new(0);
+                        if BIG.fetch_add(1, Ordering::Relaxed) < 30 {
+                            let data = parsed.iter().filter(|c| !c.is_cfg).count();
+                            let bytes: usize = parsed.iter().filter(|c| !c.is_cfg).map(|c| c.payload.len()).sum();
+                            let h = if buf.len() >= 4 { u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) } else { 0 };
+                            crate::bus::note(&format!(
+                                "big RX buffer {} bytes: first header {h:#010x} -> {} chunks ({} data frames, {} data bytes)",
+                                buf.len(), parsed.len(), data, bytes
+                            ));
+                        }
+                    }
+                    chunks.extend(parsed);
                     for chunk in chunks {
                         if !chunk.is_cfg && !chunk.payload.is_empty() {
                             if crate::wpa::is_eapol(&chunk.payload) {
@@ -241,7 +339,14 @@ impl WilcdAdapter {
                                 }
                             }
                             self.rx_bytes += chunk.payload.len();
-                            self.rx_queue.push_back(chunk.payload);
+                            self.last_rx_data = Instant::now();
+                            if let Ok(mut q) = self.shared.rx.lock() {
+                                if q.len() >= RX_QUEUE_MAX {
+                                    self.shared.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    q.push_back(chunk.payload);
+                                }
+                            }
                             packets += 1;
                         } else if chunk.is_cfg && chunk.msg_type == wid::MSG_TYPE_STATUS_INFO && chunk.payload.len() >= 8 {
                             let wid_id = u16::from_le_bytes([chunk.payload[4], chunk.payload[5]]);
@@ -270,15 +375,22 @@ impl WilcdAdapter {
         }
 
         // Put queued frames on the bus (bounded by count and time).
-        mark(PH_TX);
+        mark_io(IO_TX);
         let tx_start = Instant::now();
         let mut sent = 0;
         while sent < 8 && tx_start.elapsed() < TX_BUDGET && self.associated {
-            let Some(frame) = self.tx_queue.pop_front() else { break };
+            let frame = match self.shared.tx.lock() {
+                Ok(mut q) => q.pop_front(),
+                Err(_) => None,
+            };
+            let Some(frame) = frame else { break };
             match transport::vmm_tx_data_packet(&mut self.sdhci, self.chip, &frame, &self.bssid) {
                 Ok(()) => self.tx_bytes += frame.len(),
                 Err(e) => {
                     self.tx_errors += 1;
+                    if self.tx_errors <= 20 {
+                        crate::bus::note(&format!("data TX failed ({e}) after {} ok, frame {} bytes, error #{}", self.tx_bytes, frame.len(), self.tx_errors));
+                    }
                     if self.tx_errors <= 5 {
                         log::warn!("wilcd: data TX failed ({e}); frame dropped");
                     }
@@ -286,7 +398,8 @@ impl WilcdAdapter {
             }
             sent += 1;
         }
-        mark(PH_SCHEME);
+        self.shared.link.store(self.associated, Ordering::Relaxed);
+        mark_io(IO_STATS);
 
         if self.last_stats_log.elapsed() >= Duration::from_secs(10) {
             self.last_stats_log = Instant::now();
@@ -294,14 +407,17 @@ impl WilcdAdapter {
                 "wilcd: [STATS 10s] TX: {} bytes | RX: {} bytes | pending_rx: {} | associated: {} | txq {} drops {} errors {} | scheme calls: write {} read {}",
                 self.tx_bytes,
                 self.rx_bytes,
-                self.rx_queue.len(),
+                self.shared.rx.lock().map(|q| q.len()).unwrap_or(0),
                 self.associated,
-                self.tx_queue.len(),
-                self.tx_queue_drops,
+                self.shared.tx.lock().map(|q| q.len()).unwrap_or(0),
+                self.shared.tx_queue_drops.load(Ordering::Relaxed),
                 self.tx_errors,
-                self.write_calls,
-                self.read_calls
+                self.shared.write_calls.load(Ordering::Relaxed),
+                self.shared.read_calls.load(Ordering::Relaxed)
             );
+            if self.shared.rx_queue_drops.load(Ordering::Relaxed) > 0 {
+                log::warn!("wilcd: RX frames dropped because the stack did not read them: {}", self.shared.rx_queue_drops.load(Ordering::Relaxed));
+            }
             {
                 use std::sync::atomic::Ordering::Relaxed;
                 let polls = transport::RX_POLLS.load(Relaxed);
@@ -317,8 +433,12 @@ impl WilcdAdapter {
                 );
                 self.stats_prev_rx_polls = polls;
                 self.poll_calls = 0;
-                if self.associated {
+                // The counter query is a full config round trip on the bus: only do it while no data is
+                // flowing (a query during a transfer burst coincided with the step 16 stall).
+                if self.associated && self.last_rx_data.elapsed() >= Duration::from_millis(500) {
+                    mark_io(IO_FWQ);
                     self.log_firmware_counters();
+                    mark_io(IO_STATS);
                 }
                 if self.poll_mode != PollMode::Wake {
                     log::info!(
@@ -361,30 +481,57 @@ impl WilcdAdapter {
                     get(wid::WID_RSSI_CFG)
                 );
             }
-            Err(e) => log::warn!("wilcd: firmware counter query failed ({e})"),
+            Err(e) => {
+                log::warn!("wilcd: firmware counter query failed ({e})");
+                // The chip stopped answering: keep the evidence (recent RX reads, polling stats) in the notes file.
+                use std::sync::atomic::Ordering::Relaxed;
+                crate::bus::note(&format!(
+                    "firmware counter query failed ({e}); rx polls {} idle {} size>0/flag0 {} last size {} words last flag {:#04x}; rx_bytes {} tx_bytes {}",
+                    transport::RX_POLLS.load(Relaxed),
+                    transport::RX_IDLE.load(Relaxed),
+                    transport::RX_FLAG0_SIZE.load(Relaxed),
+                    transport::RX_LAST_SIZE.load(Relaxed),
+                    transport::RX_LAST_FLAG.load(Relaxed),
+                    self.rx_bytes,
+                    self.tx_bytes
+                ));
+                transport::dump_rx_log("counter query failed");
+            }
         }
     }
 }
 
-impl NetworkAdapter for WilcdAdapter {
+/// The scheme-facing adapter: touches only the shared queues and atomics, never the SDIO bus.
+pub struct SchemeAdapter {
+    shared: Arc<Shared>,
+    mac: [u8; 6],
+}
+
+impl NetworkAdapter for SchemeAdapter {
     fn link_up(&mut self) -> Option<bool> {
-        log::info!("wilcd: scheme call: link_up() -> {}", self.associated);
-        Some(self.associated)
+        SCH_OP.store(OP_LINK, Ordering::Relaxed);
+        let up = self.shared.link.load(Ordering::Relaxed);
+        log::info!("wilcd: scheme call: link_up() -> {up}");
+        Some(up)
     }
 
     fn mac_address(&mut self) -> [u8; 6] {
+        SCH_OP.store(OP_MAC, Ordering::Relaxed);
         log::info!("wilcd: scheme call: mac_address()");
         self.mac
     }
 
     fn available_for_read(&mut self) -> usize {
-        self.rx_queue.len()
+        SCH_OP.store(OP_AVAIL, Ordering::Relaxed);
+        self.shared.rx.lock().map(|q| q.len()).unwrap_or(0)
     }
 
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
-        if let Some(pkt) = self.rx_queue.pop_front() {
-            self.read_calls += 1;
-            if self.read_calls <= 5 {
+        SCH_OP.store(OP_READ, Ordering::Relaxed);
+        let pkt = self.shared.rx.lock().ok().and_then(|mut q| q.pop_front());
+        if let Some(pkt) = pkt {
+            let n = self.shared.read_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 5 {
                 log::info!("wilcd: scheme call: read_packet() -> {} bytes", pkt.len());
             }
             let len = pkt.len().min(buf.len());
@@ -395,32 +542,54 @@ impl NetworkAdapter for WilcdAdapter {
         }
     }
 
-    /// Never touches the bus: frames are queued and sent from the poll loop, so smolnetd (and with it
+    /// Never touches the bus: frames are queued and sent by the I/O thread, so smolnetd (and with it
     /// the other adapters) can never be blocked by this driver. A full queue drops the frame.
     fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
-        self.write_calls += 1;
-        if self.write_calls <= 5 || self.write_calls % 100 == 0 {
+        SCH_OP.store(OP_WRITE, Ordering::Relaxed);
+        let n = self.shared.write_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 5 || n % 100 == 0 {
             let et = if buf.len() >= 14 { u16::from_be_bytes([buf[12], buf[13]]) } else { 0 };
-            log::info!(
-                "wilcd: scheme call: write_packet({} bytes, ethertype {et:#06x}) [call #{}]",
-                buf.len(),
-                self.write_calls
-            );
+            log::info!("wilcd: scheme call: write_packet({} bytes, ethertype {et:#06x}) [call #{n}]", buf.len());
         }
-        if !self.associated {
+        if !self.shared.link.load(Ordering::Relaxed) {
+            if n <= 10 {
+                log::warn!("wilcd: write_packet #{n} rejected: link down (ENETDOWN)");
+            }
             return Err(Error::new(syscall::ENETDOWN));
         }
-        if self.tx_queue.len() >= TX_QUEUE_MAX {
-            self.tx_queue_drops += 1;
+        let Ok(mut q) = self.shared.tx.lock() else {
+            return Ok(buf.len());
+        };
+        if q.len() >= TX_QUEUE_MAX {
+            let d = self.shared.tx_queue_drops.fetch_add(1, Ordering::Relaxed) + 1;
+            if d <= 10 {
+                log::warn!("wilcd: write_packet #{n} dropped: TX queue full ({TX_QUEUE_MAX})");
+            }
             return Ok(buf.len());
         }
-        self.tx_queue.push_back(buf.to_vec());
+        q.push_back(buf.to_vec());
         Ok(buf.len())
     }
 }
 
 pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
     log::info!("wilcd: starting network scheme serving network.wlan0...");
+    let shared = adapter.shared.clone();
+    shared.link.store(adapter.associated, Ordering::Relaxed);
+    let sch_adapter = SchemeAdapter { shared: shared.clone(), mac: adapter.mac };
+
+    // I/O thread: the only user of the SDIO bus from now on.
+    thread::Builder::new()
+        .name("wilcd-io".into())
+        .spawn(move || {
+            let mut adapter = adapter;
+            loop {
+                adapter.poll_hw();
+                mark_io(IO_SLEEP);
+                thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .expect("wilcd: failed to spawn I/O thread");
 
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("wilcd: failed to create tick pipe");
     thread::Builder::new()
@@ -433,7 +602,7 @@ pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
         })
         .expect("wilcd: failed to spawn tick thread");
 
-    let mut scheme = NetworkScheme::new(move || adapter, daemon, "network.wlan0".to_string());
+    let mut scheme = NetworkScheme::new(move || sch_adapter, daemon, "network.wlan0".to_string());
 
     user_data! {
         enum Source {
@@ -452,14 +621,14 @@ pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
 
     let _ = libredox::call::setrens(0, 0);
 
-    scheme.adapter_mut().poll_hw();
+    SCH_OP.store(OP_NONE, Ordering::Relaxed);
     let _ = scheme.tick();
 
     let mut drain = [0u8; 64];
     let mut event_queue = event_queue;
-    spawn_hang_monitor();
+    spawn_hang_monitor(shared);
     loop {
-        mark(PH_IDLE);
+        mark_sch(SC_IDLE);
         let event = match event_queue.next() {
             Some(Ok(event)) => event,
             Some(Err(e)) if e.errno() == syscall::EINTR => continue,
@@ -474,8 +643,8 @@ pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
             Source::Scheme => {}
         }
 
-        scheme.adapter_mut().poll_hw();
-        mark(PH_SCHEME);
+        SCH_OP.store(OP_NONE, Ordering::Relaxed);
+        mark_sch(SC_TICK);
         let _ = scheme.tick();
     }
 

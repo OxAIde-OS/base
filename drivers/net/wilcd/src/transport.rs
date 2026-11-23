@@ -251,7 +251,7 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
         sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_TX_VMM)?;
 
         // Step 10: Transfer packet via CMD53 to Function 1 Port 0 (wilc_wlan.c line 1189)
-        let tx_res = sdhci.bus_cmd53_write(1, 0x00, true, &txb);
+        let tx_res = crate::bus::fn1_write(sdhci, &txb);
 
         // (Linux never writes 0xF1 <= 0 after a transfer, so neither do we.)
 
@@ -272,18 +272,35 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
     acquire_bus(sdhci, chip)?;
 
     let res = (|| -> Result<Option<Vec<u8>>> {
-        // 1. Read the DMA word count (Function 0 0xF2/0xF3) FIRST and the interrupt flag second,
-        //    exactly like the Linux trace and v11.3 wilc_wlan_handle_rxq: back-to-back packets are
-        //    detected from the size register (the DATA_INT flag is not always re-asserted).
-        let sz_lo = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)?;
-        let sz_hi = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)?;
-        let mut word_count = (sz_lo as u32) | ((sz_hi as u32) << 8);
-        let irq = sdhci.bus_cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0);
+        // 1. Order of the two status reads. The size register keeps the size of the PREVIOUS packet while
+        //    idle, and a poll (unlike Linux, which only looks after the card interrupt fired) can read the
+        //    stale size and then see the flag of a NEW, differently sized packet: reading the stale length
+        //    leaves the chip's RX DMA out of step (suspected cause of the RX stall during sustained RX).
+        //    So the flag (Fn1 0x04) is read FIRST and the size only when the flag is set.
+        //    /etc/net/wilc-rxorder = size-first restores the old order (Linux trace order).
+        use std::sync::atomic::Ordering::Relaxed;
+        let size_first = *SIZE_FIRST.get_or_init(|| {
+            std::fs::read_to_string("/etc/net/wilc-rxorder").map(|t| t.trim() == "size-first").unwrap_or(false)
+        });
+        let read_size = |sdhci: &mut Sdhci| -> Result<u32> {
+            let lo = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)?;
+            let hi = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)?;
+            Ok((lo as u32) | ((hi as u32) << 8))
+        };
+        let (mut word_count, irq);
+        if size_first {
+            word_count = read_size(sdhci)?;
+            irq = sdhci.bus_cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0);
+        } else {
+            irq = sdhci.bus_cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0);
+            word_count = if (irq & 1) != 0 { read_size(sdhci)? } else { 0 };
+        }
 
         {
-            use std::sync::atomic::Ordering::Relaxed;
             RX_POLLS.fetch_add(1, Relaxed);
-            RX_LAST_SIZE.store(word_count, Relaxed);
+            if word_count != 0 || (irq & 1) != 0 {
+                RX_LAST_SIZE.store(word_count, Relaxed);
+            }
             RX_LAST_FLAG.store(irq as u32, Relaxed);
             if (irq & 1) == 0 {
                 if word_count == 0 {
@@ -316,12 +333,23 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
         }
 
         let byte_count = (word_count & 0x7FFF) * 4;
+        if byte_count > 512 {
+            static LARGE_NOTES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LARGE_NOTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                crate::bus::note(&format!("rx_packet: large packet {byte_count} bytes ({word_count} words), reading"));
+            }
+        }
 
         // 3. Enable VMM RX mode: write ENABLE_RX_VMM (0x06) to Function 0 0xF1 (wilc_wlan.c line 1402)
         sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_RX_VMM)?;
 
         let mut buf = vec![0u8; byte_count as usize];
-        let rx_res = sdhci.bus_cmd53_read(1, 0x00, true, &mut buf);
+        let rx_res = crate::bus::fn1_read(sdhci, &mut buf);
+        rx_log_push(format!(
+            "{:?} words {word_count} bytes {byte_count} flag {irq:#04x} -> {}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+            if rx_res.is_ok() { "ok".to_string() } else { format!("ERR {:?}", rx_res.as_ref().err()) }
+        ));
 
 
 
@@ -361,6 +389,29 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
 
     let _ = release_bus(sdhci, chip);
     res
+}
+
+static SIZE_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Last 64 actual RX reads (time, words, flag, result) for post-mortem dumps into the notes file.
+static RX_LOG: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn rx_log_push(line: String) {
+    if let Ok(mut g) = RX_LOG.lock() {
+        if g.len() >= 64 {
+            g.pop_front();
+        }
+        g.push_back(line);
+    }
+}
+
+/// Write the recent RX read history to the notes file (called when the chip stops answering).
+pub fn dump_rx_log(why: &str) {
+    let lines: Vec<String> = RX_LOG.lock().map(|g| g.iter().cloned().collect()).unwrap_or_default();
+    crate::bus::note(&format!("RX read history ({why}): {} entries follow", lines.len()));
+    for l in lines {
+        crate::bus::note(&format!("  rx: {l}"));
+    }
 }
 
 /// RX polling statistics for the STATS line.
@@ -604,7 +655,7 @@ pub fn wait_mac_ready(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
             // Enable VMM RX mode: write ENABLE_RX_VMM (0x06) to Function 0 0xF1 (wilc_wlan.c line 1402)
             sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_RX_VMM)?;
             let mut buf = vec![0u8; byte_count as usize];
-            let rx_res = sdhci.bus_cmd53_read(1, 0x00, true, &mut buf);
+            let rx_res = crate::bus::fn1_read(sdhci, &mut buf);
 
             match rx_res {
                 Ok(()) => Some(buf),
@@ -775,7 +826,7 @@ pub fn vmm_tx_data_packet(
         }
 
         sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_TX_VMM)?;
-        let tx_res = sdhci.bus_cmd53_write(1, 0x00, true, &txb);
+        let tx_res = crate::bus::fn1_write(sdhci, &txb);
         tx_res?;
 
         Ok(())

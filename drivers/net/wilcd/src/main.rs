@@ -113,6 +113,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 22: Correct config framing, active scan queue drain, SSID padding fix, factory efuse MAC)");
 
     bus::init_trace();
+    // A panic would otherwise only reach the (possibly stuck) async logger: also write it to a file.
+    std::panic::set_hook(Box::new(|info| {
+        bus::note(&format!("PANIC: {info}"));
+    }));
     if let Some(h) = fs::read_to_string("/etc/net/wilc-handler").ok().and_then(|t| t.trim().parse::<u32>().ok()) {
         wid::DRIVER_HANDLER.store(h, std::sync::atomic::Ordering::Relaxed);
     }

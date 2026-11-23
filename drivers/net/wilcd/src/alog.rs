@@ -26,12 +26,15 @@ struct AsyncLogger {
 }
 
 impl Log for AsyncLogger {
+    // NOTE: RedoxLogger::enabled() only returns true for the exact level of its outputs (Info here), so
+    // gating on it silently dropped every Warn/Error record; the per-output filters inside inner.log()
+    // are what decide, so this front end passes everything up to Info through.
     fn enabled(&self, m: &Metadata) -> bool {
-        self.inner.enabled(m)
+        m.level() <= LevelFilter::Info
     }
 
     fn log(&self, r: &Record) {
-        if !self.inner.enabled(r.metadata()) {
+        if r.level() > LevelFilter::Info {
             return;
         }
         let msg = Msg {
