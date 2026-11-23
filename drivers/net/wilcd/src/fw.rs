@@ -24,7 +24,6 @@
 //!   - `wilc_sdio.c`: `sdio_sync_ext` (lines 1072-1102)
 
 use std::collections::BTreeSet;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use sdhcid::sdhci::Sdhci;

@@ -53,26 +53,7 @@ pub fn run_scan(sdhci: &mut Sdhci, chip: ChipModel) -> Result<ScanResult> {
         log::info!("wilcd: drained {drained} pending startup packet(s) from chip RX queue");
     }
 
-    // 2. Query firmware version (WID 0x3001) to verify bidirectional WID communication
-    log::info!("wilcd: verifying WID framing: querying firmware version (WID 0x3001)...");
-    let cmd_ver = wid::build_query_cmd(1, wid::WID_FIRMWARE_VERSION);
-    match transport::send_cmd_wait_resp(sdhci, chip, &cmd_ver, 1, Duration::from_secs(2)) {
-        Ok(resp) => {
-            if let Some(v) = resp.get(&wid::WID_FIRMWARE_VERSION) {
-                let s = String::from_utf8_lossy(v);
-                let ver_str = s.trim_matches(char::from(0));
-                log::info!("wilcd: firmware responsive: version \"{ver_str}\"");
-            } else {
-                log::info!("wilcd: firmware acknowledged version query");
-            }
-        }
-        Err(err) => {
-            log::error!("wilcd: M2 FAILED: firmware version query timed out ({err})");
-            return Err(err);
-        }
-    }
-
-    // 3. Configure Site Survey mode (WID_SITE_SURVEY = 1)
+    // 2. Configure Site Survey mode (WID_SITE_SURVEY = 1)
     log::info!("wilcd: configuring site survey mode (WID_SITE_SURVEY = 1)...");
     let cmd_survey = wid::build_set_cmd(2, wid::WID_SITE_SURVEY, WidVal::Char(1));
     if let Err(err) = transport::send_cmd_wait_resp(sdhci, chip, &cmd_survey, 2, Duration::from_secs(2)) {

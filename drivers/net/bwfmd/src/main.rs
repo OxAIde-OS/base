@@ -184,6 +184,20 @@ struct BwfmdAdapter {
     tx_max: u8,
     rx_queue: VecDeque<Vec<u8>>,
     supplicant: Option<eapol::Wpa2Supplicant>,
+
+    // Traffic statistics (per-ethertype TX and RX, dropped by credits)
+    tx_ipv4: u64,
+    tx_arp: u64,
+    tx_eapol: u64,
+    tx_other: u64,
+    tx_dropped_credits: u64,
+
+    rx_ipv4: u64,
+    rx_arp: u64,
+    rx_eapol: u64,
+    rx_other: u64,
+
+    last_stats_log: Instant,
 }
 
 impl BwfmdAdapter {
@@ -196,45 +210,59 @@ impl BwfmdAdapter {
                     Ok((chan, _seq, maxseq, payload)) => {
                         self.tx_max = maxseq;
                         if chan == sdpcm::SDPCM_CHANNEL_DATA {
-                            if let Ok(eth) = sdpcm::unpack_data_payload(&payload) {
-                                let is_eapol = eth.len() >= 14
-                                    && u16::from_be_bytes(eth[12..14].try_into().unwrap_or([0, 0]))
-                                        == eapol::ETHERTYPE_EAPOL;
-                                if is_eapol {
-                                    if let Some(supp) = self.supplicant.as_mut() {
-                                        if let Ok((group_msg2, new_gtk, gtk_id)) =
-                                            supp.handle_group_msg1(eth)
-                                        {
-                                            log::info!("bwfmd: WPA2: received group rekey msg 1/2");
-                                            let gkey = bcdc::BwfmWsecKey::new_group(gtk_id, &new_gtk);
-                                            let gkey_req = bcdc::create_wsec_key_set(100, &gkey);
-                                            let _ = bcdc_transceive(
-                                                &mut self.sdhci,
-                                                self.cc_base,
-                                                &mut self.tx_seq,
-                                                &mut self.tx_max,
-                                                &gkey_req,
-                                                None,
-                                            );
-                                            log::info!("bwfmd: WPA2: updated group key");
-                                            if self.tx_ok() {
-                                                let credits = self.tx_max.wrapping_sub(self.tx_seq) as i8;
-                                                let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &group_msg2);
-                                                log::info!(
-                                                    "bwfmd: WPA2: tx group msg 2/2: len={}, seq={}, max_seq={}, credits={}",
-                                                    frame.len(),
-                                                    self.tx_seq,
-                                                    self.tx_max,
-                                                    credits
+                            match sdpcm::unpack_data_payload(&payload) {
+                                Ok(eth) => {
+                                    let ethertype = if eth.len() >= 14 {
+                                        u16::from_be_bytes([eth[12], eth[13]])
+                                    } else {
+                                        0
+                                    };
+                                    match ethertype {
+                                        0x0800 => self.rx_ipv4 += 1,
+                                        0x0806 => self.rx_arp += 1,
+                                        0x888e => self.rx_eapol += 1,
+                                        _ => self.rx_other += 1,
+                                    }
+
+                                    if ethertype == eapol::ETHERTYPE_EAPOL {
+                                        if let Some(supp) = self.supplicant.as_mut() {
+                                            if let Ok((group_msg2, new_gtk, gtk_id)) =
+                                                supp.handle_group_msg1(eth)
+                                            {
+                                                log::info!("bwfmd: WPA2: received group rekey msg 1/2");
+                                                let gkey = bcdc::BwfmWsecKey::new_group(gtk_id, &new_gtk);
+                                                let gkey_req = bcdc::create_wsec_key_set(100, &gkey);
+                                                let _ = bcdc_transceive(
+                                                    &mut self.sdhci,
+                                                    self.cc_base,
+                                                    &mut self.tx_seq,
+                                                    &mut self.tx_max,
+                                                    &gkey_req,
+                                                    None,
                                                 );
-                                                self.tx_seq = self.tx_seq.wrapping_add(1);
-                                                let _ = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
-                                                log::info!("bwfmd: WPA2: sent group rekey msg 2/2");
+                                                log::info!("bwfmd: WPA2: updated group key");
+                                                if self.tx_ok() {
+                                                    let credits = sdpcm::tx_credits(self.tx_seq, self.tx_max);
+                                                    let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &group_msg2);
+                                                    log::info!(
+                                                        "bwfmd: WPA2: tx group msg 2/2: len={}, seq={}, max_seq={}, credits={}",
+                                                        frame.len(),
+                                                        self.tx_seq,
+                                                        self.tx_max,
+                                                        credits
+                                                    );
+                                                    self.tx_seq = self.tx_seq.wrapping_add(1);
+                                                    let _ = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
+                                                    log::info!("bwfmd: WPA2: sent group rekey msg 2/2");
+                                                }
                                             }
                                         }
+                                    } else {
+                                        self.rx_queue.push_back(eth.to_vec());
                                     }
-                                } else {
-                                    self.rx_queue.push_back(eth.to_vec());
+                                }
+                                Err(e) => {
+                                    log::warn!("bwfmd: unpack data payload error: {e}");
                                 }
                             }
                         } else if chan == sdpcm::SDPCM_CHANNEL_EVENT {
@@ -253,11 +281,31 @@ impl BwfmdAdapter {
                 }
             }
         }
+
+        // Periodic 10-second traffic statistics log
+        if self.last_stats_log.elapsed() >= Duration::from_secs(10) {
+            let credits = sdpcm::tx_credits(self.tx_seq, self.tx_max);
+            log::info!(
+                "bwfmd: [STATS 10s] TX: ipv4={}, arp={}, eapol={}, other={}, dropped_credits={} | RX: ipv4={}, arp={}, eapol={}, other={} | credits={}, seq={}, max_seq={}",
+                self.tx_ipv4,
+                self.tx_arp,
+                self.tx_eapol,
+                self.tx_other,
+                self.tx_dropped_credits,
+                self.rx_ipv4,
+                self.rx_arp,
+                self.rx_eapol,
+                self.rx_other,
+                credits,
+                self.tx_seq,
+                self.tx_max,
+            );
+            self.last_stats_log = Instant::now();
+        }
     }
 
     fn tx_ok(&self) -> bool {
-        let diff = self.tx_max.wrapping_sub(self.tx_seq);
-        diff != 0 && (diff & 0x80) == 0
+        sdpcm::tx_has_credits(self.tx_seq, self.tx_max)
     }
 }
 
@@ -288,8 +336,27 @@ impl NetworkAdapter for BwfmdAdapter {
         if !self.associated || !self.wpa_authenticated {
             return Err(Error::new(syscall::ENETDOWN));
         }
+
+        // If credits exhausted, attempt to poll hardware to read any pending frames with credit updates
         if !self.tx_ok() {
+            self.poll_hw();
+        }
+
+        if !self.tx_ok() {
+            self.tx_dropped_credits += 1;
             return Err(Error::new(syscall::EAGAIN));
+        }
+
+        let ethertype = if buf.len() >= 14 {
+            u16::from_be_bytes([buf[12], buf[13]])
+        } else {
+            0
+        };
+        match ethertype {
+            0x0800 => self.tx_ipv4 += 1,
+            0x0806 => self.tx_arp += 1,
+            0x888e => self.tx_eapol += 1,
+            _ => self.tx_other += 1,
         }
 
         let frame = sdpcm::pack_data_frame(self.tx_seq, 0, buf);
@@ -764,8 +831,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     }
 
     // Setup SDPCM/BCDC control communication
-    let mut tx_seq = 0u8;
-    let mut tx_max = 1u8;
+    // Initial values per OpenBSD bwfm_sdio: seq=0xff, max=0 (yielding 1 initial credit)
+    let mut tx_seq = sdpcm::SDPCM_TX_SEQ_INIT;
+    let mut tx_max = sdpcm::SDPCM_TX_MAX_INIT;
     let mut reqid = 1u16;
 
     // Upload CLM blob in chunks
@@ -1291,19 +1359,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                         }
                     }
 
-                    // Query active wpaie from firmware
-                    let mut active_rsn_ie = eapol::WPA2_RSN_IE.to_vec();
-                    let wpaie_get = bcdc::create_iovar_get("wpaie", reqid, 128);
-                    reqid = reqid.wrapping_add(1);
-                    if let Ok(ie_data) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &wpaie_get, None) {
-                        if !ie_data.is_empty() && ie_data[0] == 0x30 && ie_data.len() >= 2 {
-                            let ie_len = 2 + (ie_data[1] as usize);
-                            if ie_data.len() >= ie_len {
-                                active_rsn_ie = ie_data[..ie_len].to_vec();
-                                log::info!("bwfmd: active firmware wpaie confirmed (len {})", ie_len);
-                            }
-                        }
-                    }
+                    // Active RSN IE configured during join (wpaie)
+                    let active_rsn_ie = eapol::WPA2_RSN_IE.to_vec();
 
                     // =========================================================================
                     // MILESTONE 5: Host-Side WPA2-PSK 4-Way Handshake
@@ -1364,7 +1421,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
                                                             // Ensure TX credit available
                                                             let wait_start = Instant::now();
-                                                            while (tx_max.wrapping_sub(tx_seq) as i8) <= 0 && wait_start.elapsed() < Duration::from_millis(500) {
+                                                            while !sdpcm::tx_has_credits(tx_seq, tx_max) && wait_start.elapsed() < Duration::from_millis(500) {
                                                                 if let Ok(()) = sdhci.cmd53_read(2, cc_core.base, false, &mut hs_rx_buf) {
                                                                     if let Ok((_, _, rx_maxseq, _)) = sdpcm::unpack_frame_info(&hs_rx_buf) {
                                                                         tx_max = rx_maxseq;
@@ -1374,7 +1431,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                                 }
                                                             }
 
-                                                            let credits = tx_max.wrapping_sub(tx_seq) as i8;
+                                                            let credits = sdpcm::tx_credits(tx_seq, tx_max);
                                                             let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg2);
                                                             log::info!(
                                                                 "bwfmd: WPA2: tx msg 2/4: len={}, seq={}, max_seq={}, credits={}",
@@ -1403,7 +1460,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                         log::info!("bwfmd: WPA2: received retransmitted msg 1/4");
                                                         match supplicant.handle_msg1(eth) {
                                                             Ok(msg2) => {
-                                                                let credits = tx_max.wrapping_sub(tx_seq) as i8;
+                                                                let credits = sdpcm::tx_credits(tx_seq, tx_max);
                                                                 let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg2);
                                                                 log::info!(
                                                                     "bwfmd: WPA2: tx retransmitted msg 2/4: len={}, seq={}, max_seq={}, credits={}",
@@ -1425,7 +1482,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                                 log::info!("bwfmd: WPA2: received msg 3/4");
 
                                                                 let wait_start = Instant::now();
-                                                                while (tx_max.wrapping_sub(tx_seq) as i8) <= 0 && wait_start.elapsed() < Duration::from_millis(500) {
+                                                                while !sdpcm::tx_has_credits(tx_seq, tx_max) && wait_start.elapsed() < Duration::from_millis(500) {
                                                                     if let Ok(()) = sdhci.cmd53_read(2, cc_core.base, false, &mut hs_rx_buf) {
                                                                         if let Ok((_, _, rx_maxseq, _)) = sdpcm::unpack_frame_info(&hs_rx_buf) {
                                                                             tx_max = rx_maxseq;
@@ -1435,7 +1492,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                                     }
                                                                 }
 
-                                                                let credits = tx_max.wrapping_sub(tx_seq) as i8;
+                                                                let credits = sdpcm::tx_credits(tx_seq, tx_max);
                                                                 let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg4);
                                                                 log::info!(
                                                                     "bwfmd: WPA2: tx msg 4/4: len={}, seq={}, max_seq={}, credits={}",
@@ -1537,6 +1594,16 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         tx_max,
         rx_queue: VecDeque::new(),
         supplicant: active_supplicant,
+        tx_ipv4: 0,
+        tx_arp: 0,
+        tx_eapol: 0,
+        tx_other: 0,
+        tx_dropped_credits: 0,
+        rx_ipv4: 0,
+        rx_arp: 0,
+        rx_eapol: 0,
+        rx_other: 0,
+        last_stats_log: Instant::now(),
     };
 
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("bwfmd: failed to create tick pipe");

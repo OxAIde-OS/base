@@ -98,7 +98,7 @@ fn chip_pre_probe_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
 
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("net", "wilc", "wilcd", common::output_level(), common::file_level());
-    log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 14: Driver v11.3 + Firmware v11.03)");
+    log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 15: Driver v11.3 + Firmware v11.03)");
 
     let device = DtDevice::from_env().expect("wilcd: not started by hwd (no HWD_DT_PATH)");
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
@@ -236,12 +236,34 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         process::exit(1);
     }
 
+    // 7. Query firmware version (WID 0x3001) per linux_wlan.c lines 1702-1712
+    log::info!("wilcd: querying firmware version (WID 0x3001)...");
+    let cmd_ver = wid::build_query_cmd(1, wid::WID_FIRMWARE_VERSION);
+    let fw_version_str = match transport::send_cmd_wait_resp(&mut sdhci, chip, &cmd_ver, 1, Duration::from_secs(2)) {
+        Ok(resp) => {
+            if let Some(v) = resp.get(&wid::WID_FIRMWARE_VERSION) {
+                let s = String::from_utf8_lossy(v);
+                let ver_str = s.trim_matches(char::from(0)).to_string();
+                log::info!("wilcd: firmware responsive: version \"{ver_str}\"");
+                ver_str
+            } else {
+                log::info!("wilcd: firmware acknowledged version query");
+                "unknown".to_string()
+            }
+        }
+        Err(err) => {
+            log::error!("wilcd: firmware version query timed out ({err})");
+            process::exit(1);
+        }
+    };
+
     log::info!(
-        "wilcd: M1 complete: {} firmware running successfully",
-        chip.name()
+        "wilcd: M1 complete: {} firmware running successfully (version \"{}\")",
+        chip.name(),
+        fw_version_str
     );
 
-    // 7. Milestone 2: Execute Wi-Fi channel scan and report discovered network summary
+    // 8. Milestone 2: Execute Wi-Fi channel scan and report discovered network summary
     match scan::run_scan(&mut sdhci, chip) {
         Ok(scan_result) => {
             log::info!(

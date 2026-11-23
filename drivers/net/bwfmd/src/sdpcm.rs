@@ -29,6 +29,11 @@ pub const SDPCM_HW_HDR_LEN: usize = 4;
 pub const SDPCM_SW_HDR_LEN: usize = 8;
 pub const SDPCM_HDR_LEN: usize = SDPCM_HW_HDR_LEN + SDPCM_SW_HDR_LEN; // 12 bytes
 
+/// Initial TX sequence number per OpenBSD bwfm_sdio (0xff wraps to 0 on first frame).
+pub const SDPCM_TX_SEQ_INIT: u8 = 0xff;
+/// Initial TX max sequence number per OpenBSD bwfm_sdio (yielding 1 initial credit: 0 - 0xff = 1).
+pub const SDPCM_TX_MAX_INIT: u8 = 0x00;
+
 /// Hardware header (4 bytes, little-endian).
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +67,9 @@ impl SdpcmHwHeader {
 }
 
 /// Software header (8 bytes).
+/// Matches OpenBSD struct bwfm_sdio_swhdr:
+/// `seqnr (u8)`, `chanflag (u8)`, `nextlen (u8)`, `dataoff (u8)`,
+/// `flowctl (u8)`, `maxseqnr (u8)`, `res0 (u16)`.
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SdpcmSwHeader {
@@ -69,8 +77,9 @@ pub struct SdpcmSwHeader {
     pub chanflag: u8,
     pub nextlen: u8,
     pub dataoff: u8,
+    pub flowctl: u8,
     pub maxseqnr: u8,
-    pub reserved: [u8; 3],
+    pub res0: u16,
 }
 
 impl SdpcmSwHeader {
@@ -80,8 +89,9 @@ impl SdpcmSwHeader {
             chanflag: channel & SDPCM_CHANNEL_MASK,
             nextlen: 0,
             dataoff: SDPCM_HDR_LEN as u8,
+            flowctl: 0,
             maxseqnr: 0,
-            reserved: [0; 3],
+            res0: 0,
         }
     }
 
@@ -108,13 +118,22 @@ pub fn pack_frame(seq: u8, channel: u8, payload: &[u8]) -> Vec<u8> {
     buf[0..2].copy_from_slice(&hw.frmlen.to_ne_bytes());
     buf[2..4].copy_from_slice(&hw.cksum.to_ne_bytes());
 
-    // Software header
+    // Software header:
+    // Byte 4: seqnr
+    // Byte 5: chanflag
+    // Byte 6: nextlen
+    // Byte 7: dataoff
+    // Byte 8: flowctl
+    // Byte 9: maxseqnr
+    // Byte 10..12: res0
     let sw = SdpcmSwHeader::new(seq, channel);
     buf[4] = sw.seqnr;
     buf[5] = sw.chanflag;
     buf[6] = sw.nextlen;
     buf[7] = sw.dataoff;
-    buf[8] = sw.maxseqnr;
+    buf[8] = sw.flowctl;
+    buf[9] = sw.maxseqnr;
+    buf[10..12].copy_from_slice(&sw.res0.to_le_bytes());
 
     // Payload
     buf[SDPCM_HDR_LEN..unpadded_len].copy_from_slice(payload);
@@ -127,14 +146,29 @@ pub fn pack_control_frame(seq: u8, payload: &[u8]) -> Vec<u8> {
     pack_frame(seq, SDPCM_CHANNEL_CONTROL, payload)
 }
 
+/// Classify 802.1D priority from an Ethernet frame for BDC header priority field.
+/// Matches OpenBSD ieee80211_classify: IP DSCP/TOS bits 7..5 or 0.
+pub fn classify_priority(ethernet_frame: &[u8]) -> u8 {
+    if ethernet_frame.len() >= 14 + 20 {
+        let ethertype = u16::from_be_bytes([ethernet_frame[12], ethernet_frame[13]]);
+        if ethertype == 0x0800 {
+            // IPv4: TOS/DSCP byte is at offset 1 in the IP header (byte 15 of frame)
+            let tos = ethernet_frame[15];
+            return (tos >> 5) & 0x07;
+        }
+    }
+    0
+}
+
 /// Pack a network data frame on channel 2 with BDC header into an SDPCM buffer.
 pub fn pack_data_frame(seq: u8, ifidx: u8, ethernet_frame: &[u8]) -> Vec<u8> {
-    // BDC header (4 bytes):
-    // Byte 0: flags = (2 << 4) = 0x20 (BDC proto ver 2)
-    // Byte 1: priority = 0
-    // Byte 2: flags2 = ifidx (interface index, 0 for primary)
-    // Byte 3: data_offset = 0 (data immediately follows BDC header)
-    let bdc_hdr = [0x20u8, 0x00u8, ifidx, 0x00u8];
+    // BDC header (4 bytes, matching OpenBSD struct bwfm_proto_bcdc_hdr):
+    // Byte 0: flags = (BWFM_BCDC_FLAG_PROTO_VER << 4) = 0x20
+    // Byte 1: priority = 0..7 (classified from IP header)
+    // Byte 2: flags2 = ifidx & 0x0f (interface index, 0 for primary)
+    // Byte 3: data_offset = 0 (Ethernet data follows immediately after 4-byte BDC header)
+    let prio = classify_priority(ethernet_frame);
+    let bdc_hdr = [0x20u8, prio, ifidx & 0x0f, 0x00u8];
     let mut payload = Vec::with_capacity(4 + ethernet_frame.len());
     payload.extend_from_slice(&bdc_hdr);
     payload.extend_from_slice(ethernet_frame);
@@ -175,7 +209,8 @@ pub fn unpack_frame_info(buf: &[u8]) -> Result<(u8, u8, u8, Vec<u8>), &'static s
     let seqnr = buf[4];
     let chanflag = buf[5] & SDPCM_CHANNEL_MASK;
     let dataoff = buf[7] as usize;
-    let maxseqnr = buf[8];
+    // Byte 8 is flowctl; byte 9 is maxseqnr (firmware credit window edge)
+    let maxseqnr = buf[9];
 
     if dataoff < SDPCM_HDR_LEN || dataoff > flen {
         return Err("invalid data offset in SDPCM software header");
@@ -183,6 +218,19 @@ pub fn unpack_frame_info(buf: &[u8]) -> Result<(u8, u8, u8, Vec<u8>), &'static s
 
     let payload = buf[dataoff..flen].to_vec();
     Ok((chanflag, seqnr, maxseqnr, payload))
+}
+
+/// Check if the host has TX credit available to transmit on SDPCM.
+/// Matches OpenBSD bwfm_sdio_tx_ok:
+/// `(tx_max - tx_seq) != 0 && ((tx_max - tx_seq) & 0x80) == 0`.
+pub fn tx_has_credits(tx_seq: u8, tx_max: u8) -> bool {
+    let diff = tx_max.wrapping_sub(tx_seq);
+    diff != 0 && (diff & 0x80) == 0
+}
+
+/// Compute signed credit count (positive if credits available, 0 or negative if exhausted).
+pub fn tx_credits(tx_seq: u8, tx_max: u8) -> i8 {
+    tx_max.wrapping_sub(tx_seq) as i8
 }
 
 /// Unpack an incoming SDPCM frame, verifying checksum and extracting channel and payload.
@@ -234,5 +282,74 @@ mod tests {
         let mut invalid_hw = hw;
         invalid_hw.cksum ^= 1;
         assert!(!invalid_hw.is_valid());
+    }
+
+    #[test]
+    fn test_sdpcm_maxseq_at_byte_9() {
+        // Construct a frame where byte 8 (flowctl) is 0, but byte 9 (maxseqnr) is 42
+        let payload = b"credit update";
+        let mut frame = pack_control_frame(5, payload);
+        frame[8] = 0x00; // flowctl
+        frame[9] = 42;   // maxseqnr
+
+        let (chan, seq, maxseq, _) = unpack_frame_info(&frame).expect("unpack");
+        assert_eq!(chan, SDPCM_CHANNEL_CONTROL);
+        assert_eq!(seq, 5);
+        assert_eq!(maxseq, 42, "maxseqnr must be read from byte 9, not byte 8");
+    }
+
+    #[test]
+    fn test_sdpcm_credit_calculation() {
+        // Initial state per OpenBSD bwfm_sdio (seq=0xff, max=0) yields 1 credit
+        assert!(tx_has_credits(SDPCM_TX_SEQ_INIT, SDPCM_TX_MAX_INIT));
+        assert_eq!(tx_credits(SDPCM_TX_SEQ_INIT, SDPCM_TX_MAX_INIT), 1);
+
+        // When tx_seq == tx_max, 0 credits
+        assert!(!tx_has_credits(5, 5));
+        assert_eq!(tx_credits(5, 5), 0);
+
+        // Available credit in normal sequence (seq=2, max=6 -> 4 credits)
+        assert!(tx_has_credits(2, 6));
+        assert_eq!(tx_credits(2, 6), 4);
+
+        // Wrap-around modulo 256 (seq=254, max=2 -> 4 credits: 254, 255, 0, 1)
+        assert!(tx_has_credits(254, 2));
+        assert_eq!(tx_credits(254, 2), 4);
+
+        // Negative credit / overrun (seq=6, max=5 -> -1 credit)
+        assert!(!tx_has_credits(6, 5));
+        assert_eq!(tx_credits(6, 5), -1);
+
+        // Half-window boundary (diff >= 128 is treated as negative/exhausted)
+        assert!(!tx_has_credits(0, 128));
+        assert!(tx_has_credits(0, 127));
+    }
+
+    #[test]
+    fn test_bdc_priority_classification() {
+        // ARP packet (not IPv4) -> priority 0
+        let arp_frame = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x08, 0x06,
+        ];
+        assert_eq!(classify_priority(&arp_frame), 0);
+
+        // IPv4 packet with DSCP CS6 (TOS 0xc0 -> bits 7..5 = 6) -> priority 6
+        let mut ip_frame = vec![0u8; 14 + 20];
+        ip_frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        ip_frame[15] = 0xc0; // DSCP CS6
+        assert_eq!(classify_priority(&ip_frame), 6);
+
+        // IPv4 packet with default DSCP (TOS 0x00) -> priority 0
+        ip_frame[15] = 0x00;
+        assert_eq!(classify_priority(&ip_frame), 0);
+
+        // Pack data frame and verify BDC header byte 1 contains classified priority
+        let packed = pack_data_frame(10, 0, &ip_frame);
+        // Byte 12 is BDC byte 0 (flags 0x20)
+        assert_eq!(packed[12], 0x20);
+        // Byte 13 is BDC byte 1 (priority 0)
+        assert_eq!(packed[13], 0x00);
+        // Byte 15 is BDC byte 3 (data_offset 0)
+        assert_eq!(packed[15], 0x00);
     }
 }
