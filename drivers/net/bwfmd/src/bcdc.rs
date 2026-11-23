@@ -32,12 +32,17 @@ pub const BWFM_C_SET_AUTH: u32 = 22;
 pub const BWFM_C_GET_BSSID: u32 = 23;
 pub const BWFM_C_GET_SSID: u32 = 25;
 pub const BWFM_C_SET_SSID: u32 = 26;
+pub const BWFM_C_GET_CHANNEL: u32 = 29;
 pub const BWFM_C_SET_KEY: u32 = 45;
+pub const BWFM_C_GET_PM: u32 = 85;
 pub const BWFM_C_SET_PM: u32 = 86;
 pub const BWFM_C_SET_AP: u32 = 118;
+pub const BWFM_C_GET_RSSI: u32 = 127;
 pub const BWFM_C_GET_WSEC: u32 = 133;
 pub const BWFM_C_SET_WSEC: u32 = 134;
 pub const BWFM_C_GET_BANDLIST: u32 = 140;
+pub const BWFM_C_GET_BAND: u32 = 141;
+pub const BWFM_C_SET_BAND: u32 = 142;
 pub const BWFM_C_SET_WPA_AUTH: u32 = 165;
 pub const BWFM_C_SET_SCAN_CHANNEL_TIME: u32 = 185;
 pub const BWFM_C_SET_SCAN_UNASSOC_TIME: u32 = 187;
@@ -45,6 +50,23 @@ pub const BWFM_C_SET_SCAN_PASSIVE_TIME: u32 = 258;
 pub const BWFM_C_GET_VAR: u32 = 262;
 pub const BWFM_C_SET_VAR: u32 = 263;
 pub const BWFM_C_SET_WSEC_PMK: u32 = 268;
+
+// Power management modes
+pub const BWFM_PM_CAM: u32 = 0; // Constantly Awake Mode (no power save)
+pub const BWFM_PM_PS: u32 = 1;  // Power Save mode
+pub const BWFM_PM_FAST_PS: u32 = 2; // Fast Power Save mode
+
+// Band selection modes (WLC_GET_BAND / WLC_SET_BAND)
+pub const BWFM_BAND_AUTO: u32 = 0; // Dual-band Auto
+pub const BWFM_BAND_5G: u32 = 1;   // 5 GHz only
+pub const BWFM_BAND_2G: u32 = 2;   // 2.4 GHz only
+pub const BWFM_BAND_ALL: u32 = 3;
+
+// Join preference band constants
+pub const BWFM_JOIN_PREF_RSSI: u8 = 1;
+pub const BWFM_JOIN_PREF_WPA: u8 = 2;
+pub const BWFM_JOIN_PREF_BAND: u8 = 3;
+pub const BWFM_JOIN_PREF_RSSI_DELTA: u8 = 4;
 
 // Security and authentication modes
 pub const BWFM_AUTH_OPEN: u32 = 0;
@@ -72,19 +94,70 @@ pub const BWFM_DLOAD_MAX_LEN: usize = 1400;
 // Event codes ported from OpenBSD sys/dev/ic/bwfmreg.h enum bwfm_fweh_event_code
 pub const BWFM_E_SET_SSID: u32 = 0;
 pub const BWFM_E_JOIN: u32 = 1;
+pub const BWFM_E_START: u32 = 2;
 pub const BWFM_E_AUTH: u32 = 3;
 pub const BWFM_E_AUTH_IND: u32 = 4;
 pub const BWFM_E_DEAUTH: u32 = 5;
 pub const BWFM_E_DEAUTH_IND: u32 = 6;
 pub const BWFM_E_ASSOC: u32 = 7;
 pub const BWFM_E_ASSOC_IND: u32 = 8;
+pub const BWFM_E_REASSOC: u32 = 9;
+pub const BWFM_E_REASSOC_IND: u32 = 10;
 pub const BWFM_E_DISASSOC: u32 = 11;
 pub const BWFM_E_DISASSOC_IND: u32 = 12;
 pub const BWFM_E_LINK: u32 = 16;
+pub const BWFM_E_MIC_ERROR: u32 = 17;
+pub const BWFM_E_ROAM: u32 = 19;
+pub const BWFM_E_TXFAIL: u32 = 20;
+pub const BWFM_E_PMKID_CACHE: u32 = 21;
 pub const BWFM_E_EAPOL_MSG: u32 = 25;
+pub const BWFM_E_SCAN_COMPLETE: u32 = 26;
+pub const BWFM_E_BCNLOST_MSG: u32 = 31;
+pub const BWFM_E_RADIO: u32 = 40;
+pub const BWFM_E_PSM_WATCHDOG: u32 = 41;
+pub const BWFM_E_ICV_ERROR: u32 = 49;
+pub const BWFM_E_UNICAST_DECODE_ERROR: u32 = 50;
+pub const BWFM_E_MULTICAST_DECODE_ERROR: u32 = 51;
 pub const BWFM_E_IF: u32 = 54;
+pub const BWFM_E_RSSI: u32 = 56;
 pub const BWFM_E_ESCAN_RESULT: u32 = 69;
 pub const BWFM_E_LAST: u32 = 139;
+
+/// Return human-readable name for an 802.11 firmware event code.
+pub fn event_name(event: u32) -> &'static str {
+    match event {
+        BWFM_E_SET_SSID => "SET_SSID",
+        BWFM_E_JOIN => "JOIN",
+        BWFM_E_START => "START",
+        BWFM_E_AUTH => "AUTH",
+        BWFM_E_AUTH_IND => "AUTH_IND",
+        BWFM_E_DEAUTH => "DEAUTH",
+        BWFM_E_DEAUTH_IND => "DEAUTH_IND",
+        BWFM_E_ASSOC => "ASSOC",
+        BWFM_E_ASSOC_IND => "ASSOC_IND",
+        BWFM_E_REASSOC => "REASSOC",
+        BWFM_E_REASSOC_IND => "REASSOC_IND",
+        BWFM_E_DISASSOC => "DISASSOC",
+        BWFM_E_DISASSOC_IND => "DISASSOC_IND",
+        BWFM_E_LINK => "LINK",
+        BWFM_E_MIC_ERROR => "MIC_ERROR",
+        BWFM_E_ROAM => "ROAM",
+        BWFM_E_TXFAIL => "TXFAIL",
+        BWFM_E_PMKID_CACHE => "PMKID_CACHE",
+        BWFM_E_EAPOL_MSG => "EAPOL_MSG",
+        BWFM_E_SCAN_COMPLETE => "SCAN_COMPLETE",
+        BWFM_E_BCNLOST_MSG => "BCNLOST_MSG",
+        BWFM_E_RADIO => "RADIO",
+        BWFM_E_PSM_WATCHDOG => "PSM_WATCHDOG",
+        BWFM_E_ICV_ERROR => "ICV_ERROR",
+        BWFM_E_UNICAST_DECODE_ERROR => "UNICAST_DECODE_ERROR",
+        BWFM_E_MULTICAST_DECODE_ERROR => "MULTICAST_DECODE_ERROR",
+        BWFM_E_IF => "IF",
+        BWFM_E_RSSI => "RSSI",
+        BWFM_E_ESCAN_RESULT => "ESCAN_RESULT",
+        _ => "OTHER",
+    }
+}
 
 pub const BWFM_EVENT_MASK_LEN: usize = (BWFM_E_LAST as usize + 7) / 8; // 18 bytes
 
@@ -195,6 +268,32 @@ pub fn create_dcmd_get(cmd: u32, reqid: u16, out_len: usize) -> Vec<u8> {
     buf
 }
 
+/// Create a BCDC DCMD message buffer for a GET command with an SCB (MAC address) parameter,
+/// such as BWFM_C_GET_RSSI.
+/// The input payload consists of struct bwfm_scb_val:
+///   val: i32 (0 on input, populated with RSSI in dBm on output)
+///   ea: [u8; 6] (MAC address / BSSID)
+///   pad: [u8; 2] (alignment to 12 bytes)
+pub fn create_scb_dcmd_get(cmd: u32, reqid: u16, bssid: [u8; 6]) -> Vec<u8> {
+    create_scb_dcmd_get_len(cmd, reqid, bssid, 12)
+}
+
+/// Create a BCDC DCMD message buffer for a GET command with an SCB parameter of arbitrary length.
+pub fn create_scb_dcmd_get_len(cmd: u32, reqid: u16, bssid: [u8; 6], len: usize) -> Vec<u8> {
+    let mut payload = vec![0u8; len];
+    if payload.len() >= 10 {
+        payload[4..10].copy_from_slice(&bssid);
+    }
+    let hdr = BcdcDcmdHeader::new_get(cmd, reqid, 0, len as u32);
+    let mut buf = Vec::with_capacity(16 + len);
+    buf.extend_from_slice(&hdr.cmd.to_ne_bytes());
+    buf.extend_from_slice(&hdr.len.to_ne_bytes());
+    buf.extend_from_slice(&hdr.flags.to_ne_bytes());
+    buf.extend_from_slice(&hdr.status.to_ne_bytes());
+    buf.extend_from_slice(&payload);
+    buf
+}
+
 /// Create a BCDC DCMD message buffer for an arbitrary DCMD SET command (ioctl).
 pub fn create_dcmd_set(cmd: u32, reqid: u16, data: &[u8]) -> Vec<u8> {
     let hdr = BcdcDcmdHeader::new_set(cmd, reqid, 0, data.len() as u32);
@@ -222,11 +321,16 @@ pub fn dcmd_name(cmd: u32) -> &'static str {
         BWFM_C_GET_BSSID => "BWFM_C_GET_BSSID",
         BWFM_C_GET_SSID => "BWFM_C_GET_SSID",
         BWFM_C_SET_SSID => "BWFM_C_SET_SSID",
+        BWFM_C_GET_CHANNEL => "BWFM_C_GET_CHANNEL",
+        BWFM_C_GET_PM => "BWFM_C_GET_PM",
         BWFM_C_SET_PM => "BWFM_C_SET_PM",
         BWFM_C_SET_AP => "BWFM_C_SET_AP",
+        BWFM_C_GET_RSSI => "BWFM_C_GET_RSSI",
         BWFM_C_GET_WSEC => "BWFM_C_GET_WSEC",
         BWFM_C_SET_WSEC => "BWFM_C_SET_WSEC",
         BWFM_C_GET_BANDLIST => "BWFM_C_GET_BANDLIST",
+        BWFM_C_GET_BAND => "BWFM_C_GET_BAND",
+        BWFM_C_SET_BAND => "BWFM_C_SET_BAND",
         BWFM_C_SET_WPA_AUTH => "BWFM_C_SET_WPA_AUTH",
         BWFM_C_SET_SCAN_CHANNEL_TIME => "BWFM_C_SET_SCAN_CHANNEL_TIME",
         BWFM_C_SET_SCAN_UNASSOC_TIME => "BWFM_C_SET_SCAN_UNASSOC_TIME",
@@ -689,6 +793,14 @@ impl BwfmAssocParams {
         }
     }
 
+    pub fn new_bssid(bssid: [u8; 6]) -> Self {
+        Self {
+            bssid,
+            pad: 0,
+            chanspec_num: 0,
+        }
+    }
+
     pub fn to_bytes(&self) -> [u8; 12] {
         let mut buf = [0u8; 12];
         unsafe {
@@ -720,6 +832,14 @@ impl BwfmJoinParams {
         })
     }
 
+    pub fn with_bssid(ssid: &str, bssid: [u8; 6]) -> Result<Self, &'static str> {
+        let ssid_struct = BwfmSsid::new(ssid)?;
+        Ok(Self {
+            ssid: ssid_struct,
+            assoc: BwfmAssocParams::new_bssid(bssid),
+        })
+    }
+
     pub fn to_bytes(&self) -> [u8; 48] {
         let mut buf = [0u8; 48];
         unsafe {
@@ -731,6 +851,49 @@ impl BwfmJoinParams {
         }
         buf
     }
+}
+
+/// Create serialized join parameters buffer with SSID, optional BSSID, and optional chanspec.
+/// If chanspec is specified, chanspec_num = 1 and the 16-bit chanspec is appended to the assoc params.
+pub fn create_join_buf(ssid: &str, bssid: Option<[u8; 6]>, chanspec: Option<u16>) -> Result<Vec<u8>, &'static str> {
+    let ssid_struct = BwfmSsid::new(ssid)?;
+    let mut buf = Vec::with_capacity(52);
+    buf.extend_from_slice(&ssid_struct.to_bytes()); // 36 bytes
+
+    let target_bssid = bssid.unwrap_or([0xff; 6]);
+    buf.extend_from_slice(&target_bssid); // 6 bytes
+    buf.extend_from_slice(&0u16.to_le_bytes()); // 2 bytes pad
+
+    if let Some(cs) = chanspec {
+        buf.extend_from_slice(&1u32.to_le_bytes()); // chanspec_num = 1 (4 bytes)
+        buf.extend_from_slice(&cs.to_le_bytes());   // chanspec_list[0] (2 bytes)
+        buf.extend_from_slice(&0u16.to_le_bytes()); // pad to 4 bytes (2 bytes)
+    } else {
+        buf.extend_from_slice(&0u32.to_le_bytes()); // chanspec_num = 0 (4 bytes)
+    }
+    Ok(buf)
+}
+
+/// Create a BCDC DCMD set message buffer for BWFM_C_SET_SSID (26) with optional BSSID and chanspec.
+pub fn create_join_dcmd(reqid: u16, ssid: &str, bssid: Option<[u8; 6]>, chanspec: Option<u16>) -> Result<Vec<u8>, &'static str> {
+    let join_buf = create_join_buf(ssid, bssid, chanspec)?;
+    Ok(create_dcmd_set(BWFM_C_SET_SSID, reqid, &join_buf))
+}
+
+/// Create an 8-byte join_pref buffer prioritizing a specific band (e.g. BWFM_BAND_2G).
+pub fn create_join_pref_band(band: u8) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    // Entry 0: Prefer specified band
+    buf[0] = BWFM_JOIN_PREF_BAND;
+    buf[1] = 2; // len
+    buf[2] = 0; // rssi_gain
+    buf[3] = band;
+    // Entry 1: RSSI fallback
+    buf[4] = BWFM_JOIN_PREF_RSSI;
+    buf[5] = 2; // len
+    buf[6] = 0; // rssi_gain
+    buf[7] = 0; // band auto
+    buf
 }
 
 /// Broadcom 12-byte regulatory country code structure.
@@ -803,6 +966,15 @@ pub fn parse_wifi_config(content: &str) -> Result<(String, String), &'static str
     }
 }
 
+/// d11ac chanspec for a plain 20 MHz channel: 2.4 GHz = 0x1000 | ch (ch 6 -> 0x1006),
+/// 5 GHz = 0xc000 | 0x1000 | ch (ch 48 -> 0xd030). The scan reports the BSS's operating
+/// chanspec (e.g. 0x1904 = 40 MHz, upper side band), which the firmware does not accept
+/// as a join channel hint, so joins are restricted to the 20 MHz control channel instead.
+pub fn chanspec_20mhz(channel: u8) -> u16 {
+    let band: u16 = if channel <= 14 { 0x0000 } else { 0xc000 };
+    band | 0x1000 | channel as u16
+}
+
 /// Convert Broadcom chanspec to primary 20 MHz channel number.
 /// Ported from OpenBSD bwfm_spec2chan / bwfm_spec2chan_d11ac / bwfm_spec2chan_d11n.
 pub fn chanspec_to_channel(chanspec: u16) -> u8 {
@@ -846,6 +1018,7 @@ pub fn chanspec_to_channel(chanspec: u16) -> u8 {
 /// Parsed BCM Event Header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BwfmEventHeader {
+    pub flags: u16,
     pub event_type: u32,
     pub status: u32,
     pub reason: u32,
@@ -874,6 +1047,7 @@ pub fn parse_event_payload(payload: &[u8]) -> Result<(BwfmEventHeader, &[u8]), &
     }
 
     // ev_data[24..72] is struct bwfm_event_msg (network byte order / big-endian)
+    let flags = u16::from_be_bytes(ev_data[26..28].try_into().unwrap());
     let event_type = u32::from_be_bytes(ev_data[28..32].try_into().unwrap());
     let status = u32::from_be_bytes(ev_data[32..36].try_into().unwrap());
     let reason = u32::from_be_bytes(ev_data[36..40].try_into().unwrap());
@@ -883,6 +1057,7 @@ pub fn parse_event_payload(payload: &[u8]) -> Result<(BwfmEventHeader, &[u8]), &
     addr.copy_from_slice(&ev_data[48..54]);
 
     let hdr = BwfmEventHeader {
+        flags,
         event_type,
         status,
         reason,
@@ -895,10 +1070,21 @@ pub fn parse_event_payload(payload: &[u8]) -> Result<(BwfmEventHeader, &[u8]), &
     Ok((hdr, event_body))
 }
 
-/// Parse escan results from an event body.
-/// Returns a list of decoded channel numbers (one per BSS record).
-/// NOTE: To comply with privacy rules, this NEVER extracts or logs SSID, BSSID, or keys.
-pub fn parse_escan_channels(body: &[u8]) -> Result<Vec<u8>, &'static str> {
+/// Discovered BSS candidate information from an escan batch.
+/// NOTE: SSID and BSSID are stored strictly for internal candidate matching and association,
+/// and must NEVER be logged or leaked to obey privacy constraints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BssCandidate {
+    pub ssid: String,
+    pub bssid: [u8; 6],
+    pub channel: u8,
+    pub chanspec: u16,
+    pub rssi: i16,
+    pub capability: u16,
+}
+
+/// Parse escan candidate BSS records from an event body.
+pub fn parse_escan_candidates(body: &[u8]) -> Result<Vec<BssCandidate>, &'static str> {
     if body.len() < 12 {
         return Err("body too short for bwfm_escan_results header");
     }
@@ -908,7 +1094,7 @@ pub fn parse_escan_channels(body: &[u8]) -> Result<Vec<u8>, &'static str> {
     let _sync_id = u16::from_le_bytes(body[8..10].try_into().unwrap());
     let bss_count = u16::from_le_bytes(body[10..12].try_into().unwrap()) as usize;
 
-    let mut channels = Vec::with_capacity(bss_count);
+    let mut candidates = Vec::with_capacity(bss_count);
     let mut offset = 12;
 
     while offset + 74 <= body.len() {
@@ -916,15 +1102,149 @@ pub fn parse_escan_channels(body: &[u8]) -> Result<Vec<u8>, &'static str> {
         if bss_len < 74 || offset + bss_len > body.len() {
             break;
         }
+
+        let mut bssid = [0u8; 6];
+        bssid.copy_from_slice(&body[offset + 8..offset + 14]);
+
+        let capability = u16::from_le_bytes(body[offset + 16..offset + 18].try_into().unwrap());
+
+        let ssid_len = body[offset + 18] as usize;
+        let ssid = if ssid_len <= 32 && offset + 19 + ssid_len <= body.len() {
+            String::from_utf8_lossy(&body[offset + 19..offset + 19 + ssid_len]).into_owned()
+        } else {
+            String::new()
+        };
+
         let chanspec = u16::from_le_bytes(body[offset + 72..offset + 74].try_into().unwrap());
-        let chan = chanspec_to_channel(chanspec);
-        if chan > 0 {
-            channels.push(chan);
+        let channel = chanspec_to_channel(chanspec);
+
+        let rssi = if offset + 80 <= body.len() {
+            i16::from_le_bytes(body[offset + 78..offset + 80].try_into().unwrap())
+        } else {
+            0
+        };
+
+        if channel > 0 {
+            candidates.push(BssCandidate {
+                ssid,
+                bssid,
+                channel,
+                chanspec,
+                rssi,
+                capability,
+            });
         }
         offset += bss_len;
     }
 
-    Ok(channels)
+    Ok(candidates)
+}
+
+/// Parse escan results from an event body.
+/// Returns a list of decoded channel numbers (one per BSS record).
+/// NOTE: To comply with privacy rules, this NEVER extracts or logs SSID, BSSID, or keys.
+pub fn parse_escan_channels(body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let candidates = parse_escan_candidates(body)?;
+    Ok(candidates.into_iter().map(|c| c.channel).collect())
+}
+
+/// Broadcom FullMAC hardware and firmware performance/error statistics counters
+/// retrieved via the "counters" iovar (wl_cnt_t / wl_cnt_ver_11_t).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FirmwareCounters {
+    pub version: u16,
+    pub length: u16,
+    pub txframe: u32,
+    pub txbyte: u32,
+    pub txretrans: u32,
+    pub txerror: u32,
+    pub txctl: u32,
+    pub rxframe: u32,
+    pub rxbyte: u32,
+    pub rxerror: u32,
+    pub rxctl: u32,
+    pub rxnobuf: u32,
+    pub rxoflo: u32,
+    pub rxbadfcs: u32,
+    pub rxcrsglitch: u32,
+    pub rxstrt: u32,
+    pub rxucast: u32,
+    pub rxbcast: u32,
+    pub rxmulti: u32,
+    pub rxbeacon: u32,
+}
+
+impl FirmwareCounters {
+    pub fn parse(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 4 {
+            return None;
+        }
+        let version = u16::from_le_bytes([buf[0], buf[1]]);
+        let length = u16::from_le_bytes([buf[2], buf[3]]);
+
+        let read_u32 = |offset: usize| -> u32 {
+            if offset + 4 <= buf.len() {
+                u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+            } else {
+                0
+            }
+        };
+
+        // Offsets in wl_cnt_t / wl_cnt_ver_11_t:
+        // tx counters starting at offset 4:
+        let txframe = read_u32(4);
+        let txbyte = read_u32(8);
+        let txretrans = read_u32(12);
+        let txerror = read_u32(16);
+        let txctl = read_u32(20);
+
+        // rx counters starting at offset 64:
+        let rxframe = read_u32(64);
+        let rxbyte = read_u32(68);
+        let rxerror = read_u32(72);
+        let rxctl = read_u32(76);
+        let rxnobuf = read_u32(80);
+        let rxoflo = read_u32(128);
+
+        // MAC / PHY error and frame counters (from txallfrm offset 196 in wl_cnt_t):
+        // Word 19 (offset 196 + 19*4 = 272): rxbadfcs
+        // Word 21 (offset 196 + 21*4 = 280): rxcrsglitch
+        // Word 22 (offset 196 + 22*4 = 284): rxstrt
+        // Word 23 (offset 196 + 23*4 = 288): rxdfrmucastmbss (rxucast data)
+        // Word 29 (offset 196 + 29*4 = 312): rxdfrmmcast (rxbcast/multicast data)
+        // Word 30 (offset 196 + 30*4 = 316): rxmfrmmcast (multicast mgmt)
+        // Word 32 (offset 196 + 32*4 = 324): rxbeaconmbss (beacons received)
+        let rxbadfcs = read_u32(272);
+        let rxcrsglitch = read_u32(280);
+        let rxstrt = read_u32(284);
+        let rxucast = read_u32(288);
+        let rxbcast = read_u32(312);
+        let rxmulti = read_u32(312) + read_u32(316);
+        let rxbeacon = read_u32(324);
+
+        Some(Self {
+            version,
+            length,
+            txframe,
+            txbyte,
+            txretrans,
+            txerror,
+            txctl,
+            rxframe,
+            rxbyte,
+            rxerror,
+            rxctl,
+            rxnobuf,
+            rxoflo,
+            rxbadfcs,
+            rxcrsglitch,
+            rxstrt,
+            rxucast,
+            rxbcast,
+            rxmulti,
+            rxbeacon,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1177,5 +1497,148 @@ psk = "SuperSecretPassword"
         assert_eq!(u32::from_le(gkey.algo), BWFM_CRYPTO_ALGO_AES_CCM);
         assert_eq!(u32::from_le(gkey.flags), BWFM_WSEC_PRIMARY_KEY);
         assert_eq!(gkey.ea, [0u8; 6]);
+    }
+
+    #[test]
+    fn test_event_name_and_pm_modes() {
+        assert_eq!(event_name(BWFM_E_SET_SSID), "SET_SSID");
+        assert_eq!(event_name(BWFM_E_LINK), "LINK");
+        assert_eq!(event_name(BWFM_E_DEAUTH), "DEAUTH");
+        assert_eq!(event_name(BWFM_E_DEAUTH_IND), "DEAUTH_IND");
+        assert_eq!(event_name(BWFM_E_DISASSOC), "DISASSOC");
+        assert_eq!(event_name(BWFM_E_DISASSOC_IND), "DISASSOC_IND");
+        assert_eq!(event_name(BWFM_E_BCNLOST_MSG), "BCNLOST_MSG");
+        assert_eq!(event_name(BWFM_E_PSM_WATCHDOG), "PSM_WATCHDOG");
+        assert_eq!(event_name(999), "OTHER");
+
+        assert_eq!(BWFM_PM_CAM, 0);
+        assert_eq!(BWFM_PM_PS, 1);
+        assert_eq!(BWFM_PM_FAST_PS, 2);
+        assert_eq!(dcmd_name(BWFM_C_GET_PM), "BWFM_C_GET_PM");
+        assert_eq!(dcmd_name(BWFM_C_SET_PM), "BWFM_C_SET_PM");
+        assert_eq!(dcmd_name(BWFM_C_GET_CHANNEL), "BWFM_C_GET_CHANNEL");
+        assert_eq!(dcmd_name(BWFM_C_GET_RSSI), "BWFM_C_GET_RSSI");
+    }
+
+    #[test]
+    fn test_firmware_counters_parsing() {
+        let mut buf = vec![0u8; 400];
+        // version 11, length 400
+        buf[0..2].copy_from_slice(&11u16.to_le_bytes());
+        buf[2..4].copy_from_slice(&400u16.to_le_bytes());
+
+        // txframe = 100, txbyte = 15000, txerror = 2
+        buf[4..8].copy_from_slice(&100u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&15000u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+
+        // rxframe = 250, rxerror = 5, rxoflo = 1
+        buf[64..68].copy_from_slice(&250u32.to_le_bytes());
+        buf[72..76].copy_from_slice(&5u32.to_le_bytes());
+        buf[128..132].copy_from_slice(&1u32.to_le_bytes());
+
+        // rxbadfcs = 3, rxcrsglitch = 12, rxstrt = 300, rxucast = 450
+        buf[272..276].copy_from_slice(&3u32.to_le_bytes());
+        buf[280..284].copy_from_slice(&12u32.to_le_bytes());
+        buf[284..288].copy_from_slice(&300u32.to_le_bytes());
+        buf[288..292].copy_from_slice(&450u32.to_le_bytes());
+
+        // rxbcast = 40 (rxdfrmmcast at 312), rxmulti = 40 + 15 (rxmfrmmcast at 316 = 15), rxbeacon = 800 (at 324)
+        buf[312..316].copy_from_slice(&40u32.to_le_bytes());
+        buf[316..320].copy_from_slice(&15u32.to_le_bytes());
+        buf[324..328].copy_from_slice(&800u32.to_le_bytes());
+
+        let cnt = FirmwareCounters::parse(&buf).expect("parse counters");
+        assert_eq!(cnt.version, 11);
+        assert_eq!(cnt.length, 400);
+        assert_eq!(cnt.txframe, 100);
+        assert_eq!(cnt.txbyte, 15000);
+        assert_eq!(cnt.txerror, 2);
+        assert_eq!(cnt.rxframe, 250);
+        assert_eq!(cnt.rxerror, 5);
+        assert_eq!(cnt.rxoflo, 1);
+        assert_eq!(cnt.rxbadfcs, 3);
+        assert_eq!(cnt.rxcrsglitch, 12);
+        assert_eq!(cnt.rxstrt, 300);
+        assert_eq!(cnt.rxucast, 450);
+        assert_eq!(cnt.rxbcast, 40);
+        assert_eq!(cnt.rxmulti, 55);
+        assert_eq!(cnt.rxbeacon, 800);
+    }
+
+    #[test]
+    fn test_parse_escan_candidates_and_scb_dcmd() {
+        let mut bss = vec![0u8; 80];
+        // length = 80
+        bss[4..8].copy_from_slice(&80u32.to_le_bytes());
+        // bssid = 00:11:22:33:44:55
+        bss[8..14].copy_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        // capability = 0x0431
+        bss[16..18].copy_from_slice(&0x0431u16.to_le_bytes());
+        // ssid_len = 8, ssid = "TestNet8"
+        bss[18] = 8;
+        bss[19..27].copy_from_slice(b"TestNet8");
+        // chanspec = 11
+        bss[72..74].copy_from_slice(&11u16.to_le_bytes());
+        // rssi = -42 dBm (i16)
+        bss[78..80].copy_from_slice(&(-42i16).to_le_bytes());
+
+        let mut body = vec![0u8; 12];
+        body[0..4].copy_from_slice(&92u32.to_le_bytes());
+        body[4..8].copy_from_slice(&1u32.to_le_bytes());
+        body[8..10].copy_from_slice(&0x1234u16.to_le_bytes());
+        body[10..12].copy_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&bss);
+
+        let cands = parse_escan_candidates(&body).expect("parse candidates");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].ssid, "TestNet8");
+        assert_eq!(cands[0].bssid, [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(cands[0].channel, 11);
+        assert_eq!(cands[0].chanspec, 11);
+        assert_eq!(cands[0].rssi, -42);
+        assert_eq!(cands[0].capability, 0x0431);
+
+        // Test create_scb_dcmd_get (16-byte BCDC header + 12-byte scb_val)
+        let scb_req = create_scb_dcmd_get(BWFM_C_GET_RSSI, 302, [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(scb_req.len(), 28);
+        assert_eq!(&scb_req[20..26], &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    }
+
+    #[test]
+    fn test_chanspec_20mhz() {
+        assert_eq!(chanspec_20mhz(6), 0x1006);
+        assert_eq!(chanspec_20mhz(11), 0x100b);
+        assert_eq!(chanspec_20mhz(48), 0xd030);
+        assert_eq!(chanspec_to_channel(chanspec_20mhz(6)), 6);
+        assert_eq!(chanspec_to_channel(chanspec_20mhz(48)), 48);
+    }
+
+    #[test]
+    fn test_join_params_and_band_locking() {
+        // Test create_join_buf with wildcard
+        let j_wild = create_join_buf("TestSsid", None, None).expect("join wild");
+        assert_eq!(j_wild.len(), 48); // 36 SSID + 12 assoc
+
+        // Test create_join_buf with specific BSSID and chanspec
+        let bssid = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+        let j_spec = create_join_buf("TestSsid", Some(bssid), Some(0x1006)).expect("join spec");
+        assert_eq!(j_spec.len(), 52); // 36 SSID + 16 assoc (with chanspec_num=1)
+        assert_eq!(&j_spec[36..42], &bssid);
+        let cs_num = u32::from_le_bytes(j_spec[44..48].try_into().unwrap());
+        assert_eq!(cs_num, 1);
+        let cs_val = u16::from_le_bytes(j_spec[48..50].try_into().unwrap());
+        assert_eq!(cs_val, 0x1006);
+
+        // Test create_join_pref_band
+        let pref_2g = create_join_pref_band(BWFM_BAND_2G as u8);
+        assert_eq!(pref_2g.len(), 8);
+        assert_eq!(pref_2g[0], BWFM_JOIN_PREF_BAND);
+        assert_eq!(pref_2g[3], BWFM_BAND_2G as u8);
+        assert_eq!(pref_2g[4], BWFM_JOIN_PREF_RSSI);
+
+        // Test band command names
+        assert_eq!(dcmd_name(BWFM_C_GET_BAND), "BWFM_C_GET_BAND");
+        assert_eq!(dcmd_name(BWFM_C_SET_BAND), "BWFM_C_SET_BAND");
     }
 }

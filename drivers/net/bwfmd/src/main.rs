@@ -48,6 +48,35 @@ mod eapol;
 mod nvram;
 mod sdpcm;
 
+/// Optimization switch 1: Tick interval (true = 1 ms, false = 5 ms).
+pub const OPT_TICK_1MS: bool = true;
+
+/// Optimization switch 2: Multi-frame drain loop in poll_hw (up to 32 frames per poll).
+pub const OPT_MULTI_FRAME_DRAIN: bool = true;
+
+/// Optimization switch 3: Nextlen prefetch buffer sizing (suspect 2; false = fixed 2048-byte buffer).
+pub const OPT_NEXTLEN_PREFETCH: bool = false;
+
+/// Optimization switch 4: Busy-poll window skipping INTSTATUS check (suspect 1; false = always check INTSTATUS).
+pub const OPT_BUSY_POLL_SKIP_INTSTATUS: bool = true;
+
+/// Debug switch: Force association to a specific channel (e.g. Some(6) or Some(11)).
+/// None = auto-select candidate BSS with strongest RSSI. Can also be overridden by BWFM_FORCE_CHANNEL env var.
+pub const OPT_FORCE_CHANNEL: Option<u8> = None;
+
+/// Optimization switch 6: Set PM=0 (CAM, constantly awake) after association & handshake,
+/// and disable firmware offloading (arp_ol, arpoe, ndoe, toe) and MPC.
+pub const OPT_FORCE_PM_CAM: bool = true;
+
+/// Optimization switch 7: Disable 802.11v WNM and BSS transition management (wnm=0, wnm_bsstrans_resp=0, bsstrans=0).
+pub const OPT_DISABLE_WNM: bool = true;
+
+/// Optimization switch 8: Band locking (lock to 2.4 GHz via WLC_SET_BAND when joining a 2.4 GHz candidate).
+pub const OPT_BAND_LOCK_2G: bool = true;
+
+/// Optimization switch 9: Restrict association params to selected candidate BSSID and chanspec.
+pub const OPT_RESTRICT_BSSID_CHANSPEC: bool = true;
+
 use chip::{
     Backplane, BWFM_AGENT_CORE_CHIPCOMMON, BWFM_AGENT_CORE_SDIO_DEV,
     BWFM_SDPCMD_HOSTINTMASK, BWFM_SDPCMD_INTSTATUS, BWFM_SDPCMD_TOHOSTMAILBOXDATA,
@@ -93,6 +122,79 @@ fn poll_sdio_intstatus(
 }
 
 /// Send a BCDC control command over SDPCM on Function 2 and return the response payload.
+/// Re-run an all-channel escan (used between join attempts) and return the BSS candidates.
+fn rescan_candidates(
+    bp: &mut Backplane,
+    sdhci: &mut Sdhci,
+    cc_base: u32,
+    tx_seq: &mut u8,
+    tx_max: &mut u8,
+    reqid: &mut u16,
+    scan_ver: u32,
+    scan_type: u8,
+) -> Vec<bcdc::BssCandidate> {
+    let mut out: Vec<bcdc::BssCandidate> = Vec::new();
+    let bytes: Vec<u8> = if scan_ver == 2 {
+        bcdc::BwfmEscanParamsV2::new_all_channel(0x1235, scan_type).to_bytes().to_vec()
+    } else {
+        bcdc::BwfmEscanParamsV0::new_all_channel(0x1235, scan_type).to_bytes().to_vec()
+    };
+    let req = bcdc::create_iovar_set("escan", *reqid, &bytes);
+    *reqid = reqid.wrapping_add(1);
+    let mut events: Vec<Vec<u8>> = Vec::new();
+    if bcdc_transceive(sdhci, cc_base, tx_seq, tx_max, &req, Some(&mut events)).is_err() {
+        log::warn!("bwfmd: rescan: escan request failed");
+        return out;
+    }
+    let mut rx_buf = vec![0u8; 2048];
+    let start = Instant::now();
+    let mut done = false;
+    let handle = |payload: &[u8], out: &mut Vec<bcdc::BssCandidate>| -> bool {
+        if let Ok((hdr, body)) = bcdc::parse_event_payload(payload) {
+            if hdr.event_type == bcdc::BWFM_E_ESCAN_RESULT {
+                if hdr.status == bcdc::BWFM_E_STATUS_PARTIAL || hdr.status == bcdc::BWFM_E_STATUS_SUCCESS {
+                    if let Ok(c) = bcdc::parse_escan_candidates(body) {
+                        out.extend(c);
+                    }
+                }
+                return hdr.status != bcdc::BWFM_E_STATUS_PARTIAL;
+            }
+        }
+        false
+    };
+    for ev in events {
+        if handle(&ev, &mut out) {
+            done = true;
+            break;
+        }
+    }
+    while !done && start.elapsed() < Duration::from_secs(8) {
+        let (_st, has_frame) = if let Some(dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
+            poll_sdio_intstatus(bp, sdhci, dev.base)
+        } else {
+            (0, true)
+        };
+        if has_frame {
+            while sdhci.cmd53_read(2, cc_base, false, &mut rx_buf).is_ok() {
+                match sdpcm::unpack_frame_info(&rx_buf) {
+                    Ok((chan, _seq, maxseq, payload)) => {
+                        *tx_max = maxseq;
+                        if chan == sdpcm::SDPCM_CHANNEL_EVENT && handle(&payload, &mut out) {
+                            done = true;
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    log::info!("bwfmd: rescan: {} BSS result(s)", out.len());
+    out
+}
+
 fn bcdc_transceive(
     sdhci: &mut Sdhci,
     cc_base: u32,
@@ -180,35 +282,182 @@ struct BwfmdAdapter {
     wpa_authenticated: bool,
     #[allow(dead_code)]
     associated_channel: u8,
+    ap_bssid: [u8; 6],
     tx_seq: u8,
     tx_max: u8,
     rx_queue: VecDeque<Vec<u8>>,
     supplicant: Option<eapol::Wpa2Supplicant>,
 
     // Traffic statistics (per-ethertype TX and RX, dropped by credits)
+    tx_bytes: u64,
     tx_ipv4: u64,
     tx_arp: u64,
     tx_eapol: u64,
     tx_other: u64,
     tx_dropped_credits: u64,
 
+    rx_bytes: u64,
     rx_ipv4: u64,
     rx_arp: u64,
     rx_eapol: u64,
     rx_other: u64,
 
     last_stats_log: Instant,
+    /// Instant of the last received or transmitted data frame; used to gate the busy-poll window.
+    last_rx_active: Instant,
+    /// Instant of the last received frame; used by the stall watchdog.
+    last_rx_frame: Instant,
+    /// Whether the stall watchdog has logged for the current stall event.
+    watchdog_stall_logged: bool,
+    /// Number of data frames received across poll_hw calls; logged in stats.
+    poll_frames: u64,
 }
 
 impl BwfmdAdapter {
     pub fn poll_hw(&mut self) {
-        let (_intstat, has_frame) = poll_sdio_intstatus(&mut self.bp, &mut self.sdhci, self.sdio_dev_base);
+        // Stall watchdog: If link is up and no RX frame has arrived for 3 s,
+        // log INTSTATUS, CCCR F2 ready/enable, credit/seq, rx_queue, tx_dropped,
+        // and attempt recovery (ack INTSTATUS, verify F2 enable, trial read).
+        let link_up = self.associated && self.wpa_authenticated;
+        if link_up && self.last_rx_frame.elapsed() >= Duration::from_secs(3) {
+            if !self.watchdog_stall_logged {
+                let (intstat, _hf) = poll_sdio_intstatus(&mut self.bp, &mut self.sdhci, self.sdio_dev_base);
+                let io_enable = self.sdhci.cmd52_read(0, 0x02).unwrap_or(0xff);
+                let io_ready = self.sdhci.cmd52_read(0, 0x03).unwrap_or(0xff);
+                let credits = sdpcm::tx_credits(self.tx_seq, self.tx_max);
+
+                // Query firmware PM mode during stall
+                let pm_req = bcdc::create_dcmd_get(bcdc::BWFM_C_GET_PM, 201, 4);
+                let pm_val = if let Ok(data) = bcdc_transceive(&mut self.sdhci, self.cc_base, &mut self.tx_seq, &mut self.tx_max, &pm_req, None) {
+                    if data.len() >= 4 { u32::from_le_bytes(data[..4].try_into().unwrap()) } else { 0xffffffff }
+                } else {
+                    0xffffffff
+                };
+
+                log::warn!(
+                    "bwfmd: [WATCHDOG] RX stall detected (3s without RX): INTSTATUS={:#010x}, CCCR IOE={:#04x}, CCCR IOR={:#04x}, PM={}, credits={}, seq={}, max_seq={}, rx_queue_len={}, tx_dropped_credits={}",
+                    intstat,
+                    io_enable,
+                    io_ready,
+                    pm_val,
+                    credits,
+                    self.tx_seq,
+                    self.tx_max,
+                    self.rx_queue.len(),
+                    self.tx_dropped_credits
+                );
+                self.watchdog_stall_logged = true;
+                self.query_firmware_diagnostics("WATCHDOG");
+
+                // Recovery action 1: poll_sdio_intstatus already read & acknowledged active interrupt bits.
+                // Recovery action 2: Ensure CCCR Function 2 is enabled.
+                if (io_enable & 0x04) == 0 {
+                    log::info!("bwfmd: [WATCHDOG] re-enabling CCCR F2 (IOE was {:#04x})", io_enable);
+                    let _ = self.sdhci.cmd52_write(0, 0x02, io_enable | 0x04);
+                }
+                // Recovery action 3: Re-assert PM=0 (CAM) if firmware entered power-save
+                if pm_val != 0 && pm_val != 0xffffffff {
+                    log::info!("bwfmd: [WATCHDOG] re-asserting PM=0 (was {pm_val})");
+                    let pm_set = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_PM, 202, bcdc::BWFM_PM_CAM);
+                    let _ = bcdc_transceive(&mut self.sdhci, self.cc_base, &mut self.tx_seq, &mut self.tx_max, &pm_set, None);
+                }
+                // Recovery action 4: Trial read from F2 FIFO to check for pending un-signaled data.
+                let mut trial_buf = vec![0u8; 2048];
+                if let Ok(()) = self.sdhci.cmd53_read(2, self.cc_base, false, &mut trial_buf) {
+                    if let Ok((chan, _seq, maxseq, payload)) = sdpcm::unpack_frame_info(&trial_buf) {
+                        self.tx_max = maxseq;
+                        log::info!("bwfmd: [WATCHDOG] trial read recovered frame on chan {chan}, max_seq={maxseq}");
+                        self.last_rx_frame = Instant::now();
+                        self.watchdog_stall_logged = false;
+                        self.poll_frames += 1;
+                        if chan == sdpcm::SDPCM_CHANNEL_DATA {
+                            if let Ok(eth) = sdpcm::unpack_data_payload(&payload) {
+                                self.rx_bytes += eth.len() as u64;
+                                self.rx_queue.push_back(eth.to_vec());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prompt RX polling mechanisms:
+        // 1. Busy-poll window: if traffic was active recently (within 100 ms), attempt reading
+        //    F2 directly without checking backplane INTSTATUS on every tick.
+        let busy_window = OPT_BUSY_POLL_SKIP_INTSTATUS
+            && (self.last_rx_active.elapsed() < Duration::from_millis(100));
+
+        // 2. CCCR 0x05 (Interrupt Pending): bit 2 (0x04) indicates Function 2 has data waiting.
+        //    A single CMD52 byte read is much faster than backplane register access.
+        let intpend = self.sdhci.cmd52_read(0, 0x05).unwrap_or(0);
+        let f2_pending = (intpend & 0x04) != 0;
+
+        // 3. Periodic trial read: if no frame received for 20 ms, probe F2 directly so frames
+        //    never sit waiting in hardware FIFO longer than 20 ms.
+        let periodic_trial = self.last_rx_frame.elapsed() >= Duration::from_millis(20);
+
+        // 4. Backplane SDIO device core INTSTATUS check (fallback for mailbox interrupts).
+        let has_frame = if busy_window || f2_pending || periodic_trial {
+            true
+        } else {
+            let (_intstat, hf) = poll_sdio_intstatus(&mut self.bp, &mut self.sdhci, self.sdio_dev_base);
+            hf
+        };
+
         if has_frame {
+            // Maximum frames to drain per poll call; prevents starvation of
+            // the TX path under sustained RX traffic.
+            const MAX_FRAMES_PER_POLL: usize = 32;
+            let max_frames = if OPT_MULTI_FRAME_DRAIN { MAX_FRAMES_PER_POLL } else { 1 };
+
+            // Work buffer sized for one max-MTU Ethernet frame with headers.
+            // 12 (SDPCM) + 4 (BDC) + 1500 (MTU) + padding rounds to 1536.
+            // Allocate 2048 so a 512-padded 1500-byte frame always fits.
             let mut rx_buf = vec![0u8; 2048];
-            while let Ok(()) = self.sdhci.cmd53_read(2, self.cc_base, false, &mut rx_buf) {
+            let mut frames_this_poll = 0usize;
+            let mut nextlen: usize = 0; // prefetch hint from previous frame's SW header
+
+            loop {
+                if frames_this_poll >= max_frames {
+                    break;
+                }
+
+                if OPT_NEXTLEN_PREFETCH {
+                    let req_len = if nextlen > 64 {
+                        ((nextlen + 511) & !511).min(2048)
+                    } else if nextlen > 0 {
+                        (nextlen + 3) & !3
+                    } else {
+                        2048
+                    };
+                    rx_buf.resize(req_len, 0);
+                } else {
+                    rx_buf.resize(2048, 0);
+                }
+
+                match self.sdhci.cmd53_read(2, self.cc_base, false, &mut rx_buf) {
+                    Ok(()) => {}
+                    Err(_) => break,
+                }
+
                 match sdpcm::unpack_frame_info(&rx_buf) {
                     Ok((chan, _seq, maxseq, payload)) => {
                         self.tx_max = maxseq;
+                        if OPT_NEXTLEN_PREFETCH {
+                            nextlen = if rx_buf.len() >= sdpcm::SDPCM_HDR_LEN {
+                                (rx_buf[6] as usize) << 4
+                            } else {
+                                0
+                            };
+                        }
+
+                        // Received a valid frame: update watchdog and activity timers
+                        self.last_rx_frame = Instant::now();
+                        self.watchdog_stall_logged = false;
+                        self.last_rx_active = Instant::now();
+                        frames_this_poll += 1;
+                        self.poll_frames += 1;
+
                         if chan == sdpcm::SDPCM_CHANNEL_DATA {
                             match sdpcm::unpack_data_payload(&payload) {
                                 Ok(eth) => {
@@ -226,38 +475,96 @@ impl BwfmdAdapter {
 
                                     if ethertype == eapol::ETHERTYPE_EAPOL {
                                         if let Some(supp) = self.supplicant.as_mut() {
-                                            if let Ok((group_msg2, new_gtk, gtk_id)) =
-                                                supp.handle_group_msg1(eth)
-                                            {
-                                                log::info!("bwfmd: WPA2: received group rekey msg 1/2");
-                                                let gkey = bcdc::BwfmWsecKey::new_group(gtk_id, &new_gtk);
-                                                let gkey_req = bcdc::create_wsec_key_set(100, &gkey);
-                                                let _ = bcdc_transceive(
-                                                    &mut self.sdhci,
-                                                    self.cc_base,
-                                                    &mut self.tx_seq,
-                                                    &mut self.tx_max,
-                                                    &gkey_req,
-                                                    None,
-                                                );
-                                                log::info!("bwfmd: WPA2: updated group key");
-                                                if self.tx_ok() {
-                                                    let credits = sdpcm::tx_credits(self.tx_seq, self.tx_max);
-                                                    let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &group_msg2);
-                                                    log::info!(
-                                                        "bwfmd: WPA2: tx group msg 2/2: len={}, seq={}, max_seq={}, credits={}",
-                                                        frame.len(),
-                                                        self.tx_seq,
-                                                        self.tx_max,
-                                                        credits
-                                                    );
-                                                    self.tx_seq = self.tx_seq.wrapping_add(1);
-                                                    let _ = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
-                                                    log::info!("bwfmd: WPA2: sent group rekey msg 2/2");
+                                            match supp.state {
+                                                eapol::SupplicantState::WaitingMsg1 => {
+                                                    match supp.handle_msg1(eth) {
+                                                        Ok(msg2) => {
+                                                            log::info!("bwfmd: WPA2: received msg 1/4, sent msg 2/4");
+                                                            let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &msg2);
+                                                            self.tx_seq = self.tx_seq.wrapping_add(1);
+                                                            let _ = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
+                                                        }
+                                                        Err(e) => {
+                                                            log::warn!("bwfmd: WPA2: msg 1/4 error: {e}");
+                                                        }
+                                                    }
                                                 }
+                                                eapol::SupplicantState::WaitingMsg3 => {
+                                                    match supp.handle_msg3(eth) {
+                                                        Ok((msg4, _tk, gtk, gtk_id)) => {
+                                                            log::info!("bwfmd: WPA2: received msg 3/4");
+
+                                                            // 1. Transmit msg 4/4 unencrypted FIRST before installing keys
+                                                            log::info!("bwfmd: WPA2: transmitting msg 4/4...");
+                                                            let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &msg4);
+                                                            self.tx_seq = self.tx_seq.wrapping_add(1);
+                                                            let _ = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
+                                                            log::info!("bwfmd: WPA2: sent msg 4/4: status=ok");
+
+                                                            // Ensure msg 4/4 has cleared the TX FIFO before activating encryption
+                                                            thread::sleep(Duration::from_millis(20));
+
+                                                            // 2. Install Pairwise Key (index 0, algo AES-CCM)
+                                                            log::info!("bwfmd: WPA2: installing pairwise key (index=0)...");
+                                                            let pkey = bcdc::BwfmWsecKey::new_pairwise(supp.ap_mac, &supp.tk);
+                                                            let pkey_req = bcdc::create_wsec_key_set(101, &pkey);
+                                                            let _ = bcdc_transceive(&mut self.sdhci, self.cc_base, &mut self.tx_seq, &mut self.tx_max, &pkey_req, None);
+                                                            log::info!("bwfmd: WPA2: pairwise key installed (index=0)");
+
+                                                            // 3. Install Group Key (index=gtk_id, algo AES-CCM)
+                                                            log::info!("bwfmd: WPA2: installing group key (index={gtk_id})...");
+                                                            let gkey = bcdc::BwfmWsecKey::new_group(gtk_id, &gtk);
+                                                            let gkey_req = bcdc::create_wsec_key_set(102, &gkey);
+                                                            let _ = bcdc_transceive(&mut self.sdhci, self.cc_base, &mut self.tx_seq, &mut self.tx_max, &gkey_req, None);
+                                                            log::info!("bwfmd: WPA2: group key installed (index={gtk_id})");
+
+                                                            self.wpa_authenticated = true;
+                                                            log::info!("bwfmd: WPA2: 4-way handshake complete, keys installed");
+                                                        }
+                                                        Err(e) => {
+                                                            log::warn!("bwfmd: WPA2: msg 3/4 error: {e}");
+                                                        }
+                                                    }
+                                                }
+                                                eapol::SupplicantState::Authenticated => {
+                                                    // Check if this is a group rekey (msg 1/2) or a retransmitted msg 3/4 or re-auth msg 1/4
+                                                    if let Ok((group_msg2, new_gtk, gtk_id)) = supp.handle_group_msg1(eth) {
+                                                        log::info!("bwfmd: WPA2: received group rekey msg 1/2");
+                                                        let gkey = bcdc::BwfmWsecKey::new_group(gtk_id, &new_gtk);
+                                                        let gkey_req = bcdc::create_wsec_key_set(100, &gkey);
+                                                        let _ = bcdc_transceive(
+                                                            &mut self.sdhci,
+                                                            self.cc_base,
+                                                            &mut self.tx_seq,
+                                                            &mut self.tx_max,
+                                                            &gkey_req,
+                                                            None,
+                                                        );
+                                                        log::info!("bwfmd: WPA2: updated group key");
+                                                        let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &group_msg2);
+                                                        self.tx_seq = self.tx_seq.wrapping_add(1);
+                                                        let _ = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
+                                                        log::info!("bwfmd: WPA2: sent group rekey msg 2/2");
+                                                    } else if let Ok(msg4) = supp.handle_retransmitted_msg3(eth) {
+                                                        log::info!("bwfmd: WPA2: received retransmitted msg 3/4, answering with msg 4/4");
+                                                        let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &msg4);
+                                                        self.tx_seq = self.tx_seq.wrapping_add(1);
+                                                        match self.sdhci.cmd53_write(2, self.cc_base, false, &frame) {
+                                                            Ok(()) => log::info!("bwfmd: WPA2: sent retransmitted msg 4/4: status=ok"),
+                                                            Err(e) => log::warn!("bwfmd: WPA2: sent retransmitted msg 4/4 failed: {e:?}"),
+                                                        }
+                                                    } else if let Ok(msg2) = supp.handle_msg1(eth) {
+                                                        log::info!("bwfmd: WPA2: received re-authentication msg 1/4, sent msg 2/4");
+                                                        let frame = sdpcm::pack_data_frame(self.tx_seq, 0, &msg2);
+                                                        self.tx_seq = self.tx_seq.wrapping_add(1);
+                                                        let _ = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
+                                                    }
+                                                }
+                                                _ => {}
                                             }
                                         }
                                     } else {
+                                        self.rx_bytes += eth.len() as u64;
                                         self.rx_queue.push_back(eth.to_vec());
                                     }
                                 }
@@ -266,13 +573,93 @@ impl BwfmdAdapter {
                                 }
                             }
                         } else if chan == sdpcm::SDPCM_CHANNEL_EVENT {
-                            if let Ok((hdr, _)) = bcdc::parse_event_payload(&payload) {
-                                if hdr.event_type == bcdc::BWFM_E_LINK {
-                                    log::debug!("bwfmd: LINK event status={}, reason={}", hdr.status, hdr.reason);
-                                } else if hdr.event_type == bcdc::BWFM_E_DEAUTH || hdr.event_type == bcdc::BWFM_E_DISASSOC {
-                                    log::warn!("bwfmd: disconnected from network");
-                                    self.associated = false;
-                                    self.wpa_authenticated = false;
+                            if let Ok((hdr, body)) = bcdc::parse_event_payload(&payload) {
+                                if hdr.event_type == bcdc::BWFM_E_MULTICAST_DECODE_ERROR {
+                                    if self.wpa_authenticated {
+                                        log::warn!(
+                                            "bwfmd: EVENT type=51 (MULTICAST_DECODE_ERROR), status={}, reason={}, flags={}, auth_type={}, datalen={}, authenticated={}",
+                                            hdr.status,
+                                            hdr.reason,
+                                            hdr.flags,
+                                            hdr.auth_type,
+                                            hdr.datalen,
+                                            self.wpa_authenticated
+                                        );
+                                        if hdr.datalen > 0 {
+                                            let dump_len = hdr.datalen.min(16).min(body.len());
+                                            log::warn!("bwfmd: MULTICAST_DECODE_ERROR payload snippet: {:02x?}", &body[..dump_len]);
+                                        }
+                                    } else {
+                                        log::debug!(
+                                            "bwfmd: EVENT type=51 (MULTICAST_DECODE_ERROR pre-handshake), status={}, reason={}, flags={}, datalen={}",
+                                            hdr.status,
+                                            hdr.reason,
+                                            hdr.flags,
+                                            hdr.datalen
+                                        );
+                                    }
+                                } else {
+                                    log::info!(
+                                        "bwfmd: EVENT type={} ({}), status={}, reason={}, flags={}",
+                                        hdr.event_type,
+                                        bcdc::event_name(hdr.event_type),
+                                        hdr.status,
+                                        hdr.reason,
+                                        hdr.flags
+                                    );
+                                }
+                                match hdr.event_type {
+                                    bcdc::BWFM_E_ROAM => {
+                                        log::warn!("bwfmd: ROAM event status={}, reason={}", hdr.status, hdr.reason);
+                                        if hdr.addr != [0u8; 6] && hdr.addr != [0xff; 6] {
+                                            self.ap_bssid = hdr.addr;
+                                        }
+                                        self.wpa_authenticated = false;
+                                        if let Some(supp) = self.supplicant.as_mut() {
+                                            supp.reset_for_reassoc(self.ap_bssid);
+                                        }
+                                        // Query current channel via chanspec iovar
+                                        let ch_req = bcdc::create_iovar_get("chanspec", 310, 4);
+                                        if let Ok(data) = self.bcdc_dcmd(&ch_req) {
+                                            if data.len() >= 2 {
+                                                let cspec = u16::from_le_bytes(data[0..2].try_into().unwrap());
+                                                self.associated_channel = bcdc::chanspec_to_channel(cspec);
+                                                log::info!("bwfmd: roamed to channel {}", self.associated_channel);
+                                            }
+                                        }
+                                    }
+                                    bcdc::BWFM_E_LINK => {
+                                        log::info!("bwfmd: LINK event status={}, reason={}", hdr.status, hdr.reason);
+                                    }
+                                    bcdc::BWFM_E_SET_SSID => {
+                                        log::info!("bwfmd: SET_SSID event status={}, reason={}", hdr.status, hdr.reason);
+                                    }
+                                    bcdc::BWFM_E_DEAUTH
+                                    | bcdc::BWFM_E_DEAUTH_IND
+                                    | bcdc::BWFM_E_DISASSOC
+                                    | bcdc::BWFM_E_DISASSOC_IND => {
+                                        log::warn!(
+                                            "bwfmd: disconnected from network: event {} ({}), status={}, reason={}",
+                                            hdr.event_type,
+                                            bcdc::event_name(hdr.event_type),
+                                            hdr.status,
+                                            hdr.reason
+                                        );
+                                        self.associated = false;
+                                        self.wpa_authenticated = false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+
+                        // For multi-frame drain: re-check INTSTATUS before reading the next frame
+                        // so we never attempt a read on an empty FIFO.
+                        if OPT_MULTI_FRAME_DRAIN {
+                            if !OPT_BUSY_POLL_SKIP_INTSTATUS || nextlen == 0 {
+                                let (_is, hf) = poll_sdio_intstatus(&mut self.bp, &mut self.sdhci, self.sdio_dev_base);
+                                if !hf {
+                                    break;
                                 }
                             }
                         }
@@ -286,12 +673,14 @@ impl BwfmdAdapter {
         if self.last_stats_log.elapsed() >= Duration::from_secs(10) {
             let credits = sdpcm::tx_credits(self.tx_seq, self.tx_max);
             log::info!(
-                "bwfmd: [STATS 10s] TX: ipv4={}, arp={}, eapol={}, other={}, dropped_credits={} | RX: ipv4={}, arp={}, eapol={}, other={} | credits={}, seq={}, max_seq={}",
+                "bwfmd: [STATS 10s] TX: bytes={}, ipv4={}, arp={}, eapol={}, other={}, dropped_credits={} | RX: bytes={}, ipv4={}, arp={}, eapol={}, other={} | credits={}, seq={}, max_seq={}, poll_frames={}",
+                self.tx_bytes,
                 self.tx_ipv4,
                 self.tx_arp,
                 self.tx_eapol,
                 self.tx_other,
                 self.tx_dropped_credits,
+                self.rx_bytes,
                 self.rx_ipv4,
                 self.rx_arp,
                 self.rx_eapol,
@@ -299,22 +688,197 @@ impl BwfmdAdapter {
                 credits,
                 self.tx_seq,
                 self.tx_max,
+                self.poll_frames,
             );
             self.last_stats_log = Instant::now();
+            if self.associated && self.wpa_authenticated {
+                self.query_firmware_diagnostics("STATS 10s");
+            }
         }
     }
 
     fn tx_ok(&self) -> bool {
         sdpcm::tx_has_credits(self.tx_seq, self.tx_max)
     }
+
+    fn bcdc_dcmd(&mut self, msg: &[u8]) -> Result<Vec<u8>> {
+        let frame = sdpcm::pack_control_frame(self.tx_seq, msg);
+        self.tx_seq = self.tx_seq.wrapping_add(1);
+
+        self.sdhci.cmd53_write(2, self.cc_base, false, &frame)?;
+
+        let mut rx_buf = vec![0u8; 2048];
+        for _ in 0..100 {
+            thread::sleep(Duration::from_millis(5));
+            match self.sdhci.cmd53_read(2, self.cc_base, false, &mut rx_buf) {
+                Ok(()) => {
+                    if let Ok((chan, _seq, maxseq, payload)) = sdpcm::unpack_frame_info(&rx_buf) {
+                        self.tx_max = maxseq;
+                        if chan == sdpcm::SDPCM_CHANNEL_CONTROL {
+                            let (status, data) = bcdc::parse_dcmd_response(&payload)
+                                .map_err(|e| {
+                                    log::warn!("bwfmd: BCDC parse error: {e}");
+                                    Error::new(EIO)
+                                })?;
+                            if status != 0 {
+                                log::debug!(
+                                    "bwfmd: bcdc_dcmd status error {} ({}: {})",
+                                    status,
+                                    status as i32,
+                                    bcdc::status_name(status)
+                                );
+                                return Err(Error::new(EIO));
+                            }
+                            return Ok(data);
+                        } else if chan == sdpcm::SDPCM_CHANNEL_DATA {
+                            if let Ok(eth) = sdpcm::unpack_data_payload(&payload) {
+                                self.rx_bytes += eth.len() as u64;
+                                self.rx_queue.push_back(eth.to_vec());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::debug!("bwfmd: waiting for BCDC response: {e}");
+                }
+            }
+        }
+
+        Err(Error::new(ETIMEDOUT))
+    }
+
+    fn query_firmware_diagnostics(&mut self, context: &str) {
+        // 1. BWFM_C_GET_BSSID: non-zero = still associated; update ap_bssid
+        let bssid_req = bcdc::create_dcmd_get(bcdc::BWFM_C_GET_BSSID, 301, 6);
+        let bssid_assoc = if let Ok(data) = self.bcdc_dcmd(&bssid_req) {
+            if data.len() >= 6 && data[..6] != [0u8; 6] && data[..6] != [0xff; 6] {
+                self.ap_bssid.copy_from_slice(&data[..6]);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // 2. RSSI (BWFM_C_GET_RSSI): returns int32 in first 4 bytes of scb_val buffer
+        let rssi_req_ap = bcdc::create_scb_dcmd_get(bcdc::BWFM_C_GET_RSSI, 302, self.ap_bssid);
+        let mut rssi = if let Ok(data) = self.bcdc_dcmd(&rssi_req_ap) {
+            if data.len() >= 4 {
+                i32::from_le_bytes(data[0..4].try_into().unwrap())
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        if rssi == 0 {
+            // Fallback 1: scb_val with ea=0 (wildcard / current BSS)
+            let rssi_req_zero = bcdc::create_scb_dcmd_get(bcdc::BWFM_C_GET_RSSI, 302, [0u8; 6]);
+            if let Ok(data) = self.bcdc_dcmd(&rssi_req_zero) {
+                if data.len() >= 4 {
+                    rssi = i32::from_le_bytes(data[0..4].try_into().unwrap());
+                }
+            }
+        }
+
+        if rssi == 0 {
+            // Fallback 2: 16-byte scb_val buffer
+            let rssi_req_16 = bcdc::create_scb_dcmd_get_len(bcdc::BWFM_C_GET_RSSI, 302, self.ap_bssid, 16);
+            if let Ok(data) = self.bcdc_dcmd(&rssi_req_16) {
+                if data.len() >= 4 {
+                    rssi = i32::from_le_bytes(data[0..4].try_into().unwrap());
+                }
+            }
+        }
+
+        // 3. Channel: BWFM_C_GET_CHANNEL (cmd 29, 12 bytes: struct channel_info { int hw_channel, target_channel, scan_channel })
+        let chan_req = bcdc::create_dcmd_get(bcdc::BWFM_C_GET_CHANNEL, 303, 12);
+        let mut hw_chan = 0i32;
+        let mut target_chan = 0i32;
+        let mut scan_chan = 0i32;
+        if let Ok(data) = self.bcdc_dcmd(&chan_req) {
+            if data.len() >= 4 {
+                hw_chan = i32::from_le_bytes(data[0..4].try_into().unwrap());
+            }
+            if data.len() >= 8 {
+                target_chan = i32::from_le_bytes(data[4..8].try_into().unwrap());
+            }
+            if data.len() >= 12 {
+                scan_chan = i32::from_le_bytes(data[8..12].try_into().unwrap());
+            }
+        }
+        let channel = if hw_chan > 0 {
+            hw_chan as u32
+        } else {
+            let chanspec_req = bcdc::create_iovar_get("chanspec", 304, 4);
+            if let Ok(data) = self.bcdc_dcmd(&chanspec_req) {
+                if data.len() >= 4 {
+                    u32::from_le_bytes(data[0..4].try_into().unwrap()) & 0xff
+                } else {
+                    self.associated_channel as u32
+                }
+            } else {
+                self.associated_channel as u32
+            }
+        };
+        if target_chan > 0 {
+            self.associated_channel = target_chan as u8;
+        } else if channel > 0 {
+            self.associated_channel = channel as u8;
+        }
+
+        // 4. "counters" iovar: dump numbers only
+        let cnt_req = bcdc::create_iovar_get("counters", 305, 1024);
+        let counters = if let Ok(data) = self.bcdc_dcmd(&cnt_req) {
+            bcdc::FirmwareCounters::parse(&data)
+        } else {
+            None
+        };
+
+        if let Some(cnt) = counters {
+            log::info!(
+                "bwfmd: [{context} FW-DIAG] associated={}, rssi={} dBm, channel={} (hw={}, target={}, scan={}), fw_counters(v={}, len={}): rxframe={}, rxucast={}, rxbcast={}, rxmulti={}, rxbeacon={}, rxbadfcs={}, txframe={}, txerror={}, rxerror={}, rxoflo={}",
+                bssid_assoc,
+                rssi,
+                channel,
+                hw_chan,
+                target_chan,
+                scan_chan,
+                cnt.version,
+                cnt.length,
+                cnt.rxframe,
+                cnt.rxucast,
+                cnt.rxbcast,
+                cnt.rxmulti,
+                cnt.rxbeacon,
+                cnt.rxbadfcs,
+                cnt.txframe,
+                cnt.txerror,
+                cnt.rxerror,
+                cnt.rxoflo
+            );
+        } else {
+            log::info!(
+                "bwfmd: [{context} FW-DIAG] associated={}, rssi={} dBm, channel={}, fw_counters=<unavailable>",
+                bssid_assoc,
+                rssi,
+                channel
+            );
+        }
+    }
 }
 
 impl NetworkAdapter for BwfmdAdapter {
     fn link_up(&mut self) -> Option<bool> {
-        Some(self.associated && self.wpa_authenticated)
+        let up = self.associated && self.wpa_authenticated;
+        log::info!("bwfmd: scheme call: link_up() -> {up}");
+        Some(up)
     }
 
     fn mac_address(&mut self) -> [u8; 6] {
+        log::info!("bwfmd: scheme call: mac_address()");
         self.mac
     }
 
@@ -363,7 +927,13 @@ impl NetworkAdapter for BwfmdAdapter {
         self.tx_seq = self.tx_seq.wrapping_add(1);
 
         match self.sdhci.cmd53_write(2, self.cc_base, false, &frame) {
-            Ok(()) => Ok(buf.len()),
+            Ok(()) => {
+                self.tx_bytes += buf.len() as u64;
+                self.last_rx_active = Instant::now();
+                // Promptly poll hardware to process credit returns or incoming replies
+                self.poll_hw();
+                Ok(buf.len())
+            }
             Err(e) => {
                 log::error!("bwfmd: write_packet cmd53 error: {e}");
                 Err(Error::new(syscall::EIO))
@@ -810,6 +1380,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         thread::sleep(Duration::from_millis(10));
     }
 
+    // Enable Function 1 and Function 2 interrupts in CCCR 0x04 (IEN0 master | IEN1 | IEN2 = 0x07)
+    let _ = sdhci.cmd52_write(0, 0x04, 0x07);
+
     // Configure SDIO core host interrupt mask (matching OpenBSD bwfm_sdio_attach)
     if let Some(sdio_dev) = bp.get_core(BWFM_AGENT_CORE_SDIO_DEV) {
         let intmask = SDPCMD_INTSTATUS_HMB_SW_MASK | SDPCMD_INTSTATUS_CHIPACTIVE;
@@ -927,8 +1500,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         log::warn!("bwfmd: failed to set bus:txglom=0: {err}");
     }
 
-    // 4. Set event mask to enable ESCAN_RESULT (69) and standard events
-    log::info!("bwfmd: [M3] Setting event mask for escan results...");
+    // 4. Set event mask to enable ESCAN_RESULT (69) and standard diagnostic events
+    log::info!("bwfmd: [M3] Setting event mask for escan results and link events...");
     let evmask = bcdc::build_event_mask(&[
         bcdc::BWFM_E_SET_SSID,
         bcdc::BWFM_E_JOIN,
@@ -938,11 +1511,23 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         bcdc::BWFM_E_DEAUTH_IND,
         bcdc::BWFM_E_ASSOC,
         bcdc::BWFM_E_ASSOC_IND,
+        bcdc::BWFM_E_REASSOC,
+        bcdc::BWFM_E_REASSOC_IND,
         bcdc::BWFM_E_DISASSOC,
         bcdc::BWFM_E_DISASSOC_IND,
         bcdc::BWFM_E_LINK,
+        bcdc::BWFM_E_MIC_ERROR,
+        bcdc::BWFM_E_ROAM,
+        bcdc::BWFM_E_TXFAIL,
         bcdc::BWFM_E_EAPOL_MSG,
+        bcdc::BWFM_E_BCNLOST_MSG,
+        bcdc::BWFM_E_RADIO,
+        bcdc::BWFM_E_PSM_WATCHDOG,
+        bcdc::BWFM_E_ICV_ERROR,
+        bcdc::BWFM_E_UNICAST_DECODE_ERROR,
+        bcdc::BWFM_E_MULTICAST_DECODE_ERROR,
         bcdc::BWFM_E_IF,
+        bcdc::BWFM_E_RSSI,
         bcdc::BWFM_E_ESCAN_RESULT,
     ]);
     let evmask_req = bcdc::create_iovar_set("event_msgs", reqid, &evmask);
@@ -950,6 +1535,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &evmask_req, Some(&mut early_events)) {
         log::warn!("bwfmd: failed to set event_msgs: {err}");
     }
+    let evmask_bsscfg = bcdc::create_bsscfg_iovar_set("event_msgs", reqid, 0, &evmask);
+    reqid = reqid.wrapping_add(1);
+    let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &evmask_bsscfg, Some(&mut early_events));
 
     // 5. Configure scan timing and power management
     log::info!("bwfmd: [M3] Configuring scan timing parameters...");
@@ -991,6 +1579,33 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         let country_set_req = bcdc::create_iovar_set("country", reqid, &c_struct.to_bytes());
         reqid = reqid.wrapping_add(1);
         let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &country_set_req, Some(&mut early_events));
+    }
+
+    // Disable firmware auto-roaming (roam_off=1) before bringing interface UP
+    log::info!("bwfmd: [M3] Disabling firmware roaming (roam_off=1)...");
+    let roam_off_req = bcdc::create_iovar_set_u32("roam_off", reqid, 1);
+    reqid = reqid.wrapping_add(1);
+    if let Err(err) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &roam_off_req, Some(&mut early_events)) {
+        log::warn!("bwfmd: failed to set roam_off=1: {err}");
+    }
+
+    // Disable 802.11v WNM and BSS transition management (Task 1)
+    if OPT_DISABLE_WNM {
+        log::info!("bwfmd: [M3] Disabling 802.11v WNM / BTM (wnm=0, wnm_bsstrans_resp=0)...");
+        for var_name in &["wnm", "wnm_bsstrans_resp"] {
+            let set_req = bcdc::create_iovar_set_u32(var_name, reqid, 0);
+            reqid = reqid.wrapping_add(1);
+            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &set_req, Some(&mut early_events));
+
+            let get_req = bcdc::create_iovar_get(var_name, reqid, 4);
+            reqid = reqid.wrapping_add(1);
+            if let Ok(data) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &get_req, Some(&mut early_events)) {
+                if data.len() >= 4 {
+                    let val = u32::from_le_bytes(data[..4].try_into().unwrap());
+                    log::info!("bwfmd: [M3] iovar '{var_name}' confirmed value: {val}");
+                }
+            }
+        }
     }
 
     // 7. Bring interface UP
@@ -1047,6 +1662,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let scan_start = Instant::now();
     let scan_timeout = Duration::from_secs(15);
     let mut found_channels = BTreeSet::new();
+    let mut discovered_candidates: Vec<bcdc::BssCandidate> = Vec::new();
     let mut network_count = 0usize;
     let mut scan_completed = false;
     let mut rx_buf = vec![0u8; 2048];
@@ -1062,11 +1678,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 );
                 if hdr.event_type == bcdc::BWFM_E_ESCAN_RESULT {
                     if hdr.status == bcdc::BWFM_E_STATUS_PARTIAL {
-                        match bcdc::parse_escan_channels(body) {
-                            Ok(chans) => {
-                                let count = chans.len();
-                                for ch in chans {
-                                    found_channels.insert(ch);
+                        match bcdc::parse_escan_candidates(body) {
+                            Ok(cands) => {
+                                let count = cands.len();
+                                for c in cands {
+                                    found_channels.insert(c.channel);
+                                    discovered_candidates.push(c);
                                     network_count += 1;
                                 }
                                 log::info!(
@@ -1076,14 +1693,15 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                 );
                             }
                             Err(e) => {
-                                log::debug!("bwfmd: parse_escan_channels: {e}");
+                                log::debug!("bwfmd: parse_escan_candidates: {e}");
                             }
                         }
                         false
                     } else if hdr.status == bcdc::BWFM_E_STATUS_SUCCESS {
-                        if let Ok(chans) = bcdc::parse_escan_channels(body) {
-                            for ch in chans {
-                                found_channels.insert(ch);
+                        if let Ok(cands) = bcdc::parse_escan_candidates(body) {
+                            for c in cands {
+                                found_channels.insert(c.channel);
+                                discovered_candidates.push(c);
                                 network_count += 1;
                             }
                         }
@@ -1283,23 +1901,149 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
         log::info!("bwfmd: configured wpaie (len {})", eapol::WPA2_RSN_IE.len());
 
-        // 6. Set BWFM_C_SET_SSID (26) with 48-byte BwfmJoinParams (OpenBSD struct bwfm_join_params), fallback to 36-byte BwfmSsid
-        match bcdc::BwfmJoinParams::new(&ssid) {
-            Ok(join_params) => {
-                let join_bytes = join_params.to_bytes();
-                let ssid_req = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_SSID, reqid, &join_bytes);
+        // Ensure firmware roaming is disabled (roam_off=1) prior to join
+        let roam_req = bcdc::create_iovar_set_u32("roam_off", reqid, 1);
+        reqid = reqid.wrapping_add(1);
+        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &roam_req, None);
+
+        // Disable 802.11v WNM and BTM prior to join (Task 1)
+        if OPT_DISABLE_WNM {
+            for var_name in &["wnm", "wnm_bsstrans_resp"] {
+                let set_req = bcdc::create_iovar_set_u32(var_name, reqid, 0);
                 reqid = reqid.wrapping_add(1);
-                if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &ssid_req, None) {
-                    if let Ok(ssid_struct) = bcdc::BwfmSsid::new(&ssid) {
-                        let ssid_fallback = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_SSID, reqid, &ssid_struct.to_bytes());
-                        reqid = reqid.wrapping_add(1);
-                        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &ssid_fallback, None);
+                let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &set_req, None);
+
+                let get_req = bcdc::create_iovar_get(var_name, reqid, 4);
+                reqid = reqid.wrapping_add(1);
+                if let Ok(data) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &get_req, None) {
+                    if data.len() >= 4 {
+                        let val = u32::from_le_bytes(data[..4].try_into().unwrap());
+                        log::info!("bwfmd: [M4] iovar '{var_name}' confirmed value: {val}");
                     }
                 }
+            }
+        }
+
+        // 6. Channel & Candidate BSS selection, join with up to 3 attempts
+        //    attempt 1: band lock + BSSID + 20 MHz control-channel chanspec
+        //    attempt 2: band lock, SSID only (firmware picks the BSS)
+        //    attempt 3: band auto, SSID only (as M6.6 without restrictions)
+        //    A rescan runs between attempts.
+        let max_join_attempts = 3usize;
+        let mut join_attempt = 0usize;
+        let mut join_done = false;
+        loop {
+        join_attempt += 1;
+        let restrict_this = OPT_RESTRICT_BSSID_CHANSPEC && join_attempt == 1;
+        let lock_this = join_attempt <= 2;
+        log::info!("bwfmd: join attempt {join_attempt}/{max_join_attempts}");
+        let matching_candidates: Vec<&bcdc::BssCandidate> = discovered_candidates
+            .iter()
+            .filter(|c| c.ssid == ssid)
+            .collect();
+
+        log::info!("bwfmd: found {} candidate BSS(es) for target network", matching_candidates.len());
+        for cand in &matching_candidates {
+            log::info!(
+                "bwfmd: candidate: channel={}, chanspec={:#06x}, rssi={} dBm, capability={:#06x}",
+                cand.channel,
+                cand.chanspec,
+                cand.rssi,
+                cand.capability
+            );
+        }
+
+        let force_ch = env::var("BWFM_FORCE_CHANNEL")
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .or(OPT_FORCE_CHANNEL);
+
+        let chosen_candidate: Option<&bcdc::BssCandidate> = if let Some(forced) = force_ch {
+            log::info!("bwfmd: OPT_FORCE_CHANNEL / BWFM_FORCE_CHANNEL active: forcing channel {forced}");
+            matching_candidates
+                .iter()
+                .copied()
+                .find(|c| c.channel == forced)
+                .or_else(|| {
+                    log::warn!("bwfmd: candidate on forced channel {forced} not found, selecting strongest RSSI");
+                    matching_candidates.iter().copied().max_by_key(|c| c.rssi)
+                })
+        } else {
+            matching_candidates.iter().copied().max_by_key(|c| c.rssi)
+        };
+
+        if !lock_this {
+            log::info!("bwfmd: releasing band lock (WLC_SET_BAND=auto)");
+            let band_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_BAND, reqid, bcdc::BWFM_BAND_AUTO);
+            reqid = reqid.wrapping_add(1);
+            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &band_req, None);
+        }
+
+        let join_dcmd_buf = if let Some(cand) = chosen_candidate {
+            log::info!(
+                "bwfmd: selected candidate on channel {}, chanspec={:#06x}, rssi={} dBm",
+                cand.channel,
+                cand.chanspec,
+                cand.rssi
+            );
+            ap_bssid = cand.bssid;
+
+            // Band locking (Task 2): restrict to 2.4 GHz when joining 2.4 GHz candidate
+            let do_band_lock = lock_this && env::var("BWFM_BAND_LOCK").map(|v| v != "0").unwrap_or(OPT_BAND_LOCK_2G);
+            if do_band_lock && cand.channel <= 14 {
+                log::info!("bwfmd: locking band to 2.4 GHz (BWFM_BAND_2G / WLC_SET_BAND=142)...");
+                let set_band_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_BAND, reqid, bcdc::BWFM_BAND_2G);
+                reqid = reqid.wrapping_add(1);
+                let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &set_band_req, None);
+
+                // Set join_pref to prefer 2.4 GHz band
+                let pref = bcdc::create_join_pref_band(bcdc::BWFM_BAND_2G as u8);
+                let pref_req = bcdc::create_iovar_set("join_pref", reqid, &pref);
+                reqid = reqid.wrapping_add(1);
+                let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pref_req, None);
+
+                // Query confirmed band
+                let get_band_req = bcdc::create_dcmd_get(bcdc::BWFM_C_GET_BAND, reqid, 4);
+                reqid = reqid.wrapping_add(1);
+                if let Ok(data) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &get_band_req, None) {
+                    if data.len() >= 4 {
+                        let bval = u32::from_le_bytes(data[..4].try_into().unwrap());
+                        log::info!("bwfmd: confirmed active band mode: {bval} (2=2.4GHz)");
+                    }
+                }
+            }
+
+            // Set assoc_listen to 10
+            let assoc_listen_req = bcdc::create_iovar_set_u32("assoc_listen", reqid, 10);
+            reqid = reqid.wrapping_add(1);
+            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &assoc_listen_req, None);
+
+            // Restrict join parameters to candidate BSSID & chanspec (Task 2)
+            if restrict_this {
+                let cs = bcdc::chanspec_20mhz(cand.channel);
+                log::info!("bwfmd: restricting association to BSSID and 20 MHz chanspec={:#06x} (scan chanspec {:#06x})", cs, cand.chanspec);
+                bcdc::create_join_dcmd(reqid, &ssid, Some(cand.bssid), Some(cs))
+                    .unwrap_or_else(|_| bcdc::create_join_dcmd(reqid, &ssid, None, None).unwrap())
+            } else {
+                bcdc::create_join_dcmd(reqid, &ssid, None, None).unwrap()
+            }
+        } else {
+            bcdc::create_join_dcmd(reqid, &ssid, None, None).unwrap()
+        };
+
+        // Set BWFM_C_SET_SSID (26) with serialized join params
+        reqid = reqid.wrapping_add(1);
+        if let Err(_) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &join_dcmd_buf, None) {
+            if let Ok(ssid_struct) = bcdc::BwfmSsid::new(&ssid) {
+                let ssid_fallback = bcdc::create_dcmd_set(bcdc::BWFM_C_SET_SSID, reqid, &ssid_struct.to_bytes());
+                reqid = reqid.wrapping_add(1);
+                let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &ssid_fallback, None);
+            }
+        }
 
                 // Wait for LINK / SET_SSID events (up to 10 seconds)
                 let join_start = Instant::now();
-                let mut join_done = false;
+                join_done = false;
                 let mut rx_buf = vec![0u8; 2048];
 
                 while !join_done && join_start.elapsed() < Duration::from_secs(10) {
@@ -1318,7 +2062,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                         if hdr.event_type == bcdc::BWFM_E_SET_SSID {
                                             if hdr.status == bcdc::BWFM_E_STATUS_SUCCESS {
                                                 associated = true;
-                                                ap_bssid = hdr.addr;
+                                                if hdr.addr != [0u8; 6] && hdr.addr != [0xff; 6] && hdr.addr != mac {
+                                                    ap_bssid = hdr.addr;
+                                                }
                                                 join_done = true;
                                             } else {
                                                 log::warn!("bwfmd: association failed: status {}, reason {}", hdr.status, hdr.reason);
@@ -1338,6 +2084,23 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                     }
                 }
 
+                if !associated {
+                    log::warn!(
+                        "bwfmd: join attempt {join_attempt}/{max_join_attempts} failed ({})",
+                        if join_done { "firmware reported failure" } else { "timeout" }
+                    );
+                    if join_attempt < max_join_attempts {
+                        thread::sleep(Duration::from_millis(500));
+                        discovered_candidates = rescan_candidates(
+                            &mut bp, &mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max,
+                            &mut reqid, scan_ver, scan_type,
+                        );
+                        continue;
+                    }
+                }
+                break;
+        }
+
                 if associated {
                     // Query current channel via chanspec iovar
                     let ch_req = bcdc::create_iovar_get("chanspec", reqid, 4);
@@ -1356,6 +2119,65 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                         if bdata.len() >= 6 && bdata[..6] != [0u8; 6] && bdata[..6] != [0xff; 6] {
                             ap_bssid.copy_from_slice(&bdata[..6]);
                             log::info!("bwfmd: retrieved BSSID via BWFM_C_GET_BSSID");
+                        }
+                    }
+
+                    if OPT_FORCE_PM_CAM {
+                        // Query PM mode right after association
+                        let pm_get_req = bcdc::create_dcmd_get(bcdc::BWFM_C_GET_PM, reqid, 4);
+                        reqid = reqid.wrapping_add(1);
+                        let pm_assoc = if let Ok(data) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pm_get_req, None) {
+                            if data.len() >= 4 { u32::from_le_bytes(data[..4].try_into().unwrap()) } else { 0xffffffff }
+                        } else {
+                            0xffffffff
+                        };
+                        log::info!("bwfmd: firmware PM mode after association: {pm_assoc}");
+
+                        // Force PM=0 (CAM, constantly awake: AP will never buffer frames for us)
+                        let pm_set_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_PM, reqid, bcdc::BWFM_PM_CAM);
+                        reqid = reqid.wrapping_add(1);
+                        if let Err(e) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pm_set_req, None) {
+                            log::warn!("bwfmd: failed to set PM=0: {e}");
+                        } else {
+                            log::info!("bwfmd: set PM=0 (CAM, constantly awake)");
+                        }
+
+                        // Disable firmware offloads (arp_ol, arpoe, ndoe) and MPC so host handles all packets
+                        for &ol_var in &["arp_ol", "arpoe", "ndoe"] {
+                            let ol_req = bcdc::create_iovar_set_u32(ol_var, reqid, 0);
+                            reqid = reqid.wrapping_add(1);
+                            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &ol_req, None);
+                        }
+                        let mpc_req = bcdc::create_iovar_set_u32("mpc", reqid, 0);
+                        reqid = reqid.wrapping_add(1);
+                        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &mpc_req, None);
+
+                        // Enable allmulti so broadcast/multicast packets (ARP, etc.) are always forwarded
+                        let allmulti_req = bcdc::create_iovar_set_u32("allmulti", reqid, 1);
+                        reqid = reqid.wrapping_add(1);
+                        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &allmulti_req, None);
+
+                        // Re-assert event mask on interface to ensure link/deauth/roam events are reported
+                        let evmask_req = bcdc::create_iovar_set("event_msgs", reqid, &evmask);
+                        reqid = reqid.wrapping_add(1);
+                        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &evmask_req, None);
+
+                        let evmask_bsscfg = bcdc::create_bsscfg_iovar_set("event_msgs", reqid, 0, &evmask);
+                        reqid = reqid.wrapping_add(1);
+                        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &evmask_bsscfg, None);
+
+                        // Enforce roam_off=1 post-association
+                        let roam_req = bcdc::create_iovar_set_u32("roam_off", reqid, 1);
+                        reqid = reqid.wrapping_add(1);
+                        let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &roam_req, None);
+
+                        let roam_get_req = bcdc::create_iovar_get("roam_off", reqid, 4);
+                        reqid = reqid.wrapping_add(1);
+                        if let Ok(data) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &roam_get_req, None) {
+                            if data.len() >= 4 {
+                                let rval = u32::from_le_bytes(data[..4].try_into().unwrap());
+                                log::info!("bwfmd: confirmed firmware roam_off mode: {rval}");
+                            }
                         }
                     }
 
@@ -1481,6 +2303,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                             Ok((msg4, tk, gtk, gtk_id)) => {
                                                                 log::info!("bwfmd: WPA2: received msg 3/4");
 
+                                                                // 1. Transmit msg 4/4 unencrypted FIRST before installing keys
                                                                 let wait_start = Instant::now();
                                                                 while !sdpcm::tx_has_credits(tx_seq, tx_max) && wait_start.elapsed() < Duration::from_millis(500) {
                                                                     if let Ok(()) = sdhci.cmd53_read(2, cc_core.base, false, &mut hs_rx_buf) {
@@ -1511,7 +2334,11 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                                     }
                                                                 }
 
-                                                                // Install pairwise key
+                                                                // Wait 20 ms to ensure msg 4/4 has physically cleared the TX FIFO over the air
+                                                                thread::sleep(Duration::from_millis(20));
+
+                                                                // 2. Install Pairwise Key (PTK)
+                                                                log::info!("bwfmd: WPA2: installing pairwise key (index=0, len=16, algo=AES-CCM)...");
                                                                 let pkey = bcdc::BwfmWsecKey::new_pairwise(ap_bssid, &tk);
                                                                 let pkey_req = bcdc::create_wsec_key_set(reqid, &pkey);
                                                                 reqid = reqid.wrapping_add(1);
@@ -1520,9 +2347,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                                     reqid = reqid.wrapping_add(1);
                                                                     let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pkey_dcmd, None);
                                                                 }
-                                                                log::info!("bwfmd: WPA2: installed pairwise key");
+                                                                log::info!("bwfmd: WPA2: pairwise key installed (index=0)");
 
-                                                                // Install group key
+                                                                // 3. Install Group Key (GTK)
+                                                                log::info!("bwfmd: WPA2: installing group key (index={gtk_id}, len=16, algo=AES-CCM)...");
                                                                 let gkey = bcdc::BwfmWsecKey::new_group(gtk_id, &gtk);
                                                                 let gkey_req = bcdc::create_wsec_key_set(reqid, &gkey);
                                                                 reqid = reqid.wrapping_add(1);
@@ -1531,7 +2359,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                                     reqid = reqid.wrapping_add(1);
                                                                     let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &gkey_dcmd, None);
                                                                 }
-                                                                log::info!("bwfmd: WPA2: installed group key");
+                                                                log::info!("bwfmd: WPA2: group key installed (index={gtk_id})");
 
                                                                 wpa_authenticated = true;
                                                                 log::info!("bwfmd: WPA2: 4-way handshake complete");
@@ -1541,7 +2369,51 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                                             }
                                                         }
                                                     }
+                                                } else if supplicant.state == eapol::SupplicantState::Authenticated {
+                                                    if let Ok(msg4) = supplicant.handle_retransmitted_msg3(eth) {
+                                                        log::info!("bwfmd: WPA2: received retransmitted msg 3/4, answering with msg 4/4");
+                                                        let frame = sdpcm::pack_data_frame(tx_seq, 0, &msg4);
+                                                        tx_seq = tx_seq.wrapping_add(1);
+                                                        match sdhci.cmd53_write(2, cc_core.base, false, &frame) {
+                                                            Ok(()) => log::info!("bwfmd: WPA2: sent retransmitted msg 4/4: status=ok"),
+                                                            Err(e) => log::warn!("bwfmd: WPA2: sent retransmitted msg 4/4 failed: {e:?}"),
+                                                        }
+                                                    }
                                                 }
+                                            }
+                                        }
+                                    } else if chan == sdpcm::SDPCM_CHANNEL_EVENT {
+                                        if let Ok((hdr, _)) = bcdc::parse_event_payload(&payload) {
+                                            if hdr.event_type == bcdc::BWFM_E_MULTICAST_DECODE_ERROR {
+                                                log::debug!(
+                                                    "bwfmd: WPA2: EVENT type=51 (MULTICAST_DECODE_ERROR pre-handshake), status={}, reason={}, flags={}, datalen={}",
+                                                    hdr.status,
+                                                    hdr.reason,
+                                                    hdr.flags,
+                                                    hdr.datalen
+                                                );
+                                            } else {
+                                                log::info!(
+                                                    "bwfmd: WPA2: EVENT type={} ({}), status={}, reason={}, flags={}",
+                                                    hdr.event_type,
+                                                    bcdc::event_name(hdr.event_type),
+                                                    hdr.status,
+                                                    hdr.reason,
+                                                    hdr.flags
+                                                );
+                                            }
+                                            if hdr.event_type == bcdc::BWFM_E_DEAUTH
+                                                || hdr.event_type == bcdc::BWFM_E_DEAUTH_IND
+                                                || hdr.event_type == bcdc::BWFM_E_DISASSOC
+                                                || hdr.event_type == bcdc::BWFM_E_DISASSOC_IND
+                                            {
+                                                log::warn!(
+                                                    "bwfmd: WPA2: AP dropped association: event {} ({}), reason {}",
+                                                    hdr.event_type,
+                                                    bcdc::event_name(hdr.event_type),
+                                                    hdr.reason
+                                                );
+                                                break;
                                             }
                                         }
                                     }
@@ -1555,6 +2427,20 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                     }
 
                     if wpa_authenticated {
+                        if OPT_FORCE_PM_CAM {
+                            // Enforce PM=0 (CAM) after handshake completes
+                            let pm_req = bcdc::create_dcmd_set_u32(bcdc::BWFM_C_SET_PM, reqid, bcdc::BWFM_PM_CAM);
+                            reqid = reqid.wrapping_add(1);
+                            let _ = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pm_req, None);
+
+                            let pm_check_req = bcdc::create_dcmd_get(bcdc::BWFM_C_GET_PM, reqid, 4);
+                            let confirmed_pm = if let Ok(data) = bcdc_transceive(&mut sdhci, cc_core.base, &mut tx_seq, &mut tx_max, &pm_check_req, None) {
+                                if data.len() >= 4 { u32::from_le_bytes(data[..4].try_into().unwrap()) } else { 0xffffffff }
+                            } else {
+                                0xffffffff
+                            };
+                            log::info!("bwfmd: WPA2: confirmed firmware PM mode: {confirmed_pm}");
+                        }
                         active_supplicant = Some(supplicant);
                     } else {
                         log::warn!("bwfmd: WPA2: 4-way handshake timed out");
@@ -1562,19 +2448,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 } else if !join_done {
                     log::warn!("bwfmd: association timed out after 10s");
                 }
-            }
-            Err(e) => {
-                log::error!("bwfmd: invalid SSID: {e}");
-            }
-        }
     } else {
         log::warn!("bwfmd: credentials not available in /etc/net/wifi.toml; interface will start unassociated");
     }
 
     // =========================================================================
-    // MILESTONE 4: Network Scheme Serving (network.bwfm)
+    // MILESTONE 4: Network Scheme Serving (network.wlan.bwfm)
     // =========================================================================
-    log::info!("bwfmd: [M4] Starting network scheme (network.bwfm)...");
+    log::info!("bwfmd: [M4] Starting network scheme (network.wlan.bwfm)...");
 
     let sdio_dev_base = bp
         .get_core(BWFM_AGENT_CORE_SDIO_DEV)
@@ -1590,27 +2471,39 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         associated,
         wpa_authenticated,
         associated_channel,
+        ap_bssid,
         tx_seq,
         tx_max,
         rx_queue: VecDeque::new(),
         supplicant: active_supplicant,
+        tx_bytes: 0,
         tx_ipv4: 0,
         tx_arp: 0,
         tx_eapol: 0,
         tx_other: 0,
         tx_dropped_credits: 0,
+        rx_bytes: 0,
         rx_ipv4: 0,
         rx_arp: 0,
         rx_eapol: 0,
         rx_other: 0,
         last_stats_log: Instant::now(),
+        last_rx_active: Instant::now() - Duration::from_secs(1),
+        last_rx_frame: Instant::now(),
+        watchdog_stall_logged: false,
+        poll_frames: 0,
     };
 
+    let tick_interval = if OPT_TICK_1MS {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_millis(5)
+    };
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("bwfmd: failed to create tick pipe");
     thread::Builder::new()
         .name("bwfmd-tick".into())
         .spawn(move || loop {
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(tick_interval);
             if tick_tx.write_all(&[0]).is_err() {
                 return;
             }
@@ -1618,7 +2511,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         .expect("bwfmd: failed to spawn tick thread");
 
     daemon::Daemon::new_unsupervised(move |daemon| {
-        let mut scheme = NetworkScheme::new(move || adapter, daemon, "network.bwfm".to_string());
+        let mut scheme = NetworkScheme::new(move || adapter, daemon, "network.wlan.bwfm".to_string());
 
         user_data! {
             enum Source {

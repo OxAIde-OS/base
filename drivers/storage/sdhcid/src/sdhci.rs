@@ -1531,12 +1531,53 @@ impl Sdhci {
             (hc1_after >> 1) & 1
         );
 
-        // Switch to 25 MHz SDIO clock
-        this.set_clock(25_000_000)?;
+        // Switch to high-speed (50 MHz) if the card and host both support it.
+        // Per SDIO spec 3.0: set CCCR 0x13 EHS bit (bit 1) to enable high-speed
+        // mode on the card, then configure host HC1 bit 2 for high-speed timing.
+        // Only attempt on BCM4345 SDIO (quirk_32bit) since non-BCM path (WILC)
+        // uses different bus timing and already runs at the correct speed.
+        pub const OPT_SDIO_HIGH_SPEED: bool = false;
+
+        let sdio_hs_enabled = if this.quirk_32bit && OPT_SDIO_HIGH_SPEED {
+            let cccr13 = this.cmd52_read(0, 0x13).unwrap_or(0);
+            let card_supports_hs = (cccr13 & 0x01) != 0; // SHS bit: card supports high-speed
+            if card_supports_hs {
+                // Set EHS (Enable High Speed) bit
+                if let Err(e) = this.cmd52_write(0, 0x13, cccr13 | 0x02) {
+                    log::warn!("sdhcid: failed to enable SDIO card high-speed (CCCR 0x13): {e}");
+                    false
+                } else {
+                    let cccr13_after = this.cmd52_read(0, 0x13).unwrap_or(0);
+                    let enabled = (cccr13_after & 0x02) != 0;
+                    if enabled {
+                        // Set host high-speed bit in HOST_CONTROL1 bit 2
+                        let hc1 = this.r8(HOST_CONTROL1);
+                        this.w8(HOST_CONTROL1, hc1 | (1 << 2));
+                        log::info!("sdhcid: SDIO high-speed mode enabled (CCCR 0x13 {cccr13:#04x} -> {cccr13_after:#04x})");
+                    } else {
+                        log::warn!("sdhcid: SDIO high-speed enable write did not stick (CCCR 0x13 {cccr13_after:#04x})");
+                    }
+                    enabled
+                }
+            } else {
+                log::info!("sdhcid: SDIO card does not advertise high-speed support (CCCR 0x13={cccr13:#04x})");
+                false
+            }
+        } else {
+            false
+        };
+
+        // Switch clock: 50 MHz in high-speed mode, 25 MHz otherwise
+        if sdio_hs_enabled {
+            this.set_clock(50_000_000)?;
+        } else {
+            this.set_clock(25_000_000)?;
+        }
         log::info!(
-            "sdhcid: SDIO initialized ({}, 512-byte blocks, clock {} Hz)",
-            if (hc1_after & (1 << 1)) != 0 { "4-bit" } else { "1-bit" },
-            this.sd_clock()
+            "sdhcid: SDIO initialized ({}, 512-byte blocks, clock {} Hz, high-speed={})",
+            if (this.r8(HOST_CONTROL1) & (1 << 1)) != 0 { "4-bit" } else { "1-bit" },
+            this.sd_clock(),
+            sdio_hs_enabled,
         );
 
         // Setup DMA/ADMA2

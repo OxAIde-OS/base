@@ -274,6 +274,20 @@ impl Wpa2Supplicant {
         }
     }
 
+    /// Reset PTK state and return to WaitingMsg1 for a new 4-way handshake after roaming or re-association.
+    pub fn reset_for_reassoc(&mut self, new_ap_mac: [u8; 6]) {
+        if new_ap_mac != [0u8; 6] && new_ap_mac != [0xff; 6] {
+            self.ap_mac = new_ap_mac;
+        }
+        self.anonce = [0u8; 32];
+        self.snonce = [0u8; 32];
+        self.kck = [0u8; 16];
+        self.kek = [0u8; 16];
+        self.tk = [0u8; 16];
+        self.last_replay = 0;
+        self.state = SupplicantState::WaitingMsg1;
+    }
+
     /// Process Message 1 of 4-way handshake from AP and generate Message 2.
     pub fn handle_msg1(&mut self, frame: &[u8]) -> Result<Vec<u8>, &'static str> {
         let view = EapolKeyView::parse(frame)?;
@@ -415,6 +429,70 @@ impl Wpa2Supplicant {
 
         self.state = SupplicantState::Authenticated;
         Ok((msg4, self.tk, gtk, gtk_id))
+    }
+
+    /// Process a retransmitted Message 3 of 4-way handshake from AP and generate Message 4.
+    ///
+    /// This is called when the AP re-sends Message 3 (e.g. if Message 4 was dropped or delayed),
+    /// having the same ANonce and a replay counter >= last_replay.
+    /// It regenerates Message 4 without reinstalling or regenerating keys.
+    ///
+    /// Returns: `msg4_frame`
+    pub fn handle_retransmitted_msg3(
+        &mut self,
+        frame: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        let view = EapolKeyView::parse(frame)?;
+
+        // Verify this is Msg 3/4: Pairwise, Ack set, Mic set
+        if (view.key_info & KEY_INFO_KEY_TYPE_PAIRWISE) == 0 {
+            return Err("not a pairwise key frame");
+        }
+        if (view.key_info & KEY_INFO_KEY_ACK) == 0 {
+            return Err("key ack not set in retransmitted msg 3");
+        }
+        if (view.key_info & KEY_INFO_KEY_MIC) == 0 {
+            return Err("key mic not set in retransmitted msg 3");
+        }
+        if view.key_nonce != self.anonce {
+            return Err("ANonce mismatch in retransmitted msg 3");
+        }
+        if view.replay_counter < self.last_replay {
+            return Err("replay counter less than last replay");
+        }
+
+        // Verify MIC
+        if !verify_eapol_mic(frame, &self.kck) {
+            return Err("MIC verification failed in retransmitted msg 3");
+        }
+
+        log::info!(
+            "bwfmd: WPA2: retransmitted msg 3/4 verified: info=0x{:04x}, replay={}, key_data_len={}",
+            view.key_info,
+            view.replay_counter,
+            view.key_data.len()
+        );
+
+        self.last_replay = view.replay_counter;
+
+        // Construct Msg 4/4
+        let msg4_info = KEY_INFO_VERSION_2
+            | KEY_INFO_KEY_TYPE_PAIRWISE
+            | KEY_INFO_KEY_MIC
+            | KEY_INFO_SECURE;
+        let zero_nonce = [0u8; 32];
+        let msg4 = build_eapol_key_frame(
+            &self.ap_mac,
+            &self.sta_mac,
+            msg4_info,
+            0,
+            view.replay_counter,
+            &zero_nonce,
+            &[],
+            &self.kck,
+        );
+
+        Ok(msg4)
     }
 
     /// Process Group Key Rekey Message 1 from AP and generate Group Message 2.
@@ -617,5 +695,91 @@ mod tests {
         // Ensure MIC is non-zero
         let mic = &frame[95..111];
         assert_ne!(mic, &[0u8; 16]);
+    }
+
+    #[test]
+    fn test_reset_for_reassoc() {
+        let mut supp = Wpa2Supplicant::new([1; 6], [2; 6], [3; 32]);
+        supp.state = SupplicantState::Authenticated;
+        supp.kck = [4; 16];
+        supp.tk = [5; 16];
+        supp.last_replay = 42;
+
+        supp.reset_for_reassoc([8; 6]);
+        assert_eq!(supp.state, SupplicantState::WaitingMsg1);
+        assert_eq!(supp.ap_mac, [8; 6]);
+        assert_eq!(supp.kck, [0; 16]);
+        assert_eq!(supp.tk, [0; 16]);
+        assert_eq!(supp.last_replay, 0);
+    }
+
+    #[test]
+    fn test_handle_retransmitted_msg3() {
+        let mut supp = Wpa2Supplicant::new([1; 6], [2; 6], [3; 32]);
+        supp.state = SupplicantState::Authenticated;
+        let anonce = [0x5au8; 32];
+        let kck = [0x7bu8; 16];
+        supp.anonce = anonce;
+        supp.kck = kck;
+        supp.last_replay = 4;
+
+        // Build mock retransmitted Msg 3 with replay_counter = 5
+        let msg3_info = KEY_INFO_VERSION_2 | KEY_INFO_KEY_TYPE_PAIRWISE | KEY_INFO_KEY_ACK | KEY_INFO_KEY_MIC;
+        let frame = build_eapol_key_frame(
+            &supp.sta_mac,
+            &supp.ap_mac,
+            msg3_info,
+            16,
+            5,
+            &anonce,
+            &[],
+            &kck,
+        );
+
+        // Verify successful handling and Msg 4 generation
+        let msg4 = supp.handle_retransmitted_msg3(&frame).expect("handle retransmitted msg 3");
+        assert_eq!(supp.last_replay, 5);
+        assert!(verify_eapol_mic(&msg4, &kck));
+
+        let view4 = EapolKeyView::parse(&msg4).expect("parse msg 4");
+        assert_eq!(view4.replay_counter, 5);
+        assert_eq!(view4.dst_mac, supp.ap_mac);
+        assert_eq!(view4.src_mac, supp.sta_mac);
+        assert_eq!(
+            view4.key_info,
+            KEY_INFO_VERSION_2 | KEY_INFO_KEY_TYPE_PAIRWISE | KEY_INFO_KEY_MIC | KEY_INFO_SECURE
+        );
+
+        // Frame with lower replay counter should be rejected
+        let old_frame = build_eapol_key_frame(
+            &supp.sta_mac,
+            &supp.ap_mac,
+            msg3_info,
+            16,
+            4,
+            &anonce,
+            &[],
+            &kck,
+        );
+        assert!(supp.handle_retransmitted_msg3(&old_frame).is_err());
+
+        // Frame with wrong ANonce should be rejected
+        let bad_nonce = [0x99u8; 32];
+        let bad_nonce_frame = build_eapol_key_frame(
+            &supp.sta_mac,
+            &supp.ap_mac,
+            msg3_info,
+            16,
+            6,
+            &bad_nonce,
+            &[],
+            &kck,
+        );
+        assert!(supp.handle_retransmitted_msg3(&bad_nonce_frame).is_err());
+
+        // Frame with invalid MIC should be rejected
+        let mut bad_mic_frame = frame.clone();
+        bad_mic_frame[95] ^= 0xff;
+        assert!(supp.handle_retransmitted_msg3(&bad_mic_frame).is_err());
     }
 }
