@@ -168,33 +168,66 @@ pub fn run_handshake(
     timeout: Duration,
 ) -> bool {
     let start = std::time::Instant::now();
+    let mut last_diag = std::time::Instant::now();
+    let mut rx_packets = 0u32;
     for f in pending {
+        log::info!("wilcd: WPA2: early data frame: {} bytes, eapol={}", f.len(), is_eapol(&f));
         if is_eapol(&f) && w.on_eapol(sdhci, chip, &f) {
             return true;
         }
     }
     while start.elapsed() < timeout {
+        // Frames that were stashed while a command reply was awaited come first.
+        let mut chunks = transport::take_stash();
         match transport::rx_packet(sdhci, chip) {
             Ok(Some(buf)) => {
-                for chunk in transport::parse_rx_chunks(&buf) {
-                    if !chunk.is_cfg {
-                        if is_eapol(&chunk.payload) && w.on_eapol(sdhci, chip, &chunk.payload) {
-                            return true;
-                        }
-                    } else if chunk.msg_type == wid::MSG_TYPE_STATUS_INFO
-                        && chunk.payload.len() >= 8
-                        && u16::from_le_bytes([chunk.payload[4], chunk.payload[5]]) == wid::WID_STATUS
-                        && chunk.payload[7] == 0
-                    {
-                        log::warn!("wilcd: WPA2: firmware reported disconnect during handshake");
-                        return false;
-                    }
-                }
+                rx_packets += 1;
+                chunks.extend(transport::parse_rx_chunks(&buf));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {}
             Err(e) => {
                 log::warn!("wilcd: WPA2: rx error during handshake: {e}");
                 thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if chunks.is_empty() {
+            if last_diag.elapsed() >= Duration::from_secs(1) {
+                last_diag = std::time::Instant::now();
+                let (flag, words) = transport::rx_status(sdhci, chip);
+                log::info!(
+                    "wilcd: WPA2: waiting ({:?}): rx packets so far {rx_packets}, irq flag {flag:#04x}, pending size {words} words",
+                    start.elapsed()
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        for chunk in chunks {
+            if !chunk.is_cfg {
+                let et = if chunk.payload.len() >= 14 {
+                    u16::from_be_bytes([chunk.payload[12], chunk.payload[13]])
+                } else {
+                    0
+                };
+                log::info!("wilcd: WPA2: data frame {} bytes, ethertype {:#06x}", chunk.payload.len(), et);
+                if is_eapol(&chunk.payload) && w.on_eapol(sdhci, chip, &chunk.payload) {
+                    return true;
+                }
+            } else {
+                log::info!(
+                    "wilcd: WPA2: cfg message {:#04x} ('{}'), {} bytes",
+                    chunk.msg_type,
+                    chunk.msg_type as char,
+                    chunk.payload.len()
+                );
+                if chunk.msg_type == wid::MSG_TYPE_STATUS_INFO
+                    && chunk.payload.len() >= 8
+                    && u16::from_le_bytes([chunk.payload[4], chunk.payload[5]]) == wid::WID_STATUS
+                    && chunk.payload[7] == 0
+                {
+                    log::warn!("wilcd: WPA2: firmware reported disconnect during handshake");
+                    return false;
+                }
             }
         }
     }

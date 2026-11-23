@@ -371,6 +371,35 @@ pub fn connect_wifi(
                 d.resize(148, 0);
                 wid::build_set_cmd(seq_join, wid::WID_JOIN_REQ_EXTENDED, WidVal::Str(d))
             }
+            // 148-byte descriptor whose 36-byte extension (after the 112-byte v11.3 part) carries
+            // the association IEs: RSN IE directly at [112..], or preceded by a length byte.
+            "148rsn112" => {
+                let mut d = base;
+                d.resize(148, 0);
+                let rsn = crate::eapol::WPA2_RSN_IE;
+                d[112..112 + rsn.len()].copy_from_slice(&rsn);
+                wid::build_set_cmd(seq_join, wid::WID_JOIN_REQ_EXTENDED, WidVal::Str(d))
+            }
+            "148lenrsn112" => {
+                let mut d = base;
+                d.resize(148, 0);
+                let rsn = crate::eapol::WPA2_RSN_IE;
+                d[112] = rsn.len() as u8;
+                d[113..113 + rsn.len()].copy_from_slice(&rsn);
+                wid::build_set_cmd(seq_join, wid::WID_JOIN_REQ_EXTENDED, WidVal::Str(d))
+            }
+            // Association IEs (our RSN IE) as their own WID in the same packet, then the 148 join.
+            "ie+148" => {
+                let mut d = base;
+                d.resize(148, 0);
+                wid::build_set_multi_cmd(
+                    seq_join,
+                    vec![
+                        (wid::WID_INFO_ELEMENT_ASSOCIATE, WidVal::Bin(crate::eapol::WPA2_RSN_IE.to_vec())),
+                        (wid::WID_JOIN_REQ_EXTENDED, WidVal::Str(d)),
+                    ],
+                )
+            }
             "mixed136" => {
                 let mut d = base;
                 d.resize(136, 0);
@@ -406,6 +435,53 @@ pub fn connect_wifi(
         match wait_for_connect(sdhci, chip, host_mode, &mut pending) {
             JoinOutcome::Connected => {
                 log::info!("wilcd: join layout '{variant}' associated");
+                // Linux queries the association info right after the connect indication
+                // (WID_ASSOC_RES_INFO, ~200 byte reply); do the same. Frames that arrive meanwhile
+                // (e.g. EAPOL msg 1/4) are stashed by the transport and moved to `pending`.
+                let seq_ai = transport::alloc_seq();
+                let q = wid::build_query_cmd(seq_ai, wid::WID_ASSOC_RES_INFO);
+                match transport::send_cmd_wait_resp_list(sdhci, chip, &q, seq_ai, Duration::from_secs(1)) {
+                    Ok(list) => log::info!(
+                        "wilcd: association info query: {} WID element(s), {} bytes",
+                        list.len(),
+                        list.iter().map(|(_, d)| d.len()).sum::<usize>()
+                    ),
+                    Err(e) => log::warn!("wilcd: association info query failed: {e}"),
+                }
+                for c in transport::take_stash() {
+                    if !c.is_cfg && !c.payload.is_empty() {
+                        pending.push(c.payload);
+                    }
+                }
+                if host_mode && variants.len() > 1 && idx + 1 < variants.len() {
+                    // Associated, but is the AP starting the 4-way handshake? Wait up to 3 s for msg 1/4.
+                    let t = Instant::now();
+                    let mut got = pending.iter().any(|f| crate::wpa::is_eapol(f));
+                    while !got && t.elapsed() < Duration::from_secs(3) {
+                        let mut chunks = transport::take_stash();
+                        if let Ok(Some(buf)) = transport::rx_packet(sdhci, chip) {
+                            chunks.extend(transport::parse_rx_chunks(&buf));
+                        }
+                        for c in chunks {
+                            if !c.is_cfg && !c.payload.is_empty() {
+                                got |= crate::wpa::is_eapol(&c.payload);
+                                pending.push(c.payload);
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    if !got {
+                        log::warn!("wilcd: join layout '{variant}': associated but no EAPOL msg 1/4 within 3 s; trying the next layout");
+                        let seq_dc = transport::alloc_seq();
+                        let dc = wid::build_set_cmd(seq_dc, wid::WID_DISCONNECT, WidVal::Char(0));
+                        let _ = transport::send_cmd_wait_resp(sdhci, chip, &dc, seq_dc, Duration::from_secs(1));
+                        pending.clear();
+                        thread::sleep(Duration::from_millis(500));
+                        transport::drain_rx(sdhci, chip);
+                        continue;
+                    }
+                    log::info!("wilcd: join layout '{variant}': EAPOL msg 1/4 seen");
+                }
                 return Ok(Connected { bssid: target_bssid, channel: target_channel, pending });
             }
             JoinOutcome::Failed(why) => {
@@ -430,13 +506,17 @@ fn join_variants() -> Vec<String> {
             .trim()
             .split(',')
             .map(|x| x.trim().to_string())
-            .filter(|x| matches!(x.as_str(), "148" | "mixed136" | "ref112" | "80"))
+            .filter(|x| matches!(x.as_str(), "148" | "148rsn112" | "148lenrsn112" | "ie+148" | "mixed136" | "ref112" | "80"))
             .collect();
         if !v.is_empty() {
             return v;
         }
     }
-    ["148", "mixed136", "ref112", "80"].iter().map(|s| s.to_string()).collect()
+    // Step 3: the plain 148-byte layout associates with firmware 16.1.2 but the AP then never
+    // starts the 4-way handshake (probably no RSN IE in the association request). Try layouts that
+    // carry the RSN IE; with the host supplicant each attempt must see EAPOL msg 1/4 within 3 s
+    // after the connect indication, else the next layout is tried.
+    ["ref112", "ie+148", "148rsn112", "148lenrsn112", "148"].iter().map(|s| s.to_string()).collect()
 }
 
 enum JoinOutcome {

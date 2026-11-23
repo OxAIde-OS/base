@@ -45,6 +45,7 @@ pub fn alloc_seq() -> u8 {
 }
 
 use sdhcid::sdhci::Sdhci;
+use crate::bus::Bus;
 use syscall::{Error, Result, EBADMSG, EBUSY, ETIMEDOUT};
 
 use crate::regs::{self, ChipModel};
@@ -58,22 +59,22 @@ pub fn chip_wakeup(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
         ChipModel::Wilc1000(_) => regs::WILC1000_CLK_STATUS_BIT, // 1 << 0 = 0x01
     };
 
-    let f0 = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
+    let f0 = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
     let mut wake_seq_trials = 5;
     let mut clk_stable = false;
 
     while wake_seq_trials > 0 {
         wake_seq_trials -= 1;
         // 1. Assert wakeup bit in Function 0 0xF0 (bit 0)
-        sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0 | regs::WILC_SDIO_WAKEUP_BIT)?;
+        sdhci.bus_cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0 | regs::WILC_SDIO_WAKEUP_BIT)?;
 
         // 2. Poll clock status bit
-        let mut clk_status = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
+        let mut clk_status = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
         let mut trials = 0;
         while (clk_status & clk_bit) == 0 && trials < 3 {
             trials += 1;
             thread::sleep(Duration::from_millis(1));
-            clk_status = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
+            clk_status = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
         }
 
         if (clk_status & clk_bit) != 0 {
@@ -82,20 +83,17 @@ pub fn chip_wakeup(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
         }
 
         // If clocks still OFF, reset wakeup bit to introduce a new edge on the next loop
-        let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0 & !regs::WILC_SDIO_WAKEUP_BIT);
+        let _ = sdhci.bus_cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0 & !regs::WILC_SDIO_WAKEUP_BIT);
         thread::sleep(Duration::from_millis(1));
     }
 
     if !clk_stable {
-        let f0_rb = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0xFF);
+        let f0_rb = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0xFF);
         log::warn!("wilcd: chip_wakeup clock stabilization failed (0xF0={f0_rb:#04x})");
     }
 
-    // 3. Ensure Function 0 VMM Table Control (0xF1) is 0x00 so CSA registers work
-    let cur_vmm = sdhci.cmd52_read(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG).unwrap_or(0);
-    if cur_vmm != 0 {
-        let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
-    }
+    // Function 0 0xF1 is NOT touched here: the Linux trace never writes 0xF1 <= 0 (only 0x05
+    // before a TX and 0x06 before an RX read), and clearing it disarms RX/VMM.
 
     Ok(())
 }
@@ -103,9 +101,9 @@ pub fn chip_wakeup(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
 /// Allow the chip to sleep by clearing bit 0 of Function 0 0xF0.
 /// Sourced strictly from Atmel v11.3 `at_pwr_dev_main.c:724-745` (`chip_allow_sleep`).
 pub fn chip_allow_sleep(sdhci: &mut Sdhci, _chip: ChipModel) -> Result<()> {
-    let f0 = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
+    let f0 = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
     if (f0 & regs::WILC_SDIO_WAKEUP_BIT) != 0 {
-        sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0 & !regs::WILC_SDIO_WAKEUP_BIT)?;
+        sdhci.bus_cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0 & !regs::WILC_SDIO_WAKEUP_BIT)?;
     }
     Ok(())
 }
@@ -122,6 +120,22 @@ pub fn acquire_bus(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
 #[inline]
 pub fn release_bus(sdhci: &mut Sdhci, chip: ChipModel) -> Result<()> {
     chip_allow_sleep(sdhci, chip)
+}
+
+/// Chunks that arrived while a command reply was awaited (EAPOL msg 1/4, 'I' status, 'N', ...).
+/// Consumers (handshake / adapter) take them with `take_stash` so nothing is lost.
+static STASH: std::sync::Mutex<Vec<RxChunk>> = std::sync::Mutex::new(Vec::new());
+
+pub fn stash_chunk(c: RxChunk) {
+    if let Ok(mut s) = STASH.lock() {
+        if s.len() < 64 {
+            s.push(c);
+        }
+    }
+}
+
+pub fn take_stash() -> Vec<RxChunk> {
+    STASH.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default()
 }
 
 /// A parsed packet chunk received from the WILC chip.
@@ -159,7 +173,7 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
         let tx_ctrl_start = Instant::now();
         let mut tx_ctrl_ready = false;
         while tx_ctrl_start.elapsed() < Duration::from_millis(50) {
-            let tx_ctrl = sdhci.wilc_read_reg(regs::WILC_HOST_TX_CTRL).unwrap_or(0xFFFF_FFFF);
+            let tx_ctrl = sdhci.bus_wilc_read_reg(regs::WILC_HOST_TX_CTRL).unwrap_or(0xFFFF_FFFF);
             if (tx_ctrl & 0x1) == 0 {
                 tx_ctrl_ready = true;
                 break;
@@ -168,7 +182,7 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
         }
         if !tx_ctrl_ready {
             log::warn!("wilcd: WILC_HOST_TX_CTRL bit 0 not 0 after 50 ms; forcing 0");
-            let _ = sdhci.wilc_write_reg(regs::WILC_HOST_TX_CTRL, 0);
+            let _ = sdhci.bus_wilc_write_reg(regs::WILC_HOST_TX_CTRL, 0);
         }
 
         // Step 4: Build VMM table entry: (vmm_sz / 4) | (1 << 10) for config packet
@@ -181,16 +195,16 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
         table_bytes[4..8].copy_from_slice(&0u32.to_le_bytes());
         sdhci.wilc_write_block(regs::WILC_VMM_TBL_RX_SHADOW_BASE, &table_bytes)?;
 
-        let rb_d0000 = sdhci.wilc_read_reg(regs::WILC_VMM_TBL_RX_SHADOW_BASE).unwrap_or(0);
+        let rb_d0000 = sdhci.bus_wilc_read_reg(regs::WILC_VMM_TBL_RX_SHADOW_BASE).unwrap_or(0);
         log::info!(
             "wilcd: wrote VMM table to 0xD0000: entry={vmm_entry:#010x} (readback {rb_d0000:#010x})"
         );
 
         // Step 6: Clear WILC_HOST_VMM_CTL (0x1078) to 0 (wilc_wlan.c line 1023)
-        sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0000)?;
+        sdhci.bus_wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0x0000_0000)?;
 
         // Step 7: Interrupt firmware via WILC_INTERRUPT_CORTUS_0 (0x10A8) = 1 (wilc_wlan.c line 1030)
-        sdhci.wilc_write_reg(regs::WILC_INTERRUPT_CORTUS_0, 1)?;
+        sdhci.bus_wilc_write_reg(regs::WILC_INTERRUPT_CORTUS_0, 1)?;
         log::info!("wilcd: signaled firmware via CORTUS_0 (0x10A8 = 1)");
 
         // Step 8: Poll WILC_INTERRUPT_CORTUS_0 (0x10A8) until 0 (wilc_wlan.c lines 1038-1054)
@@ -202,10 +216,10 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
 
         while poll_start.elapsed() < poll_timeout {
             poll_count += 1;
-            let db_val = sdhci.wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(1);
+            let db_val = sdhci.bus_wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(1);
             if db_val == 0 {
                 db_cleared = true;
-                let vmm_ctl = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0);
+                let vmm_ctl = sdhci.bus_wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0);
                 entries = (vmm_ctl >> 3) & 0x3F;
                 log::info!(
                     "wilcd: CORTUS_0 cleared in {:?} (poll {poll_count}): HOST_VMM_CTL={vmm_ctl:#010x} -> entries={entries}",
@@ -217,8 +231,8 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
         }
 
         if !db_cleared {
-            let db_val = sdhci.wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(0xDEAD_BEEF);
-            let vmm_ctl = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0xDEAD_BEEF);
+            let db_val = sdhci.bus_wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(0xDEAD_BEEF);
+            let vmm_ctl = sdhci.bus_wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0xDEAD_BEEF);
             log::warn!(
                 "wilcd: VMM doorbell not cleared in 200 ms: CORTUS_0(0x10A8)={db_val:#010x}, HOST_VMM_CTL={vmm_ctl:#010x}; attempting send with 1 entry fallback"
             );
@@ -232,13 +246,12 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
         log::info!("wilcd: VMM ready to transmit {vmm_sz} bytes ({entries} chip buffer entries available)");
 
         // Step 9: Enable VMM TX DMA mode on Function 0 (0xF1 = 0x05)
-        sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_TX_VMM)?;
+        sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_TX_VMM)?;
 
         // Step 10: Transfer packet via CMD53 to Function 1 Port 0 (wilc_wlan.c line 1189)
-        let tx_res = sdhci.cmd53_write(1, 0x00, true, &txb);
+        let tx_res = sdhci.bus_cmd53_write(1, 0x00, true, &txb);
 
-        // Step 11: Always restore Function 0 0xF1 to 0x00 immediately after transfer
-        let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
+        // (Linux never writes 0xF1 <= 0 after a transfer, so neither do we.)
 
         tx_res?;
         log::info!("wilcd: transmitted {vmm_sz} bytes (payload {payload_len} bytes) to Function 1 port 0");
@@ -257,23 +270,24 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
     acquire_bus(sdhci, chip)?;
 
     let res = (|| -> Result<Option<Vec<u8>>> {
-        // 1. Read interrupt status flag from Function 1 0x04 (wilc_sdio.c:750-760)
-        let irq = sdhci.cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0);
-        // In-band SDIO IRQ: DATA_INT_EXT is bit 0 of Fn1 0x04. If not asserted, no packet pending.
+        // 1. Read the DMA word count (Function 0 0xF2/0xF3) FIRST and the interrupt flag second,
+        //    exactly like the Linux trace and v11.3 wilc_wlan_handle_rxq: back-to-back packets are
+        //    detected from the size register (the DATA_INT flag is not always re-asserted).
+        let sz_lo = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)?;
+        let sz_hi = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)?;
+        let mut word_count = (sz_lo as u32) | ((sz_hi as u32) << 8);
+        let irq = sdhci.bus_cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0);
+
+        // Linux reads only when the size is non-zero AND the DATA_INT flag (Fn1 0x04 bit 0) is set.
         if (irq & 1) == 0 {
             return Ok(None);
         }
 
-        // 2. Read DMA word count from Function 0 0xF2/0xF3 (wilc_sdio.c:702-725)
-        let sz_lo = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)?;
-        let sz_hi = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)?;
-        let mut word_count = (sz_lo as u32) | ((sz_hi as u32) << 8);
-
         // Retry reading size if interrupt bit is set but size is zero (wilc_wlan.c:1366-1377)
         if word_count == 0 {
             for _ in 0..10 {
-                let lo = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)?;
-                let hi = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)?;
+                let lo = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO)?;
+                let hi = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI)?;
                 word_count = (lo as u32) | ((hi as u32) << 8);
                 if word_count > 0 {
                     break;
@@ -289,15 +303,37 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
         let byte_count = (word_count & 0x7FFF) * 4;
 
         // 3. Enable VMM RX mode: write ENABLE_RX_VMM (0x06) to Function 0 0xF1 (wilc_wlan.c line 1402)
-        sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_RX_VMM)?;
+        sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_RX_VMM)?;
 
         let mut buf = vec![0u8; byte_count as usize];
-        let rx_res = sdhci.cmd53_read(1, 0x00, true, &mut buf);
+        let rx_res = sdhci.bus_cmd53_read(1, 0x00, true, &mut buf);
 
-        // 4. Always restore Function 0 0xF1 to 0x00 immediately after transfer
-        let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
+
 
         rx_res?;
+
+        // Guard against a stuck size register re-delivering the same buffer. The WHOLE buffer is
+        // compared (config replies of equal size differ only in the sequence id deep inside, so a
+        // header-only comparison produced false positives in step 5).
+        {
+            if let Ok(mut g) = RX_REPEAT.lock() {
+                if g.0 == buf {
+                    g.1 += 1;
+                } else {
+                    g.0 = buf.clone();
+                    g.1 = 1;
+                }
+                if g.1 >= 3 {
+                    if g.1 == 3 {
+                        log::error!(
+                            "wilcd: RX: identical {word_count}-word packet read {} times in a row (stale size register?); ignoring it",
+                            g.1
+                        );
+                    }
+                    return Ok(None);
+                }
+            }
+        }
 
         log::info!(
             "wilcd: received RX packet ({} words / {} bytes, IRQ={irq:#04x})",
@@ -310,6 +346,19 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
 
     let _ = release_bus(sdhci, chip);
     res
+}
+
+/// (whole last RX buffer, repeat count), for the stale-read guard.
+static RX_REPEAT: std::sync::Mutex<(Vec<u8>, u32)> = std::sync::Mutex::new((Vec::new(), 0));
+
+/// Diagnostic: (Function 1 interrupt flag byte, pending RX size in words) without reading data.
+pub fn rx_status(sdhci: &mut Sdhci, chip: ChipModel) -> (u8, u32) {
+    let _ = acquire_bus(sdhci, chip);
+    let lo = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO).unwrap_or(0xff);
+    let hi = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI).unwrap_or(0xff);
+    let irq = sdhci.bus_cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0xff);
+    let _ = release_bus(sdhci, chip);
+    (irq, (lo as u32) | ((hi as u32) << 8))
 }
 
 /// Drain any pending packets from the chip's receive queue with strict bounds.
@@ -501,26 +550,26 @@ pub fn wait_mac_ready(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
         acquire_bus(sdhci, chip)?;
 
         // Diagnostic registers per v11.3 reference:
-        let r1400 = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0xFFFF_FFFF);
-        let r14a0 = sdhci.wilc_read_reg(regs::WILC_GP_REG_1).unwrap_or(0xFFFF_FFFF);
-        let r1428 = sdhci.wilc_read_reg(regs::WILC_MISC).unwrap_or(0xFFFF_FFFF);
-        let r149c = sdhci.wilc_read_reg(regs::WILC_GP_REG_0).unwrap_or(0xFFFF_FFFF);
-        let r207ac = sdhci.wilc_read_reg(regs::WILC_BOOTROM_STS).unwrap_or(0xFFFF_FFFF);
-        let r10a8 = sdhci.wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(0xFFFF_FFFF);
-        let r1118 = sdhci.wilc_read_reg(regs::WILC_CORTUS_RESET_MUX).unwrap_or(0xFFFF_FFFF);
+        let r1400 = sdhci.bus_wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0xFFFF_FFFF);
+        let r14a0 = sdhci.bus_wilc_read_reg(regs::WILC_GP_REG_1).unwrap_or(0xFFFF_FFFF);
+        let r1428 = sdhci.bus_wilc_read_reg(regs::WILC_MISC).unwrap_or(0xFFFF_FFFF);
+        let r149c = sdhci.bus_wilc_read_reg(regs::WILC_GP_REG_0).unwrap_or(0xFFFF_FFFF);
+        let r207ac = sdhci.bus_wilc_read_reg(regs::WILC_BOOTROM_STS).unwrap_or(0xFFFF_FFFF);
+        let r10a8 = sdhci.bus_wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(0xFFFF_FFFF);
+        let r1118 = sdhci.bus_wilc_read_reg(regs::WILC_CORTUS_RESET_MUX).unwrap_or(0xFFFF_FFFF);
 
         // Read in-band IRQ status: Function 1 0x04 (wilc_sdio.c non-GPIO sdio_read_int)
-        let fn1_irq = sdhci.cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0xFF);
+        let fn1_irq = sdhci.bus_cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0xFF);
         // Read out-of-band GPIO-variant IRQ status: Function 0 0xFE (wilc_sdio.c GPIO sdio_read_int)
-        let fn0_fe = sdhci.cmd52_read(0, regs::WILC3000_SDIO_IRQ_REG).unwrap_or(0xFF);
+        let fn0_fe = sdhci.bus_cmd52_read(0, regs::WILC3000_SDIO_IRQ_REG).unwrap_or(0xFF);
         // Read DMA word count: Function 0 0xF2 (sz_lo), 0xF3 (sz_hi)
-        let sz_lo = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO).unwrap_or(0xFF);
-        let sz_hi = sdhci.cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI).unwrap_or(0xFF);
+        let sz_lo = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_LO).unwrap_or(0xFF);
+        let sz_hi = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_DATA_SZ_HI).unwrap_or(0xFF);
         let word_count = (sz_lo as u32) | ((sz_hi as u32) << 8);
 
         // Memory sample to see if CPU has executed and modified code/data RAM
-        let c0 = sdhci.wilc_read_reg(0x60000).unwrap_or(0);
-        let d0 = sdhci.wilc_read_reg(0x30068).unwrap_or(0);
+        let c0 = sdhci.bus_wilc_read_reg(0x60000).unwrap_or(0);
+        let d0 = sdhci.bus_wilc_read_reg(0x30068).unwrap_or(0);
 
         log::info!(
             "wilcd: poll #{poll_count} ({:?}): 0x1400={r1400:#010x} 0x14A0={r14a0:#010x} 0x1428={r1428:#010x} 0x149C={r149c:#010x} 0x207AC={r207ac:#010x} 0x10A8={r10a8:#010x} 0x1118={r1118:#010x} | Fn1:0x04={fn1_irq:#04x} Fn0:0xFE={fn0_fe:#04x} sz={sz_lo:#04x}/{sz_hi:#04x}({word_count}) | mem: [0x60000]={c0:#010x} [0x30068]={d0:#010x}",
@@ -530,11 +579,10 @@ pub fn wait_mac_ready(sdhci: &mut Sdhci, chip: ChipModel, timeout: Duration) -> 
         let rx_buf_opt = if (fn1_irq & 1) != 0 && word_count > 0 {
             let byte_count = (word_count & 0x7FFF) * 4;
             // Enable VMM RX mode: write ENABLE_RX_VMM (0x06) to Function 0 0xF1 (wilc_wlan.c line 1402)
-            sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_RX_VMM)?;
+            sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_RX_VMM)?;
             let mut buf = vec![0u8; byte_count as usize];
-            let rx_res = sdhci.cmd53_read(1, 0x00, true, &mut buf);
-            // Restore Function 0 0xF1 to 0x00 immediately
-            let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
+            let rx_res = sdhci.bus_cmd53_read(1, 0x00, true, &mut buf);
+
             match rx_res {
                 Ok(()) => Some(buf),
                 Err(e) => {
@@ -605,14 +653,14 @@ pub fn deinit_chip(sdhci: &mut Sdhci, chip: ChipModel) {
     //    Reset the chip while maintaining bus state before clearing CPU reset bit.
     let reset_bits = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 8) | (1 << 9) |
                      (1 << 20) | (1 << 26) | (1 << 29) | (1 << 30) | (1 << 31);
-    let _ = sdhci.wilc_write_reg(regs::WILC_GLB_RESET_0, reset_bits);
-    let _ = sdhci.wilc_write_reg(regs::WILC_GLB_RESET_0, !(1 << 10));
-    let rb = sdhci.wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0);
+    let _ = sdhci.bus_wilc_write_reg(regs::WILC_GLB_RESET_0, reset_bits);
+    let _ = sdhci.bus_wilc_write_reg(regs::WILC_GLB_RESET_0, !(1 << 10));
+    let rb = sdhci.bus_wilc_read_reg(regs::WILC_GLB_RESET_0).unwrap_or(0);
     log::info!("wilcd: deinit_chip: hardware reset & CPU halted: 0x1400 = {rb:#010x}");
 
     // 3. Clear 0xF0 and 0xF1 to fully disarm wakeup BEFORE card reset
-    let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, 0x00);
-    let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
+    let _ = sdhci.bus_cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, 0x00);
+    let _ = sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
     log::info!("wilcd: deinit_chip: cleared 0xF0 and 0xF1 wakeup registers");
 
     // 4. Release bus allowing sleep
@@ -622,7 +670,7 @@ pub fn deinit_chip(sdhci: &mut Sdhci, chip: ChipModel) {
     //    This resets bus width to 1-bit, disables functions, restores card to power-on state.
     //    The card may not reply to this write; result is ignored per reference.
     //    After this write, the card is unselected and in 1-bit state so no further CMD52 writes succeed.
-    let _ = sdhci.cmd52_write(0, 0x06, 0x08);
+    let _ = sdhci.bus_cmd52_write(0, 0x06, 0x08);
     log::info!("wilcd: deinit_chip: SDIO card reset via CCCR 0x06 = 0x08 (RES)");
 
     log::info!("wilcd: deinit_chip: done; card is now in 1-bit power-on state");
@@ -662,7 +710,7 @@ pub fn vmm_tx_data_packet(
         let tx_ctrl_start = Instant::now();
         let mut tx_ctrl_ready = false;
         while tx_ctrl_start.elapsed() < Duration::from_millis(50) {
-            let tx_ctrl = sdhci.wilc_read_reg(regs::WILC_HOST_TX_CTRL).unwrap_or(0xFFFF_FFFF);
+            let tx_ctrl = sdhci.bus_wilc_read_reg(regs::WILC_HOST_TX_CTRL).unwrap_or(0xFFFF_FFFF);
             if (tx_ctrl & 0x1) == 0 {
                 tx_ctrl_ready = true;
                 break;
@@ -675,14 +723,14 @@ pub fn vmm_tx_data_packet(
         }
 
         let vmm_entry = (vmm_sz as u32 / 4) & 0x3FF;
-        sdhci.wilc_write_reg(regs::WILC_VMM_TBL_RX_SHADOW_BASE, vmm_entry)?;
-        sdhci.wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0)?;
-        sdhci.wilc_write_reg(regs::WILC_INTERRUPT_CORTUS_0, 1)?;
+        sdhci.bus_wilc_write_reg(regs::WILC_VMM_TBL_RX_SHADOW_BASE, vmm_entry)?;
+        sdhci.bus_wilc_write_reg(regs::WILC_HOST_VMM_CTL, 0)?;
+        sdhci.bus_wilc_write_reg(regs::WILC_INTERRUPT_CORTUS_0, 1)?;
 
         let cortus_start = Instant::now();
         let mut cortus_cleared = false;
         while cortus_start.elapsed() < Duration::from_millis(50) {
-            let val = sdhci.wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(1);
+            let val = sdhci.bus_wilc_read_reg(regs::WILC_INTERRUPT_CORTUS_0).unwrap_or(1);
             if val == 0 {
                 cortus_cleared = true;
                 break;
@@ -695,16 +743,15 @@ pub fn vmm_tx_data_packet(
             return Err(Error::new(ETIMEDOUT));
         }
 
-        let host_vmm = sdhci.wilc_read_reg(regs::WILC_HOST_VMM_CTL)?;
+        let host_vmm = sdhci.bus_wilc_read_reg(regs::WILC_HOST_VMM_CTL)?;
         let entries = (host_vmm >> 3) & 0x1F;
         if entries == 0 {
             log::warn!("wilcd: data TX: HOST_VMM_CTL reports 0 entries");
             return Err(Error::new(EBUSY));
         }
 
-        sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_TX_VMM)?;
-        let tx_res = sdhci.cmd53_write(1, 0x00, true, &txb);
-        let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, 0x00);
+        sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_TX_VMM)?;
+        let tx_res = sdhci.bus_cmd53_write(1, 0x00, true, &txb);
         tx_res?;
 
         Ok(())
@@ -773,11 +820,14 @@ pub fn send_cmd_wait_resp_list(
                     }
                 } else {
                     log::info!(
-                        "wilcd: received non-matching packet while waiting for seq {expected_seq}: msg_type={:#04x} ('{}'), msg_id={}",
+                        "wilcd: received non-matching packet while waiting for seq {expected_seq}: is_cfg={}, msg_type={:#04x} ('{}'), msg_id={}, len={} (stashed)",
+                        chunk.is_cfg,
                         chunk.msg_type,
                         chunk.msg_type as char,
-                        chunk.msg_id
+                        chunk.msg_id,
+                        chunk.payload.len()
                     );
+                    stash_chunk(chunk);
                 }
             }
         }

@@ -24,6 +24,7 @@
 #[allow(dead_code)]
 #[path = "../../bwfmd/src/crypto.rs"]
 mod crypto;
+mod bus;
 mod connect;
 #[allow(dead_code)]
 #[path = "../../bwfmd/src/eapol.rs"]
@@ -45,6 +46,7 @@ use std::time::Duration;
 
 use dt_interface::{DtDevice, Tree};
 use sdhcid::sdhci::{IrqWait, Sdhci};
+use crate::bus::Bus;
 
 use crate::regs::ChipModel;
 
@@ -90,13 +92,13 @@ fn find_firmware(chip: ChipModel, explicit_path: Option<&str>) -> Option<PathBuf
 }
 
 fn chip_pre_probe_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
-    let f0_init = sdhci.cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
-    let _ = sdhci.cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0_init | regs::WILC_SDIO_WAKEUP_BIT);
+    let f0_init = sdhci.bus_cmd52_read(0, regs::WILC_SDIO_WAKEUP_REG).unwrap_or(0);
+    let _ = sdhci.bus_cmd52_write(0, regs::WILC_SDIO_WAKEUP_REG, f0_init | regs::WILC_SDIO_WAKEUP_BIT);
 
     for _ in 0..10 {
         thread::sleep(Duration::from_millis(1));
-        let r_f0 = sdhci.cmd52_read(0, regs::WILC3000_CLK_STATUS_REG).unwrap_or(0);
-        let r_f1 = sdhci.cmd52_read(0, regs::WILC1000_CLK_STATUS_REG).unwrap_or(0);
+        let r_f0 = sdhci.bus_cmd52_read(0, regs::WILC3000_CLK_STATUS_REG).unwrap_or(0);
+        let r_f1 = sdhci.bus_cmd52_read(0, regs::WILC1000_CLK_STATUS_REG).unwrap_or(0);
         if (r_f0 & regs::WILC3000_CLK_STATUS_BIT) != 0 || (r_f1 & regs::WILC1000_CLK_STATUS_BIT) != 0 {
             break;
         }
@@ -109,6 +111,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("net", "wilc", "wilcd", common::output_level(), common::file_level());
     log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 22: Correct config framing, active scan queue drain, SSID padding fix, factory efuse MAC)");
 
+    bus::init_trace();
     let device = DtDevice::from_env().expect("wilcd: not started by hwd (no HWD_DT_PATH)");
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
         let tree = Tree::parse(&dtb).ok()?;
@@ -178,12 +181,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let _ = chip_pre_probe_wakeup(&mut sdhci);
 
     // 3. Read Chip ID
-    let chip_id_3000 = sdhci.wilc_read_reg(regs::WILC3000_CHIP_ID_REG);
+    let chip_id_3000 = sdhci.bus_wilc_read_reg(regs::WILC3000_CHIP_ID_REG);
     let chip = match chip_id_3000 {
         Ok(id) if ChipModel::from_id(id).is_some() => ChipModel::from_id(id).unwrap(),
         Ok(id) => {
             log::warn!("wilcd: 0x3B0000 read {id:#010x}, trying 0x1000");
-            match sdhci.wilc_read_reg(regs::WILC1000_CHIP_ID_REG) {
+            match sdhci.bus_wilc_read_reg(regs::WILC1000_CHIP_ID_REG) {
                 Ok(id2) if ChipModel::from_id(id2).is_some() => ChipModel::from_id(id2).unwrap(),
                 Ok(id2) => {
                     log::error!("wilcd: unrecognized chip id (0x3B0000={id:#010x}, 0x1000={id2:#010x})");
@@ -199,7 +202,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
         Err(err) => {
             log::warn!("wilcd: 0x3B0000 read failed: {err}; trying 0x1000");
-            let chip_id_1000 = sdhci.wilc_read_reg(regs::WILC1000_CHIP_ID_REG);
+            let chip_id_1000 = sdhci.bus_wilc_read_reg(regs::WILC1000_CHIP_ID_REG);
             match chip_id_1000 {
                 Ok(id) if ChipModel::from_id(id).is_some() => ChipModel::from_id(id).unwrap(),
                 Ok(id) => {

@@ -24,6 +24,7 @@
 //! Sourced from Atmel WILC3000 Linux driver release v11.3 (wilc_wlan.c:1114-1152, 1240-1300).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::process;
@@ -34,6 +35,60 @@ use driver_network::{NetworkAdapter, NetworkScheme};
 use event::{user_data, EventFlags, EventQueue};
 use sdhcid::sdhci::Sdhci;
 use syscall::{Error, Result};
+
+/// Frames waiting for the poll loop to put them on the bus (write_packet never touches the bus).
+const TX_QUEUE_MAX: usize = 64;
+/// Upper bound on bus time spent sending queued frames per poll_hw call.
+const TX_BUDGET: Duration = Duration::from_millis(30);
+
+// Main-thread progress markers for the hang monitor.
+static PHASE: AtomicU32 = AtomicU32::new(0);
+static PHASE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+const PH_IDLE: u32 = 1;
+const PH_RX: u32 = 2;
+const PH_TX: u32 = 3;
+const PH_SCHEME: u32 = 4;
+
+fn mark(phase: u32) {
+    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    PHASE.store(phase, Ordering::Relaxed);
+    PHASE_SINCE_MS.store(now, Ordering::Relaxed);
+}
+
+/// Separate thread: logs once per stall when the main loop stays in one phase for 3 s.
+fn spawn_hang_monitor() {
+    let _ = thread::Builder::new().name("wilcd-hang".into()).spawn(|| {
+        let mut reported: u64 = u64::MAX;
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+            let since = PHASE_SINCE_MS.load(Ordering::Relaxed);
+            let phase = PHASE.load(Ordering::Relaxed);
+            if phase == 0 {
+                continue;
+            }
+            if now.saturating_sub(since) >= 3000 && reported != since {
+                reported = since;
+                log::error!(
+                    "wilcd: [HANG] main loop in phase {} ({}) for {} ms",
+                    phase,
+                    match phase {
+                        PH_IDLE => "event queue wait",
+                        PH_RX => "RX poll",
+                        PH_TX => "TX drain",
+                        PH_SCHEME => "scheme tick",
+                        _ => "?",
+                    },
+                    now - since
+                );
+            } else if now.saturating_sub(since) < 3000 && reported != u64::MAX {
+                log::warn!("wilcd: [HANG] main loop moving again (phase {phase})");
+                reported = u64::MAX;
+            }
+        }
+    });
+}
 
 use crate::regs::ChipModel;
 use crate::transport;
@@ -51,6 +106,11 @@ pub struct WilcdAdapter {
     pub last_stats_log: Instant,
     /// Host WPA2 supplicant (None when the firmware's internal supplicant is used).
     pub wpa: Option<crate::wpa::Wpa>,
+    pub tx_queue: VecDeque<Vec<u8>>,
+    pub tx_queue_drops: u64,
+    pub tx_errors: u64,
+    pub write_calls: u64,
+    pub read_calls: u64,
 }
 
 impl WilcdAdapter {
@@ -73,15 +133,30 @@ impl WilcdAdapter {
             rx_bytes: 0,
             last_stats_log: Instant::now(),
             wpa,
+            tx_queue: VecDeque::new(),
+            tx_queue_drops: 0,
+            tx_errors: 0,
+            write_calls: 0,
+            read_calls: 0,
         }
     }
 
     pub fn poll_hw(&mut self) {
+        mark(PH_RX);
         let mut packets = 0;
-        while packets < 16 {
-            match transport::rx_packet(&mut self.sdhci, self.chip) {
+        let mut reads = 0;
+        let mut stashed = transport::take_stash();
+        while packets < 16 && reads < 16 {
+            reads += 1;
+            let rx = if stashed.is_empty() {
+                transport::rx_packet(&mut self.sdhci, self.chip)
+            } else {
+                Ok(Some(Vec::new()))
+            };
+            match rx {
                 Ok(Some(buf)) => {
-                    let chunks = transport::parse_rx_chunks(&buf);
+                    let mut chunks = std::mem::take(&mut stashed);
+                    chunks.extend(transport::parse_rx_chunks(&buf));
                     for chunk in chunks {
                         if !chunk.is_cfg && !chunk.payload.is_empty() {
                             if crate::wpa::is_eapol(&chunk.payload) {
@@ -121,14 +196,38 @@ impl WilcdAdapter {
             }
         }
 
+        // Put queued frames on the bus (bounded by count and time).
+        mark(PH_TX);
+        let tx_start = Instant::now();
+        let mut sent = 0;
+        while sent < 8 && tx_start.elapsed() < TX_BUDGET && self.associated {
+            let Some(frame) = self.tx_queue.pop_front() else { break };
+            match transport::vmm_tx_data_packet(&mut self.sdhci, self.chip, &frame, &self.bssid) {
+                Ok(()) => self.tx_bytes += frame.len(),
+                Err(e) => {
+                    self.tx_errors += 1;
+                    if self.tx_errors <= 5 {
+                        log::warn!("wilcd: data TX failed ({e}); frame dropped");
+                    }
+                }
+            }
+            sent += 1;
+        }
+        mark(PH_SCHEME);
+
         if self.last_stats_log.elapsed() >= Duration::from_secs(10) {
             self.last_stats_log = Instant::now();
             log::info!(
-                "wilcd: [STATS 10s] TX: {} bytes | RX: {} bytes | pending_rx: {} | associated: {}",
+                "wilcd: [STATS 10s] TX: {} bytes | RX: {} bytes | pending_rx: {} | associated: {} | txq {} drops {} errors {} | scheme calls: write {} read {}",
                 self.tx_bytes,
                 self.rx_bytes,
                 self.rx_queue.len(),
-                self.associated
+                self.associated,
+                self.tx_queue.len(),
+                self.tx_queue_drops,
+                self.tx_errors,
+                self.write_calls,
+                self.read_calls
             );
         }
     }
@@ -136,10 +235,12 @@ impl WilcdAdapter {
 
 impl NetworkAdapter for WilcdAdapter {
     fn link_up(&mut self) -> Option<bool> {
+        log::info!("wilcd: scheme call: link_up() -> {}", self.associated);
         Some(self.associated)
     }
 
     fn mac_address(&mut self) -> [u8; 6] {
+        log::info!("wilcd: scheme call: mac_address()");
         self.mac
     }
 
@@ -149,6 +250,10 @@ impl NetworkAdapter for WilcdAdapter {
 
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
         if let Some(pkt) = self.rx_queue.pop_front() {
+            self.read_calls += 1;
+            if self.read_calls <= 5 {
+                log::info!("wilcd: scheme call: read_packet() -> {} bytes", pkt.len());
+            }
             let len = pkt.len().min(buf.len());
             buf[..len].copy_from_slice(&pkt[..len]);
             Ok(Some(len))
@@ -157,13 +262,26 @@ impl NetworkAdapter for WilcdAdapter {
         }
     }
 
+    /// Never touches the bus: frames are queued and sent from the poll loop, so smolnetd (and with it
+    /// the other adapters) can never be blocked by this driver. A full queue drops the frame.
     fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
+        self.write_calls += 1;
+        if self.write_calls <= 5 || self.write_calls % 100 == 0 {
+            let et = if buf.len() >= 14 { u16::from_be_bytes([buf[12], buf[13]]) } else { 0 };
+            log::info!(
+                "wilcd: scheme call: write_packet({} bytes, ethertype {et:#06x}) [call #{}]",
+                buf.len(),
+                self.write_calls
+            );
+        }
         if !self.associated {
             return Err(Error::new(syscall::ENETDOWN));
         }
-
-        transport::vmm_tx_data_packet(&mut self.sdhci, self.chip, buf, &self.bssid)?;
-        self.tx_bytes += buf.len();
+        if self.tx_queue.len() >= TX_QUEUE_MAX {
+            self.tx_queue_drops += 1;
+            return Ok(buf.len());
+        }
+        self.tx_queue.push_back(buf.to_vec());
         Ok(buf.len())
     }
 }
@@ -206,7 +324,9 @@ pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
 
     let mut drain = [0u8; 64];
     let mut event_queue = event_queue;
+    spawn_hang_monitor();
     loop {
+        mark(PH_IDLE);
         let event = match event_queue.next() {
             Some(Ok(event)) => event,
             Some(Err(e)) if e.errno() == syscall::EINTR => continue,
@@ -222,6 +342,7 @@ pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
         }
 
         scheme.adapter_mut().poll_hw();
+        mark(PH_SCHEME);
         let _ = scheme.tick();
     }
 
