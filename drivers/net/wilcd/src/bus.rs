@@ -1,60 +1,171 @@
-//! Traced SDIO bus access. With /etc/net/wilc-trace present, every CMD52/CMD53 wilcd issues is
-//! logged in the format of tools-local/decode-mmc-trace.py so it can be diffed against the Linux
-//! traces (handoff/wilc-trace/*.decoded.txt). Only arguments and the CMD52 byte are logged, never
-//! CMD53 data. Register accesses through the CSA window appear as the same CMD52 0x10c/d/e writes
-//! plus CMD53 fn0 0x10f as in the Linux traces.
+//! Traced SDIO bus access. Every CMD52/CMD53 wilcd issues is recorded in memory (a ring of up to
+//! 200 000 entries, a few hundred ns per command) and a background thread writes them to a FILE
+//! (never to the log/serial console, so tracing does not change the timing):
+//! `/tmp/wilc-trace.txt`, else `/var/log/wilc-trace.txt`. Lines use the decode-mmc-trace.py format
+//! (`    12.345 ms  CMD52 W fn0 0x000f1 <= 0x06 -> 0x06`, time = ms since wilcd start). Only arguments and
+//! the CMD52 byte are recorded, never CMD53 data (so no SSID, BSSID, PSK, PMK or key bytes).
 //!
-//! Log lines look like: `wtrace      12.345 ms  CMD52 W fn0 0x000f1 <= 0x06 -> 0x06`.
+//! The writer is enabled by /etc/net/wilc-trace (looked for every second; the root fs, and so that
+//! file, appears after wilcd has started, but recording runs from the start):
+//!   `full` (or any content other than `post`): write everything recorded since wilcd start
+//!                      (as long as it is still in the ring), then keep appending;
+//!   `post`             write only commands after the handshake completed (`start_recording`).
+//! Log output is limited to one line when the file is opened and one line a minute with the count.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use sdhcid::sdhci::Sdhci;
 use syscall::Result;
 
-static TRACE: AtomicBool = AtomicBool::new(false);
+const RING_MAX: usize = 200_000;
 static T0: OnceLock<Instant> = OnceLock::new();
+static ENTRIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Compile-time switch: set to true to trace from the very first access (initfs, before /etc exists).
-const TRACE_ALWAYS: bool = false;
-static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+/// One recorded bus command (formatted only when written to the file).
+#[derive(Clone, Copy)]
+struct Rec {
+    t_us: u64,
+    kind: u8, // 0 CMD52 R, 1 CMD52 W, 2 CMD53 R, 3 CMD53 W
+    func: u8,
+    inc: bool,
+    err: bool,
+    block: u16,
+    addr: u32,
+    a: u32, // CMD52: written value; CMD53: byte count
+    b: u32, // CMD52: response byte
+}
+
+struct Recorder {
+    buf: VecDeque<Rec>,
+    /// Sequence number of buf[0]; the next entry gets base_seq + buf.len().
+    base_seq: u64,
+    /// In 'post' mode: sequence number at which recording of interest started.
+    post_start: Option<u64>,
+}
+static REC: Mutex<Recorder> = Mutex::new(Recorder { buf: VecDeque::new(), base_seq: 0, post_start: None });
 
 pub fn init_trace() {
     T0.get_or_init(Instant::now);
-    if TRACE_ALWAYS {
-        TRACE.store(true, Ordering::Relaxed);
-    }
-    check_trace_file();
+    let _ = std::thread::Builder::new().name("wilcd-trace-writer".into()).spawn(writer_thread);
 }
 
-fn check_trace_file() {
-    if std::path::Path::new("/etc/net/wilc-trace").exists() && !TRACE.swap(true, Ordering::Relaxed) {
-        log::info!("wilcd: bus trace enabled (/etc/net/wilc-trace): logging every CMD52/CMD53 as 'wtrace'");
+fn now_us() -> u64 {
+    T0.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+fn emit(r: Rec) {
+    ENTRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut g) = REC.lock() {
+        if g.buf.len() >= RING_MAX {
+            g.buf.pop_front();
+            g.base_seq += 1;
+        }
+        g.buf.push_back(r);
     }
 }
 
-/// wilcd starts from initfs, before the root filesystem (and /etc/net/wilc-trace) is mounted, so
-/// until the trace is on the file is looked for again every 2 s.
-fn tracing() -> bool {
-    if TRACE.load(Ordering::Relaxed) {
-        return true;
+/// Call right after the handshake completes ('post' mode writes only what follows).
+pub fn start_recording() {
+    if let Ok(mut g) = REC.lock() {
+        let end = g.base_seq + g.buf.len() as u64;
+        g.post_start = Some(end);
     }
-    let now = ms() as u64;
-    if now.saturating_sub(LAST_CHECK_MS.load(Ordering::Relaxed)) >= 2000 {
-        LAST_CHECK_MS.store(now, Ordering::Relaxed);
-        check_trace_file();
-    }
-    TRACE.load(Ordering::Relaxed)
 }
 
-fn ms() -> f64 {
-    T0.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+fn format_rec(r: &Rec) -> String {
+    let t = r.t_us as f64 / 1000.0;
+    match r.kind {
+        0 => format!("{t:10.3} ms  CMD52 R fn{} 0x{:05x} -> 0x{:02x}{}", r.func, r.addr, r.b, if r.err { " ERR" } else { "" }),
+        1 => format!("{t:10.3} ms  CMD52 W fn{} 0x{:05x} <= 0x{:02x} -> 0x{:02x}{}", r.func, r.addr, r.a, r.b, if r.err { " ERR" } else { "" }),
+        k => {
+            let rw = if k == 2 { 'R' } else { 'W' };
+            format!(
+                "{t:10.3} ms  {}{}",
+                desc53(rw, r.func as u32, r.addr, r.inc, r.a as usize, r.block as usize),
+                if r.err { " ERR" } else { "" }
+            )
+        }
+    }
+}
+
+fn open_trace_file() -> Option<(std::fs::File, &'static str)> {
+    for path in ["/tmp/wilc-trace.txt", "/var/log/wilc-trace.txt"] {
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path) {
+            return Some((f, path));
+        }
+    }
+    None
+}
+
+fn writer_thread() {
+    let mut post = false;
+    let mut enabled = false;
+    let mut file: Option<(std::io::BufWriter<std::fs::File>, &'static str)> = None;
+    let mut next_seq: Option<u64> = None;
+    let mut written: u64 = 0;
+    let mut last_report = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(1000));
+        if !enabled {
+            match std::fs::read_to_string("/etc/net/wilc-trace") {
+                Ok(t) => {
+                    post = t.trim().starts_with("post");
+                    enabled = true;
+                }
+                Err(_) => continue,
+            }
+        }
+        if file.is_none() {
+            match open_trace_file() {
+                Some((f, path)) => {
+                    log::info!(
+                        "wilcd: bus trace file {path} opened (mode {})",
+                        if post { "post-handshake" } else { "full" }
+                    );
+                    file = Some((std::io::BufWriter::with_capacity(1 << 16, f), path));
+                }
+                None => continue, // fs not writable yet; keep recording in memory
+            }
+        }
+        // Collect the entries to write (copy under the lock, format and write outside it).
+        let batch: Vec<Rec> = {
+            let Ok(g) = REC.lock() else { continue };
+            let start = if post {
+                match g.post_start {
+                    Some(s) => s,
+                    None => continue,
+                }
+            } else {
+                0
+            };
+            let from = next_seq.unwrap_or(start).max(start).max(g.base_seq);
+            let end = g.base_seq + g.buf.len() as u64;
+            let to = end.min(from + 50_000);
+            let b: Vec<Rec> = g.buf.range((from - g.base_seq) as usize..(to - g.base_seq) as usize).copied().collect();
+            next_seq = Some(to);
+            b
+        };
+        if let Some((w, path)) = file.as_mut() {
+            for r in &batch {
+                let _ = writeln!(w, "{}", format_rec(r));
+            }
+            let _ = w.flush();
+            written += batch.len() as u64;
+            if last_report.elapsed() >= Duration::from_secs(60) || (written == batch.len() as u64 && !batch.is_empty()) {
+                last_report = Instant::now();
+                log::info!("wilcd: bus trace: {written} entries written to {path}");
+            }
+        }
+    }
 }
 
 /// CMD53 description like the decoder: byte mode below the function block size, else block mode.
 fn desc53(rw: char, func: u32, addr: u32, inc: bool, len: usize, block: usize) -> String {
-    let (mode, count) = if len >= block {
+    let (mode, count) = if block > 0 && len >= block {
         ("block", len.div_ceil(block))
     } else {
         ("byte", len)
@@ -63,6 +174,10 @@ fn desc53(rw: char, func: u32, addr: u32, inc: bool, len: usize, block: usize) -
         "CMD53 {rw} fn{func} 0x{addr:05x} {mode} {} count={count} bytes={len}",
         if inc { "inc" } else { "fix" }
     )
+}
+
+fn tracing() -> bool {
+    true
 }
 
 pub trait Bus {
@@ -78,10 +193,7 @@ impl Bus for Sdhci {
     fn bus_cmd52_read(&self, function: u32, addr: u32) -> Result<u8> {
         let r = self.cmd52_read(function, addr);
         if tracing() {
-            match &r {
-                Ok(v) => log::info!("wtrace {:10.3} ms  CMD52 R fn{function} 0x{addr:05x} -> 0x{v:02x}", ms()),
-                Err(e) => log::info!("wtrace {:10.3} ms  CMD52 R fn{function} 0x{addr:05x} ERR {e}", ms()),
-            }
+            emit(Rec { t_us: now_us(), kind: 0, func: function as u8, inc: false, err: r.is_err(), block: 0, addr, a: 0, b: *r.as_ref().unwrap_or(&0) as u32 });
         }
         r
     }
@@ -89,38 +201,27 @@ impl Bus for Sdhci {
     fn bus_cmd52_write(&self, function: u32, addr: u32, val: u8) -> Result<u8> {
         let r = self.cmd52_write(function, addr, val);
         if tracing() {
-            match &r {
-                Ok(v) => log::info!("wtrace {:10.3} ms  CMD52 W fn{function} 0x{addr:05x} <= 0x{val:02x} -> 0x{v:02x}", ms()),
-                Err(e) => log::info!("wtrace {:10.3} ms  CMD52 W fn{function} 0x{addr:05x} <= 0x{val:02x} ERR {e}", ms()),
-            }
+            emit(Rec { t_us: now_us(), kind: 1, func: function as u8, inc: false, err: r.is_err(), block: 0, addr, a: val as u32, b: *r.as_ref().unwrap_or(&0) as u32 });
         }
         r
     }
 
     fn bus_cmd53_read(&mut self, function: u32, addr: u32, inc: bool, buf: &mut [u8]) -> Result<()> {
         let len = buf.len();
-        let block = self.func_block_size(function) as usize;
+        let block = self.func_block_size(function);
         let r = self.cmd53_read(function, addr, inc, buf);
         if tracing() {
-            let d = desc53('R', function, addr, inc, len, block);
-            match &r {
-                Ok(()) => log::info!("wtrace {:10.3} ms  {d}", ms()),
-                Err(e) => log::info!("wtrace {:10.3} ms  {d} ERR {e}", ms()),
-            }
+            emit(Rec { t_us: now_us(), kind: 2, func: function as u8, inc, err: r.is_err(), block, addr, a: len as u32, b: 0 });
         }
         r
     }
 
     fn bus_cmd53_write(&mut self, function: u32, addr: u32, inc: bool, buf: &[u8]) -> Result<()> {
         let len = buf.len();
-        let block = self.func_block_size(function) as usize;
+        let block = self.func_block_size(function);
         let r = self.cmd53_write(function, addr, inc, buf);
         if tracing() {
-            let d = desc53('W', function, addr, inc, len, block);
-            match &r {
-                Ok(()) => log::info!("wtrace {:10.3} ms  {d}", ms()),
-                Err(e) => log::info!("wtrace {:10.3} ms  {d} ERR {e}", ms()),
-            }
+            emit(Rec { t_us: now_us(), kind: 3, func: function as u8, inc, err: r.is_err(), block, addr, a: len as u32, b: 0 });
         }
         r
     }

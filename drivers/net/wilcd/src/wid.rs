@@ -84,6 +84,31 @@ pub const WID_RECEIVED_FRAGMENT_COUNT: u16 = 0x2005;
 pub const WID_SUCCESS_FRAME_COUNT: u16 = 0x2008;
 pub const WID_INFO_ELEMENT_ASSOCIATE: u16 = 0x4086;
 pub const WID_ASSOC_RES_INFO: u16 = 0x3020;
+pub const WID_SET_DRV_HANDLER: u16 = 0x3079;
+pub const WID_SET_OPERATION_MODE: u16 = 0x2086;
+pub const WID_PC_TEST_MODE: u16 = 0x00C8;
+pub const WID_BSS_TYPE_CFG: u16 = 0x0000;
+pub const WID_11N_PROT_MECH: u16 = 0x0080;
+pub const WID_11N_ERP_PROT_TYPE: u16 = 0x0081;
+pub const WID_11N_ENABLE: u16 = 0x0082;
+pub const WID_11N_OPERATING_MODE: u16 = 0x0083;
+pub const WID_11N_OBSS_NONHT_DETECTION: u16 = 0x0084;
+pub const WID_11N_HT_PROT_TYPE: u16 = 0x0085;
+pub const WID_11N_RIFS_PROT_ENABLE: u16 = 0x0086;
+pub const WID_11N_SMPS_MODE: u16 = 0x0087;
+pub const WID_11N_CURRENT_TX_MCS: u16 = 0x0088;
+pub const WID_11N_IMMEDIATE_BA_ENABLED: u16 = 0x00AF;
+pub const WID_11N_TXOP_PROT_DISABLE: u16 = 0x00B0;
+pub const WID_ACK_POLICY_CFG: u16 = 0x0011;
+pub const WID_BCAST_SSID: u16 = 0x0015;
+pub const WID_TX_POWER_LEVEL_11A: u16 = 0x0018;
+pub const WID_SHORT_SLOT_ALLOWED: u16 = 0x001A;
+pub const WID_TX_POWER_LEVEL_11B: u16 = 0x001D;
+pub const WID_USER_CONTROL_ON_TX_POWER: u16 = 0x0027;
+pub const WID_RTS_THRESHOLD: u16 = 0x1000;
+pub const WID_FRAG_THRESHOLD: u16 = 0x1001;
+pub const WID_BEACON_INTERVAL: u16 = 0x1006;
+pub const WID_RSSI_CFG: u16 = 0x001F;
 pub const WID_ADD_PTK: u16 = 0x301B;
 pub const WID_ADD_RX_GTK: u16 = 0x301C;
 pub const WID_FIRMWARE_INFO: u16 = 0x3010;
@@ -228,6 +253,11 @@ pub fn build_multi_query_cmd(seq: u8, wids: &[u16]) -> Vec<u8> {
 /// Construct a full 4-byte-aligned configuration packet with 8-byte header.
 /// Sourced from v11.3 `wilc_wlan.c:1956`: `total_len = p->cfg_frame_offset + 4 + DRIVER_HANDLER_SIZE`.
 /// `hdr.total_len` carries the exact unpadded packet length, while the buffer is padded to 4 bytes for SDIO.
+/// Driver handler id carried in the 8-byte config header (bytes 4..8 of the config message). The Linux
+/// capture shows 01 00 00 00 in EVERY config packet from the first one (wlan0 = handler 1); 0 selected the
+/// firmware's other/default interface context. /etc/net/wilc-handler overrides.
+pub static DRIVER_HANDLER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 fn build_frame(cmd_type: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
     let raw_len = WilcCmdHdr::SIZE + payload.len();
     let total_len = raw_len as u16;
@@ -237,7 +267,7 @@ fn build_frame(cmd_type: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
         cmd_type,
         seq_no: seq,
         total_len,
-        driver_handler: 0,
+        driver_handler: DRIVER_HANDLER.load(std::sync::atomic::Ordering::Relaxed),
     };
 
     let mut frame = Vec::with_capacity(padded_len);

@@ -24,6 +24,7 @@
 #[allow(dead_code)]
 #[path = "../../bwfmd/src/crypto.rs"]
 mod crypto;
+mod alog;
 mod bus;
 mod connect;
 #[allow(dead_code)]
@@ -108,10 +109,14 @@ fn chip_pre_probe_wakeup(sdhci: &mut Sdhci) -> Result<(), syscall::Error> {
 }
 
 fn daemon(daemon: daemon::Daemon) -> ! {
-    common::setup_logging("net", "wilc", "wilcd", common::output_level(), common::file_level());
+    alog::setup("net", "wilc", "wilcd");
     log::info!("wilcd: starting Atmel WILC SDIO Wi-Fi driver (Rev 22: Correct config framing, active scan queue drain, SSID padding fix, factory efuse MAC)");
 
     bus::init_trace();
+    if let Some(h) = fs::read_to_string("/etc/net/wilc-handler").ok().and_then(|t| t.trim().parse::<u32>().ok()) {
+        wid::DRIVER_HANDLER.store(h, std::sync::atomic::Ordering::Relaxed);
+    }
+    log::info!("wilcd: config driver handler id {}", wid::DRIVER_HANDLER.load(std::sync::atomic::Ordering::Relaxed));
     let device = DtDevice::from_env().expect("wilcd: not started by hwd (no HWD_DT_PATH)");
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
         let tree = Tree::parse(&dtb).ok()?;
@@ -390,6 +395,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]
     );
 
+    // 8b. Interface bring-up as the v11.3 reference does when the interface comes up
+    //     (host_int_set_wfi_drv_handler + the init-config WID batch, linux_wlan_init_test_config).
+    interface_up_config(&mut sdhci, chip);
+
     // 9. Pre-load Wi-Fi credentials from /etc/net/wifi.toml so target SSID can be probed during scan
     let creds = connect::load_wifi_credentials();
     let target_ssid = creds.as_ref().map(|(s, _)| s.as_str());
@@ -444,6 +453,17 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                     let ok = wpa::run_handshake(&mut w, &mut sdhci, chip, c.pending, Duration::from_secs(10));
                     associated = ok;
                     log::info!("wilcd: M3 handshake result: authenticated={ok}");
+                    bus::start_recording();
+                    // Optional (reference: host_int_set_power_mgmt(0) on connect): /etc/net/wilc-pm = off
+                    // disables the firmware's power save after the keys are in.
+                    if ok && fs::read_to_string("/etc/net/wilc-pm").map(|t| t.trim() == "off").unwrap_or(false) {
+                        let seq = transport::alloc_seq();
+                        let cmd = wid::build_set_cmd(seq, wid::WID_POWER_MANAGEMENT, wid::WidVal::Char(0));
+                        match transport::send_cmd_wait_resp(&mut sdhci, chip, &cmd, seq, Duration::from_secs(2)) {
+                            Ok(_) => log::info!("wilcd: power save disabled (WID_POWER_MANAGEMENT = 0)"),
+                            Err(e) => log::warn!("wilcd: WID_POWER_MANAGEMENT failed ({e})"),
+                        }
+                    }
                     wpa_state = Some(w);
                 } else {
                     associated = true;
@@ -458,6 +478,103 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     // 11. Milestone 4: Serve network scheme `network.wlan0` to the Redox network stack
     let adapter = net::WilcdAdapter::new(sdhci, chip, mac_addr, associated, connected_bssid, wpa_state);
     net::run_network_scheme(adapter, daemon);
+}
+
+/// Compile-time default for the interface bring-up config (step 10's full batch broke the join,
+/// so the default is "min": driver handler + operation mode only).
+const INIT_MODE_DEFAULT: &str = "min";
+
+/// Reference interface-up sequence for a station interface. Mode from /etc/net/wilc-init
+/// (or INIT_MODE_DEFAULT): "min" (driver handler + operation mode, no batch), "off" (nothing),
+/// "std" (driver handler + the full init-config batch), "std:N" (batch truncated to its first N
+/// WIDs) or "std:A-B" (operation mode + WIDs A..=B, 1-based) for bisecting. Failures are logged and
+/// ignored.
+fn interface_up_config(sdhci: &mut Sdhci, chip: ChipModel) {
+    let mode = fs::read_to_string("/etc/net/wilc-init")
+        .map(|t| t.trim().to_string())
+        .unwrap_or_else(|_| INIT_MODE_DEFAULT.to_string());
+    log::info!("wilcd: interface bring-up config mode '{mode}'");
+    if mode == "off" {
+        return;
+    }
+    // Driver handler (WID 0x3079, 5 bytes): |handler id u32 = 0|if name (wlan0 = 1) | mode << 1|;
+    // STATION_MODE = 2 -> last byte 0x05.
+    let seq = transport::alloc_seq();
+    let cmd = {
+        let mut v = wid::DRIVER_HANDLER.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes().to_vec();
+        v.push(0x01 | (0x02 << 1));
+        wid::build_set_cmd(seq, wid::WID_SET_DRV_HANDLER, wid::WidVal::Str(v))
+    };
+    match transport::send_cmd_wait_resp(sdhci, chip, &cmd, seq, Duration::from_secs(2)) {
+        Ok(_) => log::info!("wilcd: driver handler set (wlan0, STATION_MODE)"),
+        Err(e) => log::warn!("wilcd: WID_SET_DRV_HANDLER failed ({e})"),
+    }
+    use wid::WidVal::{Char, Int, Short};
+    let seq = transport::alloc_seq();
+    let cmd = if !mode.starts_with("std") {
+        wid::build_set_cmd(seq, wid::WID_SET_OPERATION_MODE, Int(2))
+    } else {
+        // The reference's init-config list (values from linux_wlan.c), in one packet, minus the
+        // WEP key / PSK / 802.1X placeholders (nothing to configure there for a client).
+        let list: Vec<(u16, wid::WidVal)> = vec![
+            (wid::WID_SET_OPERATION_MODE, Int(2)), // STATION_MODE
+            (wid::WID_PC_TEST_MODE, Char(0)),
+            (wid::WID_BSS_TYPE_CFG, Char(0)), // INFRASTRUCTURE
+            (wid::WID_CURRENT_TX_RATE, Char(0)), // RATE_AUTO
+            (wid::WID_11G_OPERATING_MODE, Char(3)), // G_MIXED_11B_2_MODE
+            (wid::WID_CURRENT_CHANNEL, Char(1)),
+            (wid::WID_PREAMBLE, Char(0)), // G_SHORT_PREAMBLE
+            (wid::WID_11N_PROT_MECH, Char(0)), // AUTO_PROT
+            (wid::WID_SCAN_TYPE, Char(1)), // ACTIVE_SCAN
+            (wid::WID_SITE_SURVEY, Char(2)), // SITE_SURVEY_OFF
+            (wid::WID_RTS_THRESHOLD, Short(0xffff)),
+            (wid::WID_FRAG_THRESHOLD, Short(2346)),
+            (wid::WID_BCAST_SSID, Char(0)),
+            (wid::WID_QOS_ENABLE, Char(1)),
+            (wid::WID_POWER_MANAGEMENT, Char(0)), // NO_POWERSAVE
+            (wid::WID_11I_MODE, Char(0)), // NO_ENCRYPT
+            (wid::WID_AUTH_TYPE, Char(1)), // OPEN_SYSTEM
+            (wid::WID_LISTEN_INTERVAL, Char(3)),
+            (wid::WID_DTIM_PERIOD, Char(3)),
+            (wid::WID_ACK_POLICY_CFG, Char(0)), // NORMAL_ACK
+            (wid::WID_USER_CONTROL_ON_TX_POWER, Char(0)),
+            (wid::WID_TX_POWER_LEVEL_11A, Char(48)),
+            (wid::WID_TX_POWER_LEVEL_11B, Char(28)),
+            (wid::WID_BEACON_INTERVAL, Short(100)),
+            (wid::WID_SHORT_SLOT_ALLOWED, Char(1)),
+            (wid::WID_11N_ERP_PROT_TYPE, Char(0)), // G_SELF_CTS_PROT
+            (wid::WID_11N_ENABLE, Char(1)),
+            (wid::WID_11N_OPERATING_MODE, Char(1)), // HT_MIXED_MODE
+            (wid::WID_11N_TXOP_PROT_DISABLE, Char(1)),
+            (wid::WID_11N_OBSS_NONHT_DETECTION, Char(3)), // DETECT_PROTECT_REPORT
+            (wid::WID_11N_HT_PROT_TYPE, Char(0)), // RTS_CTS_NONHT_PROT
+            (wid::WID_11N_RIFS_PROT_ENABLE, Char(0)),
+            (wid::WID_11N_SMPS_MODE, Char(3)), // MIMO_MODE
+            (wid::WID_11N_CURRENT_TX_MCS, Char(7)),
+            (wid::WID_11N_IMMEDIATE_BA_ENABLED, Char(1)),
+        ];
+        // Bisect helpers: "std:N" = first N WIDs, "std:A-B" = operation mode + WIDs A..=B (1-based).
+        let list: Vec<(u16, wid::WidVal)> = match mode.strip_prefix("std:") {
+            Some(r) => {
+                let (a, b) = match r.split_once('-') {
+                    Some((a, b)) => (a.parse::<usize>().unwrap_or(1), b.parse::<usize>().unwrap_or(list.len())),
+                    None => (1, r.parse::<usize>().unwrap_or(list.len())),
+                };
+                list.iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i == 0 || (*i + 1 >= a && *i + 1 <= b))
+                    .map(|(_, e)| e.clone())
+                    .collect()
+            }
+            None => list,
+        };
+        log::info!("wilcd: sending init-config batch ({} WIDs, one packet)", list.len());
+        wid::build_set_multi_cmd(seq, list)
+    };
+    match transport::send_cmd_wait_resp(sdhci, chip, &cmd, seq, Duration::from_secs(3)) {
+        Ok(r) => log::info!("wilcd: init-config sent (reply: {} element(s))", r.len()),
+        Err(e) => log::warn!("wilcd: init-config failed ({e})"),
+    }
 }
 
 /// Parse "aa:bb:cc:dd:ee:ff" into a MAC address.

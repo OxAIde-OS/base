@@ -90,6 +90,7 @@ fn spawn_hang_monitor() {
     });
 }
 
+use crate::bus::Bus;
 use crate::regs::ChipModel;
 use crate::transport;
 use crate::wid;
@@ -111,7 +112,39 @@ pub struct WilcdAdapter {
     pub tx_errors: u64,
     pub write_calls: u64,
     pub read_calls: u64,
+    pub poll_calls: u64,
+    pub stats_prev_rx_polls: u64,
+    /// RX polling strategy (see PollMode).
+    pub poll_mode: PollMode,
+    pub last_wake_poll: Instant,
+    pub irq_checks: u64,
+    pub irq_hits: u64,
+    pub fallback_polls: u64,
 }
+
+/// How poll_hw looks for received frames. /etc/net/wilc-poll: `wake` (default) | `irq` | `slow`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PollMode {
+    /// Wake the chip and read size + flag on every poll (what steps 1-12 did, ~150 times a second).
+    Wake,
+    /// Like Linux: leave the chip asleep and read the SDIO card-interrupt-pending bit (CCCR 0x05,
+    /// function 1) without waking it; only wake and read when it is set, plus a 50 ms fallback poll.
+    Irq,
+    /// Wake and read only every 50 ms.
+    Slow,
+}
+
+impl PollMode {
+    pub fn from_file() -> Self {
+        match std::fs::read_to_string("/etc/net/wilc-poll").map(|t| t.trim().to_string()).as_deref() {
+            Ok("irq") => PollMode::Irq,
+            Ok("slow") => PollMode::Slow,
+            _ => PollMode::Wake,
+        }
+    }
+}
+
+const FALLBACK_POLL: Duration = Duration::from_millis(50);
 
 impl WilcdAdapter {
     pub fn new(
@@ -138,15 +171,55 @@ impl WilcdAdapter {
             tx_errors: 0,
             write_calls: 0,
             read_calls: 0,
+            poll_calls: 0,
+            stats_prev_rx_polls: 0,
+            poll_mode: PollMode::from_file(),
+            last_wake_poll: Instant::now() - FALLBACK_POLL,
+            irq_checks: 0,
+            irq_hits: 0,
+            fallback_polls: 0,
         }
     }
 
     pub fn poll_hw(&mut self) {
         mark(PH_RX);
+        self.poll_calls += 1;
         let mut packets = 0;
         let mut reads = 0;
         let mut stashed = transport::take_stash();
-        while packets < 16 && reads < 16 {
+        // Decide whether this poll touches the chip's RX side at all.
+        let do_rx = if !stashed.is_empty() {
+            true
+        } else {
+            match self.poll_mode {
+                PollMode::Wake => true,
+                PollMode::Slow => {
+                    let due = self.last_wake_poll.elapsed() >= FALLBACK_POLL;
+                    if due {
+                        self.fallback_polls += 1;
+                    }
+                    due
+                }
+                PollMode::Irq => {
+                    self.irq_checks += 1;
+                    // INT pending register (CCCR 0x05), bit 1 = function 1; no wake-up needed.
+                    let pend = self.sdhci.bus_cmd52_read(0, 0x05).unwrap_or(0);
+                    if pend & 0x02 != 0 {
+                        self.irq_hits += 1;
+                        true
+                    } else if self.last_wake_poll.elapsed() >= FALLBACK_POLL {
+                        self.fallback_polls += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+        if do_rx && stashed.is_empty() {
+            self.last_wake_poll = Instant::now();
+        }
+        while do_rx && packets < 16 && reads < 16 {
             reads += 1;
             let rx = if stashed.is_empty() {
                 transport::rx_packet(&mut self.sdhci, self.chip)
@@ -229,6 +302,66 @@ impl WilcdAdapter {
                 self.write_calls,
                 self.read_calls
             );
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                let polls = transport::RX_POLLS.load(Relaxed);
+                log::info!(
+                    "wilcd: [STATS 10s RX] poll_hw calls {} | rx polls since last STATS {} (total {}) | idle {} | size>0 with flag 0 (skipped) {} | last size {} words, last flag {:#04x}",
+                    self.poll_calls,
+                    polls - self.stats_prev_rx_polls,
+                    polls,
+                    transport::RX_IDLE.load(Relaxed),
+                    transport::RX_FLAG0_SIZE.load(Relaxed),
+                    transport::RX_LAST_SIZE.load(Relaxed),
+                    transport::RX_LAST_FLAG.load(Relaxed)
+                );
+                self.stats_prev_rx_polls = polls;
+                self.poll_calls = 0;
+                if self.associated {
+                    self.log_firmware_counters();
+                }
+                if self.poll_mode != PollMode::Wake {
+                    log::info!(
+                        "wilcd: [STATS 10s POLL] mode {:?} | CCCR 0x05 checks {} (fn1 pending {}) | 50 ms fallback polls {}",
+                        self.poll_mode,
+                        self.irq_checks,
+                        self.irq_hits,
+                        self.fallback_polls
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl WilcdAdapter {
+    /// Firmware-side radio counters (one multi-WID query, ~0.1 s, every 10 s): frames the firmware sent and
+    /// had ACKed, failures, received fragments and RSSI. Tells whether our data frames leave the radio and
+    /// whether anything is received over the air at all (regardless of what reaches the host).
+    fn log_firmware_counters(&mut self) {
+        let seq = transport::alloc_seq();
+        let q = wid::build_multi_query_cmd(
+            seq,
+            &[wid::WID_SUCCESS_FRAME_COUNT, wid::WID_FAILED_COUNT, wid::WID_RECEIVED_FRAGMENT_COUNT, wid::WID_RSSI_CFG],
+        );
+        match transport::send_cmd_wait_resp_list(&mut self.sdhci, self.chip, &q, seq, Duration::from_millis(500)) {
+            Ok(list) => {
+                let get = |w: u16| -> Option<i64> {
+                    list.iter().find(|(id, _)| *id == w).map(|(_, v)| match v.len() {
+                        4.. => u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as i64,
+                        1 => v[0] as i8 as i64,
+                        _ => -1,
+                    })
+                };
+                log::info!(
+                    "wilcd: [STATS 10s FW] tx acked frames {:?} | tx failed {:?} | rx fragments {:?} | rssi {:?} dBm",
+                    get(wid::WID_SUCCESS_FRAME_COUNT),
+                    get(wid::WID_FAILED_COUNT),
+                    get(wid::WID_RECEIVED_FRAGMENT_COUNT),
+                    get(wid::WID_RSSI_CFG)
+                );
+            }
+            Err(e) => log::warn!("wilcd: firmware counter query failed ({e})"),
         }
     }
 }

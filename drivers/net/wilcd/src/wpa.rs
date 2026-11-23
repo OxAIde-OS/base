@@ -49,9 +49,21 @@ pub fn build_ptk_msg(ap: &[u8; 6], tk: &[u8; 16]) -> Vec<u8> {
     m
 }
 
-/// GTK message for WID_ADD_RX_GTK: |AP address 6|Key RSC 8|key id 1|key len 1|TK 16|Rx MIC 8|.
+/// Length of the group-key WID value. v11.3 used 40 (|AP 6|RSC 8|id 1|len 1|TK 16|RxMIC 8|); the
+/// Linux trace with firmware 16.1.2 writes a 136-byte packet for it (WID value 45..48 bytes), so
+/// a TxMIC field (8 zero bytes, as in the PTK message) is appended: 48. /etc/net/wilc-gtk-len
+/// (e.g. "40") overrides it for experiments.
+fn gtk_msg_len() -> usize {
+    std::fs::read_to_string("/etc/net/wilc-gtk-len")
+        .ok()
+        .and_then(|t| t.trim().parse::<usize>().ok())
+        .filter(|n| (40..=64).contains(n))
+        .unwrap_or(48)
+}
+
+/// GTK message for WID_ADD_RX_GTK: |AP address 6|Key RSC 8|key id 1|key len 1|TK 16|Rx MIC 8|Tx MIC 8|.
 pub fn build_gtk_msg(ap: &[u8; 6], gtk: &[u8; 16], key_id: u8) -> Vec<u8> {
-    let mut m = vec![0u8; 40];
+    let mut m = vec![0u8; gtk_msg_len()];
     m[..6].copy_from_slice(ap);
     m[14] = key_id;
     m[15] = 16;
@@ -83,11 +95,17 @@ impl Wpa {
 
     fn set_key(&self, sdhci: &mut Sdhci, chip: ChipModel, wid_id: u16, msg: Vec<u8>, what: &str) -> bool {
         let seq = transport::alloc_seq();
+        let msg_len = msg.len();
         let cmd = wid::build_set_cmd(seq, wid_id, WidVal::Str(msg));
         match transport::send_cmd_wait_resp(sdhci, chip, &cmd, seq, Duration::from_secs(2)) {
             Ok(resp) => {
-                // WID_STATUS style reply: log the raw reply length only
-                log::info!("wilcd: WPA2: {what} installed (reply WIDs: {})", resp.len());
+                // The reply is a WID_STATUS element (value 1 = success in the traces); log WID ids and
+                // the value bytes (no key material is echoed back).
+                let status: Vec<String> = resp
+                    .iter()
+                    .map(|(w, v)| format!("{w:#06x}={:02x?}", &v[..v.len().min(4)]))
+                    .collect();
+                log::info!("wilcd: WPA2: {what} installed (msg {} bytes, reply {})", msg_len, status.join(" "));
                 true
             }
             Err(e) => {
@@ -199,7 +217,7 @@ pub fn run_handshake(
                     start.elapsed()
                 );
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(3));
             continue;
         }
         for chunk in chunks {
@@ -249,10 +267,11 @@ mod tests {
         assert_eq!(p[6], 16);
         assert_eq!(&p[7..23], &tk);
         let g = build_gtk_msg(&ap, &tk, 2);
-        assert_eq!(g.len(), 40);
+        assert_eq!(g.len(), 48);
         assert_eq!(g[14], 2);
         assert_eq!(g[15], 16);
         assert_eq!(&g[16..32], &tk);
+        assert!(g[32..].iter().all(|&b| b == 0));
     }
 
     #[test]

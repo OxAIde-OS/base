@@ -305,7 +305,15 @@ pub fn connect_wifi(
     // Values per wilc_wlan_if.h:373-377:
     // 0x00 = Disable, 0x31 = RSN-AES (WPA2-AES), 0x71 = RSN-AES+TKIP
     let enc_mode: u8 = if !psk.is_empty() { 0x31 } else { 0x00 };
+    // The ref112 / mixed136 join packets carry the 11i mode and auth type themselves, so the two
+    // separate sets (each a full config round trip, ~0.2 s) are skipped: the Linux trace joins ~8 ms
+    // after the scan-complete notification, and the firmware may match the join against a fresh scan.
+    let skip_pre_sets = host_mode && matches!(join_variants().first().map(|s| s.as_str()), Some("ref112") | Some("mixed136"));
+    if skip_pre_sets {
+        log::info!("wilcd: 11i mode / auth type are sent inside the join packet (no separate sets)");
+    }
     let seq_mode = transport::alloc_seq();
+    if !skip_pre_sets {
     log::info!("wilcd: configuring 11i mode: {enc_mode:#04x} (RSN-AES / WPA2-PSK, seq={seq_mode})...");
     let cmd_mode = wid::build_set_cmd(seq_mode, wid::WID_11I_MODE, WidVal::Char(enc_mode));
     if let Err(err) = transport::send_cmd_wait_resp(sdhci, chip, &cmd_mode, seq_mode, Duration::from_secs(2)) {
@@ -321,6 +329,7 @@ pub fn connect_wifi(
     if let Err(err) = transport::send_cmd_wait_resp(sdhci, chip, &cmd_auth, seq_auth, Duration::from_secs(2)) {
         log::error!("wilcd: M3 FAILED: WID_AUTH_TYPE configuration failed ({err})");
         return Err(err);
+    }
     }
 
     // 4. Configure WPA/RSNA Pre-Shared Key (WID_11I_PSK, 0x3008)
@@ -468,7 +477,7 @@ pub fn connect_wifi(
                                 pending.push(c.payload);
                             }
                         }
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(3));
                     }
                     if !got {
                         log::warn!("wilcd: join layout '{variant}': associated but no EAPOL msg 1/4 within 3 s; trying the next layout");
@@ -516,7 +525,10 @@ fn join_variants() -> Vec<String> {
     // starts the 4-way handshake (probably no RSN IE in the association request). Try layouts that
     // carry the RSN IE; with the host supplicant each attempt must see EAPOL msg 1/4 within 3 s
     // after the connect indication, else the next layout is tried.
-    ["ref112", "ie+148", "148rsn112", "148lenrsn112", "148"].iter().map(|s| s.to_string()).collect()
+    // Board-verified (steps 7-9): ref112 associates and the AP starts the 4-way handshake.
+    // Three tries of the same layout: the join failed intermittently (reason 8 / 1) between otherwise
+    // identical runs, so a failed attempt is simply repeated after a disconnect + settle.
+    vec!["ref112".to_string(), "ref112".to_string(), "ref112".to_string()]
 }
 
 enum JoinOutcome {
@@ -594,7 +606,7 @@ fn wait_for_connect(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(3));
     }
     JoinOutcome::Failed("timeout".to_string())
 }

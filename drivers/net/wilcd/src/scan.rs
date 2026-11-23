@@ -239,8 +239,8 @@ pub fn run_scan(sdhci: &mut Sdhci, chip: ChipModel, target_ssid: Option<&str>) -
         }
 
         if scan_complete_received {
-            // Actively drain all remaining packets from chip queue for 500ms
-            let drain_end = Instant::now() + Duration::from_millis(500);
+            // Drain remaining packets from the chip queue for 150 ms (the Linux trace joins ~8 ms after scan complete)
+            let drain_end = Instant::now() + Duration::from_millis(150);
             while Instant::now() < drain_end {
                 let mut drained_any = false;
                 while let Ok(Some(rx_buf)) = transport::rx_packet(sdhci, chip) {

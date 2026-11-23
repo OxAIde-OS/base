@@ -166,6 +166,8 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
 
         let mut txb = vec![0u8; vmm_sz];
         txb[0..4].copy_from_slice(&header.to_le_bytes());
+        // Queue number 2 (best effort) at bytes 4..8 in config packets too (Linux capture: every fn1 write has 02 00 00 00).
+        txb[4..8].copy_from_slice(&2u32.to_le_bytes());
         txb[regs::ETH_CONFIG_PKT_HDR_OFFSET..regs::ETH_CONFIG_PKT_HDR_OFFSET + buf.len()]
             .copy_from_slice(buf);
 
@@ -196,7 +198,7 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
         sdhci.wilc_write_block(regs::WILC_VMM_TBL_RX_SHADOW_BASE, &table_bytes)?;
 
         let rb_d0000 = sdhci.bus_wilc_read_reg(regs::WILC_VMM_TBL_RX_SHADOW_BASE).unwrap_or(0);
-        log::info!(
+        log::debug!(
             "wilcd: wrote VMM table to 0xD0000: entry={vmm_entry:#010x} (readback {rb_d0000:#010x})"
         );
 
@@ -205,7 +207,7 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
 
         // Step 7: Interrupt firmware via WILC_INTERRUPT_CORTUS_0 (0x10A8) = 1 (wilc_wlan.c line 1030)
         sdhci.bus_wilc_write_reg(regs::WILC_INTERRUPT_CORTUS_0, 1)?;
-        log::info!("wilcd: signaled firmware via CORTUS_0 (0x10A8 = 1)");
+        log::debug!("wilcd: signaled firmware via CORTUS_0 (0x10A8 = 1)");
 
         // Step 8: Poll WILC_INTERRUPT_CORTUS_0 (0x10A8) until 0 (wilc_wlan.c lines 1038-1054)
         let poll_start = Instant::now();
@@ -221,7 +223,7 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
                 db_cleared = true;
                 let vmm_ctl = sdhci.bus_wilc_read_reg(regs::WILC_HOST_VMM_CTL).unwrap_or(0);
                 entries = (vmm_ctl >> 3) & 0x3F;
-                log::info!(
+                log::debug!(
                     "wilcd: CORTUS_0 cleared in {:?} (poll {poll_count}): HOST_VMM_CTL={vmm_ctl:#010x} -> entries={entries}",
                     poll_start.elapsed()
                 );
@@ -243,7 +245,7 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
             entries = 1;
         }
 
-        log::info!("wilcd: VMM ready to transmit {vmm_sz} bytes ({entries} chip buffer entries available)");
+        log::debug!("wilcd: VMM ready to transmit {vmm_sz} bytes ({entries} chip buffer entries available)");
 
         // Step 9: Enable VMM TX DMA mode on Function 0 (0xF1 = 0x05)
         sdhci.bus_cmd52_write(0, regs::WILC_SDIO_VMM_TBL_CTRL_REG, regs::WILC3000_ENABLE_TX_VMM)?;
@@ -254,7 +256,7 @@ pub fn vmm_tx_packet(sdhci: &mut Sdhci, chip: ChipModel, buf: &[u8]) -> Result<(
         // (Linux never writes 0xF1 <= 0 after a transfer, so neither do we.)
 
         tx_res?;
-        log::info!("wilcd: transmitted {vmm_sz} bytes (payload {payload_len} bytes) to Function 1 port 0");
+        log::debug!("wilcd: transmitted {vmm_sz} bytes (payload {payload_len} bytes) to Function 1 port 0");
 
         Ok(())
     })();
@@ -278,6 +280,19 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
         let mut word_count = (sz_lo as u32) | ((sz_hi as u32) << 8);
         let irq = sdhci.bus_cmd52_read(1, regs::WILC_SDIO_EXT_IRQ_FLAG_REG).unwrap_or(0);
 
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            RX_POLLS.fetch_add(1, Relaxed);
+            RX_LAST_SIZE.store(word_count, Relaxed);
+            RX_LAST_FLAG.store(irq as u32, Relaxed);
+            if (irq & 1) == 0 {
+                if word_count == 0 {
+                    RX_IDLE.fetch_add(1, Relaxed);
+                } else {
+                    RX_FLAG0_SIZE.fetch_add(1, Relaxed);
+                }
+            }
+        }
         // Linux reads only when the size is non-zero AND the DATA_INT flag (Fn1 0x04 bit 0) is set.
         if (irq & 1) == 0 {
             return Ok(None);
@@ -335,7 +350,7 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
             }
         }
 
-        log::info!(
+        log::debug!(
             "wilcd: received RX packet ({} words / {} bytes, IRQ={irq:#04x})",
             word_count,
             byte_count
@@ -347,6 +362,14 @@ pub fn rx_packet(sdhci: &mut Sdhci, chip: ChipModel) -> Result<Option<Vec<u8>>> 
     let _ = release_bus(sdhci, chip);
     res
 }
+
+/// RX polling statistics for the STATS line.
+pub static RX_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RX_IDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Polls that saw a non-zero size but a clear DATA_INT flag (the packet is NOT read).
+pub static RX_FLAG0_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RX_LAST_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static RX_LAST_FLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// (whole last RX buffer, repeat count), for the stale-read guard.
 static RX_REPEAT: std::sync::Mutex<(Vec<u8>, u32)> = std::sync::Mutex::new((Vec::new(), 0));
@@ -414,7 +437,7 @@ pub fn parse_rx_chunks(buf: &[u8]) -> Vec<RxChunk> {
             break;
         }
 
-        log::info!(
+        log::debug!(
             "wilcd: rx chunk @ offset {offset}: header={header:#010x} is_cfg={is_cfg} pkt_offset={pkt_offset} tp_len={tp_len} pkt_len={pkt_len}"
         );
 
@@ -454,7 +477,7 @@ pub fn parse_rx_chunks(buf: &[u8]) -> Vec<RxChunk> {
                 // (e.g. multi-packet response where DMA header reports initial fragment pkt_len)
                 let actual_len = if needed_len > pkt_len && avail_len > pkt_len {
                     let ext = needed_len.min(avail_len);
-                    log::info!(
+                    log::debug!(
                         "wilcd: rx cfg chunk extended: pkt_len={pkt_len} -> {ext} (needed_len={needed_len}, avail={avail_len})"
                     );
                     ext
@@ -467,14 +490,14 @@ pub fn parse_rx_chunks(buf: &[u8]) -> Vec<RxChunk> {
 
                 // HARD PRIVACY: Log at most first 8 bytes of config frame (may contain SSIDs/keys further in)
                 let sample_len = frame.len().min(8);
-                log::info!(
+                log::debug!(
                     "wilcd: rx cfg chunk: type={msg_type:#04x} ('{}'), id={msg_id}, msg_len={msg_len}, actual_len={actual_len}, first {sample_len} bytes: {:02x?}",
                     msg_type as char,
                     &frame[..sample_len]
                 );
 
                 if needed_len > actual_len {
-                    log::info!(
+                    log::debug!(
                         "wilcd: rx cfg chunk: needs {needed_len} bytes, received {actual_len} bytes in chunk (continuation needed: {} bytes remaining)",
                         needed_len - actual_len
                     );
@@ -494,7 +517,7 @@ pub fn parse_rx_chunks(buf: &[u8]) -> Vec<RxChunk> {
             let frame_end = (frame_start + pkt_len).min(buf.len());
             let frame = &buf[frame_start..frame_end];
             let sample_len = frame.len().min(8);
-            log::info!(
+            log::debug!(
                 "wilcd: rx data chunk: actual_len={}, first {sample_len} bytes: {:02x?}",
                 frame.len(),
                 &frame[..sample_len]
@@ -699,8 +722,9 @@ pub fn vmm_tx_data_packet(
 
         let mut txb = vec![0u8; vmm_sz];
         txb[0..4].copy_from_slice(&header.to_le_bytes());
-        // Priority (queue number): 0
-        txb[4..8].copy_from_slice(&0u32.to_le_bytes());
+        // Priority / WMM queue number (v11.3 wilc_wlan.c:37: AC_VO_Q=0, AC_VI_Q=1, AC_BE_Q=2, AC_BK_Q=3):
+        // best effort. (Earlier steps sent 0 = voice queue.)
+        txb[4..8].copy_from_slice(&2u32.to_le_bytes());
         // Target BSSID at offset 8..14
         txb[8..14].copy_from_slice(bssid);
         // Ethernet frame at offset 34
@@ -819,7 +843,7 @@ pub fn send_cmd_wait_resp_list(
                         return Err(Error::new(EBADMSG));
                     }
                 } else {
-                    log::info!(
+                    log::debug!(
                         "wilcd: received non-matching packet while waiting for seq {expected_seq}: is_cfg={}, msg_type={:#04x} ('{}'), msg_id={}, len={} (stashed)",
                         chunk.is_cfg,
                         chunk.msg_type,
@@ -852,7 +876,7 @@ pub fn send_cmd_wait_resp_list(
 
         if last_log.elapsed() >= Duration::from_millis(500) {
             last_log = Instant::now();
-            log::info!(
+            log::debug!(
                 "wilcd: waiting for config reply seq {expected_seq} ({:?} elapsed, {} polls)...",
                 start.elapsed(),
                 poll_count
