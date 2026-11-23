@@ -32,6 +32,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,6 +78,69 @@ pub const OPT_BAND_LOCK_2G: bool = true;
 /// Optimization switch 9: Restrict association params to selected candidate BSSID and chanspec.
 pub const OPT_RESTRICT_BSSID_CHANSPEC: bool = true;
 
+/// Maximum number of Ethernet frames waiting for an SDPCM TX credit. A full queue drops frames
+/// (counted) instead of blocking the scheme, so smolnetd and the other adapters never stall on us.
+const TX_QUEUE_MAX: usize = 64;
+/// Frames sent from the TX queue per poll_hw call (keeps one call bounded).
+const TX_DRAIN_PER_POLL: usize = 16;
+
+// Main-thread progress markers, read by the hang monitor thread (see `spawn_hang_monitor`).
+static PHASE: AtomicU32 = AtomicU32::new(0);
+static PHASE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+const PH_IDLE: u32 = 1; // waiting in the event queue
+const PH_POLL: u32 = 2; // poll_hw (misc)
+const PH_INTSTATUS: u32 = 3; // backplane INTSTATUS read
+const PH_RX_READ: u32 = 4; // CMD53 read from F2
+const PH_TX_WRITE: u32 = 5; // CMD53 write to F2
+const PH_SCHEME: u32 = 6; // scheme.tick(): requests, write_packet, responses
+const PH_DIAG: u32 = 7; // firmware diagnostics (DCMD round trips)
+
+fn mark(phase: u32) {
+    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    PHASE.store(phase, Ordering::Relaxed);
+    PHASE_SINCE_MS.store(now, Ordering::Relaxed);
+}
+
+/// Separate thread: logs once per stall when the main thread has stayed in one phase for 3 s
+/// (it can't log itself if it is stuck inside a call), and again when it recovers.
+fn spawn_hang_monitor() {
+    let _ = thread::Builder::new().name("bwfmd-hang".into()).spawn(|| {
+        let mut reported_since: u64 = u64::MAX;
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+            let since = PHASE_SINCE_MS.load(Ordering::Relaxed);
+            let phase = PHASE.load(Ordering::Relaxed);
+            if phase == 0 {
+                continue;
+            }
+            if now.saturating_sub(since) >= 3000 && reported_since != since {
+                reported_since = since;
+                log::error!(
+                    "bwfmd: [HANG] main thread has been in phase {} ({}) for {} ms",
+                    phase,
+                    match phase {
+                        PH_IDLE => "event queue wait",
+                        PH_POLL => "poll_hw",
+                        PH_INTSTATUS => "INTSTATUS read",
+                        PH_RX_READ => "CMD53 RX read",
+                        PH_TX_WRITE => "CMD53 TX write",
+                        PH_SCHEME => "scheme tick/write_packet",
+                        PH_DIAG => "firmware diagnostics",
+                        _ => "?",
+                    },
+                    now - since
+                );
+            } else if now.saturating_sub(since) < 3000 && reported_since != u64::MAX {
+                log::warn!("bwfmd: [HANG] main thread is moving again (phase {phase})");
+                reported_since = u64::MAX;
+            }
+        }
+    });
+}
+
 use chip::{
     Backplane, BWFM_AGENT_CORE_CHIPCOMMON, BWFM_AGENT_CORE_SDIO_DEV,
     BWFM_SDPCMD_HOSTINTMASK, BWFM_SDPCMD_INTSTATUS, BWFM_SDPCMD_TOHOSTMAILBOXDATA,
@@ -110,6 +174,7 @@ fn poll_sdio_intstatus(
     sdhci: &mut Sdhci,
     sdio_dev_base: u32,
 ) -> (u32, bool) {
+    mark(PH_INTSTATUS);
     let intstat = bp
         .read_reg32(sdhci, sdio_dev_base + BWFM_SDPCMD_INTSTATUS)
         .unwrap_or(0);
@@ -295,6 +360,12 @@ struct BwfmdAdapter {
     tx_eapol: u64,
     tx_other: u64,
     tx_dropped_credits: u64,
+    /// Frames waiting for an SDPCM TX credit (bounded by TX_QUEUE_MAX).
+    tx_queue: VecDeque<Vec<u8>>,
+    /// Times a frame had to be queued because no credit was available.
+    tx_credit_stalls: u64,
+    /// Frames dropped because the TX queue was full or the bus write failed.
+    tx_queue_drops: u64,
 
     rx_bytes: u64,
     rx_ipv4: u64,
@@ -315,6 +386,7 @@ struct BwfmdAdapter {
 
 impl BwfmdAdapter {
     pub fn poll_hw(&mut self) {
+        mark(PH_POLL);
         // Stall watchdog: If link is up and no RX frame has arrived for 3 s,
         // log INTSTATUS, CCCR F2 ready/enable, credit/seq, rx_queue, tx_dropped,
         // and attempt recovery (ack INTSTATUS, verify F2 enable, trial read).
@@ -435,7 +507,10 @@ impl BwfmdAdapter {
                     rx_buf.resize(2048, 0);
                 }
 
-                match self.sdhci.cmd53_read(2, self.cc_base, false, &mut rx_buf) {
+                mark(PH_RX_READ);
+                let rd = self.sdhci.cmd53_read(2, self.cc_base, false, &mut rx_buf);
+                mark(PH_POLL);
+                match rd {
                     Ok(()) => {}
                     Err(_) => break,
                 }
@@ -669,11 +744,14 @@ impl BwfmdAdapter {
             }
         }
 
+        // RX processing may have returned credits (max_seq): send queued frames.
+        self.drain_tx_queue();
+
         // Periodic 10-second traffic statistics log
         if self.last_stats_log.elapsed() >= Duration::from_secs(10) {
             let credits = sdpcm::tx_credits(self.tx_seq, self.tx_max);
             log::info!(
-                "bwfmd: [STATS 10s] TX: bytes={}, ipv4={}, arp={}, eapol={}, other={}, dropped_credits={} | RX: bytes={}, ipv4={}, arp={}, eapol={}, other={} | credits={}, seq={}, max_seq={}, poll_frames={}",
+                "bwfmd: [STATS 10s] TX: bytes={}, ipv4={}, arp={}, eapol={}, other={}, dropped_credits={} | RX: bytes={}, ipv4={}, arp={}, eapol={}, other={} | credits={}, seq={}, max_seq={}, poll_frames={} | txq={}, credit_stalls={}, txq_drops={}",
                 self.tx_bytes,
                 self.tx_ipv4,
                 self.tx_arp,
@@ -689,11 +767,63 @@ impl BwfmdAdapter {
                 self.tx_seq,
                 self.tx_max,
                 self.poll_frames,
+                self.tx_queue.len(),
+                self.tx_credit_stalls,
+                self.tx_queue_drops,
             );
             self.last_stats_log = Instant::now();
             if self.associated && self.wpa_authenticated {
+                mark(PH_DIAG);
                 self.query_firmware_diagnostics("STATS 10s");
+                mark(PH_POLL);
             }
+        }
+    }
+
+    /// Put one Ethernet frame on the bus. Caller has checked for a TX credit.
+    fn send_data_frame(&mut self, buf: &[u8]) -> Result<()> {
+        let ethertype = if buf.len() >= 14 {
+            u16::from_be_bytes([buf[12], buf[13]])
+        } else {
+            0
+        };
+        match ethertype {
+            0x0800 => self.tx_ipv4 += 1,
+            0x0806 => self.tx_arp += 1,
+            0x888e => self.tx_eapol += 1,
+            _ => self.tx_other += 1,
+        }
+
+        let frame = sdpcm::pack_data_frame(self.tx_seq, 0, buf);
+        self.tx_seq = self.tx_seq.wrapping_add(1);
+
+        mark(PH_TX_WRITE);
+        let r = self.sdhci.cmd53_write(2, self.cc_base, false, &frame);
+        mark(PH_SCHEME);
+        match r {
+            Ok(()) => {
+                self.tx_bytes += buf.len() as u64;
+                self.last_rx_active = Instant::now();
+                Ok(())
+            }
+            Err(e) => {
+                log::error!("bwfmd: write_packet cmd53 error: {e}");
+                Err(Error::new(EIO))
+            }
+        }
+    }
+
+    /// Send queued frames while credits last (at most TX_DRAIN_PER_POLL per call). A bus write
+    /// error drops that frame (counted) and ends the drain.
+    fn drain_tx_queue(&mut self) {
+        let mut sent = 0;
+        while sent < TX_DRAIN_PER_POLL && self.tx_ok() {
+            let Some(frame) = self.tx_queue.pop_front() else { break };
+            if self.send_data_frame(&frame).is_err() {
+                self.tx_queue_drops += 1;
+                break;
+            }
+            sent += 1;
         }
     }
 
@@ -896,49 +1026,33 @@ impl NetworkAdapter for BwfmdAdapter {
         }
     }
 
+    /// Never blocks: with no TX credit the frame is queued (bounded); when the queue is full the
+    /// frame is dropped and counted, and Ok is returned so the caller is not stalled.
     fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
         if !self.associated || !self.wpa_authenticated {
             return Err(Error::new(syscall::ENETDOWN));
         }
 
-        // If credits exhausted, attempt to poll hardware to read any pending frames with credit updates
-        if !self.tx_ok() {
-            self.poll_hw();
+        // Keep ordering: older queued frames go first.
+        if !self.tx_queue.is_empty() {
+            self.drain_tx_queue();
         }
 
-        if !self.tx_ok() {
+        if self.tx_queue.is_empty() && self.tx_ok() {
+            return match self.send_data_frame(buf) {
+                Ok(()) => Ok(buf.len()),
+                Err(e) => Err(e),
+            };
+        }
+
+        self.tx_credit_stalls += 1;
+        if self.tx_queue.len() >= TX_QUEUE_MAX {
+            self.tx_queue_drops += 1;
             self.tx_dropped_credits += 1;
-            return Err(Error::new(syscall::EAGAIN));
+            return Ok(buf.len());
         }
-
-        let ethertype = if buf.len() >= 14 {
-            u16::from_be_bytes([buf[12], buf[13]])
-        } else {
-            0
-        };
-        match ethertype {
-            0x0800 => self.tx_ipv4 += 1,
-            0x0806 => self.tx_arp += 1,
-            0x888e => self.tx_eapol += 1,
-            _ => self.tx_other += 1,
-        }
-
-        let frame = sdpcm::pack_data_frame(self.tx_seq, 0, buf);
-        self.tx_seq = self.tx_seq.wrapping_add(1);
-
-        match self.sdhci.cmd53_write(2, self.cc_base, false, &frame) {
-            Ok(()) => {
-                self.tx_bytes += buf.len() as u64;
-                self.last_rx_active = Instant::now();
-                // Promptly poll hardware to process credit returns or incoming replies
-                self.poll_hw();
-                Ok(buf.len())
-            }
-            Err(e) => {
-                log::error!("bwfmd: write_packet cmd53 error: {e}");
-                Err(Error::new(syscall::EIO))
-            }
-        }
+        self.tx_queue.push_back(buf.to_vec());
+        Ok(buf.len())
     }
 }
 
@@ -2482,6 +2596,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         tx_eapol: 0,
         tx_other: 0,
         tx_dropped_credits: 0,
+        tx_queue: VecDeque::new(),
+        tx_credit_stalls: 0,
+        tx_queue_drops: 0,
         rx_bytes: 0,
         rx_ipv4: 0,
         rx_arp: 0,
@@ -2535,7 +2652,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
         let mut drain = [0u8; 64];
         let mut event_queue = event_queue;
+        spawn_hang_monitor();
         loop {
+            mark(PH_IDLE);
             let event = match event_queue.next() {
                 Some(Ok(event)) => event,
                 Some(Err(e)) if e.errno() == syscall::EINTR => continue,
@@ -2551,6 +2670,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             }
 
             scheme.adapter_mut().poll_hw();
+            mark(PH_SCHEME);
             let _ = scheme.tick();
         }
 
