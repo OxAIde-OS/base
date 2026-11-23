@@ -3585,6 +3585,7 @@ dependencies = [
 name = "wilcd"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "common",
  "daemon",
  "driver-network",
@@ -3594,6 +3595,7 @@ dependencies = [
  "redox_event",
  "redox_syscall 0.9.5",
  "sdhcid",
+ "sha1",
 ]
 
 [[package]]
