@@ -43,6 +43,8 @@ pub struct DiscoveredNetwork {
     pub bssid: [u8; 6],
     pub channel: u8,
     pub ssid: String,
+    /// Raw SSID bytes exactly as received (for byte-exact target matching). NEVER log.
+    pub ssid_raw: Vec<u8>,
     pub rssi: i8,
     pub security: u8,
     pub cap_info: u16,
@@ -65,6 +67,7 @@ impl DiscoveredNetwork {
         Self {
             bssid,
             channel,
+            ssid_raw: ssid.as_bytes().to_vec(),
             ssid,
             rssi,
             security,
@@ -275,90 +278,95 @@ pub fn run_scan(sdhci: &mut Sdhci, chip: ChipModel, target_ssid: Option<&str>) -
         }
     }
 
-    // 8. Query Site Survey Results (WID 0x3012) to retrieve firmware AP table
-    // Sourced from v11.3 host_interface.c:5430-5440: queries both fragments.
-    let seq_results = transport::alloc_seq();
-    log::info!("wilcd: querying site survey results (WID 0x3012, seq {seq_results})...");
-    let cmd_results = wid::build_multi_query_cmd(
-        seq_results,
-        &[wid::WID_SITE_SURVEY_RESULTS, wid::WID_SITE_SURVEY_RESULTS],
-    );
-    match transport::send_cmd_wait_resp_list(sdhci, chip, &cmd_results, seq_results, Duration::from_secs(3)) {
-        Ok(resp_list) => {
-            for (wid_id, data) in resp_list {
-                if wid_id == wid::WID_SITE_SURVEY_RESULTS {
-                    parse_site_survey_results(&data, &mut discovered_networks, &mut discovered_channels);
-                } else if wid_id == wid::WID_NETWORK_INFO {
-                    // Firmware replied with WID_NETWORK_INFO (0x4005) frame
-                    if data.len() >= 2 {
-                        let rssi = data[0] as i8;
-                        let pu8msa = &data[1..];
+    // 8. Site survey table query (WID 0x3012). The firmware's reply is delivered split across
+    // several DMA transfers and every BSS already arrived as an asynchronous 'N' message, so
+    // this is skipped unless WILC_SURVEY=1 is set in the environment.
+    if std::env::var("WILC_SURVEY").map(|v| v == "1").unwrap_or(false) {
+        // 8. Query Site Survey Results (WID 0x3012) to retrieve firmware AP table
+        // Sourced from v11.3 host_interface.c:5430-5440: queries both fragments.
+        let seq_results = transport::alloc_seq();
+        log::info!("wilcd: querying site survey results (WID 0x3012, seq {seq_results})...");
+        let cmd_results = wid::build_multi_query_cmd(
+            seq_results,
+            &[wid::WID_SITE_SURVEY_RESULTS, wid::WID_SITE_SURVEY_RESULTS],
+        );
+        match transport::send_cmd_wait_resp_list(sdhci, chip, &cmd_results, seq_results, Duration::from_secs(3)) {
+            Ok(resp_list) => {
+                for (wid_id, data) in resp_list {
+                    if wid_id == wid::WID_SITE_SURVEY_RESULTS {
+                        parse_site_survey_results(&data, &mut discovered_networks, &mut discovered_channels);
+                    } else if wid_id == wid::WID_NETWORK_INFO {
+                        // Firmware replied with WID_NETWORK_INFO (0x4005) frame
+                        if data.len() >= 2 {
+                            let rssi = data[0] as i8;
+                            let pu8msa = &data[1..];
+                            if let Some(net) = parse_network_info_frame(pu8msa, rssi) {
+                                if net.channel >= 1 && net.channel <= 14 {
+                                    discovered_channels.insert(net.channel);
+                                }
+                                log::info!(
+                                    "wilcd: survey query 'N' result: channel {}, RSSI {} dBm",
+                                    net.channel,
+                                    net.rssi
+                                );
+                                discovered_networks.insert(net.bssid, net);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("wilcd: query site survey results (WID 0x3012) returned error: {err}");
+            }
+        }
+
+        // Poll for any additional site survey response packets/fragments (timeout 500ms)
+        let survey_drain_end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < survey_drain_end {
+            if let Ok(Some(rx_buf)) = transport::rx_packet(sdhci, chip) {
+                let chunks = transport::parse_rx_chunks(&rx_buf);
+                for chunk in chunks {
+                    if chunk.msg_type == wid::MSG_TYPE_NETWORK_INFO && chunk.payload.len() >= 9 {
+                        let rssi = chunk.payload[8] as i8;
+                        let pu8msa = &chunk.payload[9..];
                         if let Some(net) = parse_network_info_frame(pu8msa, rssi) {
                             if net.channel >= 1 && net.channel <= 14 {
                                 discovered_channels.insert(net.channel);
                             }
                             log::info!(
-                                "wilcd: survey query 'N' result: channel {}, RSSI {} dBm",
+                                "wilcd: survey extra 'N' packet: channel {}, RSSI {} dBm",
                                 net.channel,
                                 net.rssi
                             );
                             discovered_networks.insert(net.bssid, net);
                         }
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            log::warn!("wilcd: query site survey results (WID 0x3012) returned error: {err}");
-        }
-    }
-
-    // Poll for any additional site survey response packets/fragments (timeout 500ms)
-    let survey_drain_end = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < survey_drain_end {
-        if let Ok(Some(rx_buf)) = transport::rx_packet(sdhci, chip) {
-            let chunks = transport::parse_rx_chunks(&rx_buf);
-            for chunk in chunks {
-                if chunk.msg_type == wid::MSG_TYPE_NETWORK_INFO && chunk.payload.len() >= 9 {
-                    let rssi = chunk.payload[8] as i8;
-                    let pu8msa = &chunk.payload[9..];
-                    if let Some(net) = parse_network_info_frame(pu8msa, rssi) {
-                        if net.channel >= 1 && net.channel <= 14 {
-                            discovered_channels.insert(net.channel);
-                        }
-                        log::info!(
-                            "wilcd: survey extra 'N' packet: channel {}, RSSI {} dBm",
-                            net.channel,
-                            net.rssi
-                        );
-                        discovered_networks.insert(net.bssid, net);
-                    }
-                } else if chunk.msg_type == wid::MSG_TYPE_CONFIG_REPLY && chunk.payload.len() >= 4 {
-                    if let Ok(resp_list) = wid::parse_response_wids_list(&chunk.payload[4..]) {
-                        for (wid_id, data) in resp_list {
-                            if wid_id == wid::WID_SITE_SURVEY_RESULTS {
-                                parse_site_survey_results(&data, &mut discovered_networks, &mut discovered_channels);
-                            } else if wid_id == wid::WID_NETWORK_INFO && data.len() >= 2 {
-                                let rssi = data[0] as i8;
-                                let pu8msa = &data[1..];
-                                if let Some(net) = parse_network_info_frame(pu8msa, rssi) {
-                                    if net.channel >= 1 && net.channel <= 14 {
-                                        discovered_channels.insert(net.channel);
+                    } else if chunk.msg_type == wid::MSG_TYPE_CONFIG_REPLY && chunk.payload.len() >= 4 {
+                        if let Ok(resp_list) = wid::parse_response_wids_list(&chunk.payload[4..]) {
+                            for (wid_id, data) in resp_list {
+                                if wid_id == wid::WID_SITE_SURVEY_RESULTS {
+                                    parse_site_survey_results(&data, &mut discovered_networks, &mut discovered_channels);
+                                } else if wid_id == wid::WID_NETWORK_INFO && data.len() >= 2 {
+                                    let rssi = data[0] as i8;
+                                    let pu8msa = &data[1..];
+                                    if let Some(net) = parse_network_info_frame(pu8msa, rssi) {
+                                        if net.channel >= 1 && net.channel <= 14 {
+                                            discovered_channels.insert(net.channel);
+                                        }
+                                        log::info!(
+                                            "wilcd: survey extra 'R' network: channel {}, RSSI {} dBm",
+                                            net.channel,
+                                            net.rssi
+                                        );
+                                        discovered_networks.insert(net.bssid, net);
                                     }
-                                    log::info!(
-                                        "wilcd: survey extra 'R' network: channel {}, RSSI {} dBm",
-                                        net.channel,
-                                        net.rssi
-                                    );
-                                    discovered_networks.insert(net.bssid, net);
                                 }
                             }
                         }
                     }
                 }
             }
+            thread::sleep(Duration::from_millis(10));
         }
-        thread::sleep(Duration::from_millis(10));
     }
 
     // 9. Log discovered network and channel counts with RSSI (NEVER SSIDs or keys!)
@@ -412,6 +420,7 @@ pub fn parse_network_info_frame(pu8msa: &[u8], rssi: i8) -> Option<DiscoveredNet
 
     let mut channel = 0u8;
     let mut ssid = String::new();
+    let mut ssid_raw: Vec<u8> = Vec::new();
     let mut dtim_period = 1u8;
     let mut supp_rates = [0u8; 13];
     let mut wmm_cap = 0u8;
@@ -436,7 +445,8 @@ pub fn parse_network_info_frame(pu8msa: &[u8], rssi: i8) -> Option<DiscoveredNet
         let tag_data = &pu8msa[data_start..data_end];
 
         match tag_id {
-            0 if tag_len > 0 && tag_len <= 32 && ssid.is_empty() => {
+            0 if tag_len > 0 && tag_len <= 32 && ssid_raw.is_empty() => {
+                ssid_raw = tag_data.to_vec();
                 let s = String::from_utf8_lossy(tag_data).trim_matches('\0').trim().to_string();
                 if !s.is_empty() {
                     ssid = s;
@@ -532,6 +542,7 @@ pub fn parse_network_info_frame(pu8msa: &[u8], rssi: i8) -> Option<DiscoveredNet
         bssid,
         channel,
         ssid,
+        ssid_raw,
         rssi,
         security: if rsn_found != 0 { 3 } else { 0 },
         cap_info,

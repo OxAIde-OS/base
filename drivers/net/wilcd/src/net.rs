@@ -49,10 +49,19 @@ pub struct WilcdAdapter {
     pub tx_bytes: usize,
     pub rx_bytes: usize,
     pub last_stats_log: Instant,
+    /// Host WPA2 supplicant (None when the firmware's internal supplicant is used).
+    pub wpa: Option<crate::wpa::Wpa>,
 }
 
 impl WilcdAdapter {
-    pub fn new(sdhci: Sdhci, chip: ChipModel, mac: [u8; 6], associated: bool, bssid: [u8; 6]) -> Self {
+    pub fn new(
+        sdhci: Sdhci,
+        chip: ChipModel,
+        mac: [u8; 6],
+        associated: bool,
+        bssid: [u8; 6],
+        wpa: Option<crate::wpa::Wpa>,
+    ) -> Self {
         Self {
             sdhci,
             chip,
@@ -63,6 +72,7 @@ impl WilcdAdapter {
             tx_bytes: 0,
             rx_bytes: 0,
             last_stats_log: Instant::now(),
+            wpa,
         }
     }
 
@@ -74,6 +84,14 @@ impl WilcdAdapter {
                     let chunks = transport::parse_rx_chunks(&buf);
                     for chunk in chunks {
                         if !chunk.is_cfg && !chunk.payload.is_empty() {
+                            if crate::wpa::is_eapol(&chunk.payload) {
+                                if let Some(mut w) = self.wpa.take() {
+                                    w.on_eapol(&mut self.sdhci, self.chip, &chunk.payload);
+                                    self.associated = w.authenticated;
+                                    self.wpa = Some(w);
+                                    continue;
+                                }
+                            }
                             self.rx_bytes += chunk.payload.len();
                             self.rx_queue.push_back(chunk.payload);
                             packets += 1;
@@ -81,7 +99,16 @@ impl WilcdAdapter {
                             let wid_id = u16::from_le_bytes([chunk.payload[4], chunk.payload[5]]);
                             let status = chunk.payload[7];
                             if wid_id == wid::WID_STATUS {
-                                self.associated = status == 1;
+                                if status == 1 {
+                                    // With the host supplicant the link is only usable once keys are in.
+                                    self.associated = self.wpa.as_ref().map(|w| w.authenticated).unwrap_or(true);
+                                } else {
+                                    log::warn!("wilcd: firmware reports disconnected (status {status})");
+                                    self.associated = false;
+                                    if let Some(w) = self.wpa.as_mut() {
+                                        w.authenticated = false;
+                                    }
+                                }
                             }
                         }
                     }

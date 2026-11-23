@@ -21,15 +21,23 @@
 //! Revision 18: Site-survey & network info parsing fix, RX ack / IRQ=0 polling fix,
 //! WPA2-PSK network association via firmware supplicant, and network.wlan0 scheme.
 
+#[allow(dead_code)]
+#[path = "../../bwfmd/src/crypto.rs"]
+mod crypto;
 mod connect;
+#[allow(dead_code)]
+#[path = "../../bwfmd/src/eapol.rs"]
+mod eapol;
 mod fw;
 mod net;
 mod regs;
 mod scan;
 mod transport;
 mod wid;
+mod wpa;
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -308,25 +316,48 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     // Query factory efuse MAC address from firmware (WID 0x300C)
     // Sourced from v11.3 linux_wlan.c:1826 and black-box trace (HW_HAS_EFUSED_MAC_ADDR).
     // The Ultra96-V2 ATWILC3000 chip has a factory efuse MAC address (F8:F0:05:79:71:62).
-    let seq_query_mac = transport::alloc_seq();
-    log::info!("wilcd: querying factory efuse MAC address (WID 0x300C, seq {seq_query_mac})...");
-    let cmd_mac = wid::build_query_cmd(seq_query_mac, wid::WID_MAC_ADDR);
     let mut mac_addr = [0u8; 6];
     let mut mac_valid = false;
-    match transport::send_cmd_wait_resp(&mut sdhci, chip, &cmd_mac, seq_query_mac, Duration::from_secs(2)) {
-        Ok(resp) => {
-            if let Some(mac_bytes) = resp.get(&wid::WID_MAC_ADDR) {
-                log::info!("wilcd: WID_MAC_ADDR query response ({} bytes)", mac_bytes.len());
-                if mac_bytes.len() >= 6 {
-                    if mac_bytes[..6].iter().any(|&b| b != 0) && mac_bytes[..6].iter().any(|&b| b != 0xFF) {
-                        mac_addr.copy_from_slice(&mac_bytes[..6]);
-                        mac_valid = true;
+    // The firmware answers with this placeholder until a MAC is programmed; it is not a factory MAC.
+    const FW_DEFAULT_MAC: [u8; 6] = [0xf8, 0xf0, 0x00, 0x00, 0x01, 0x00];
+    if let Some(m) = fs::read_to_string("/etc/net/wilc-mac").ok().and_then(|t| parse_mac(t.trim())) {
+        log::info!("wilcd: using MAC override from /etc/net/wilc-mac");
+        mac_addr = m;
+        mac_valid = true;
+        let seq_set_mac = transport::alloc_seq();
+        let set_mac_cmd = wid::build_set_cmd(seq_set_mac, wid::WID_MAC_ADDR, wid::WidVal::Str(m.to_vec()));
+        if let Err(e) = transport::send_cmd_wait_resp(&mut sdhci, chip, &set_mac_cmd, seq_set_mac, Duration::from_secs(2)) {
+            log::warn!("wilcd: failed to program override MAC ({e})");
+        }
+    }
+    for attempt in 1..=4u32 {
+        if mac_valid {
+            break;
+        }
+        let seq_query_mac = transport::alloc_seq();
+        log::info!("wilcd: querying factory efuse MAC address (WID 0x300C, seq {seq_query_mac}, attempt {attempt}/4)...");
+        let cmd_mac = wid::build_query_cmd(seq_query_mac, wid::WID_MAC_ADDR);
+        match transport::send_cmd_wait_resp(&mut sdhci, chip, &cmd_mac, seq_query_mac, Duration::from_secs(2)) {
+            Ok(resp) => {
+                if let Some(mac_bytes) = resp.get(&wid::WID_MAC_ADDR) {
+                    log::info!("wilcd: WID_MAC_ADDR query response: {} bytes: {:02x?}", mac_bytes.len(), mac_bytes);
+                    if mac_bytes.len() >= 6 {
+                        let m: [u8; 6] = mac_bytes[..6].try_into().unwrap();
+                        if m == FW_DEFAULT_MAC {
+                            log::warn!("wilcd: firmware returned its unprogrammed default MAC, not a factory address");
+                        } else if m.iter().any(|&b| b != 0) && m.iter().any(|&b| b != 0xFF) {
+                            mac_addr = m;
+                            mac_valid = true;
+                        }
                     }
                 }
             }
+            Err(err) => {
+                log::warn!("wilcd: failed to query factory MAC address: {err}");
+            }
         }
-        Err(err) => {
-            log::warn!("wilcd: failed to query factory MAC address: {err}");
+        if !mac_valid {
+            thread::sleep(Duration::from_millis(200));
         }
     }
 
@@ -361,34 +392,59 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let target_ssid = creds.as_ref().map(|(s, _)| s.as_str());
 
     // 10. Milestone 2: Execute Wi-Fi channel scan and report discovered network summary
-    let scan_res = match scan::run_scan(&mut sdhci, chip, target_ssid) {
-        Ok(scan_result) => {
-            log::info!(
-                "wilcd: M2 complete: active scan found {} networks on channels {:?}",
-                scan_result.network_count,
-                scan_result.channels
-            );
-            scan_result
-        }
-        Err(err) => {
-            log::error!("wilcd: M2 scan failed: {err}");
-            scan::ScanResult {
-                network_count: 0,
-                channels: Default::default(),
-                networks: Vec::new(),
+    // Scan up to 3 times until the target SSID shows up (a single scan can miss a BSS).
+    let mut scan_res = scan::ScanResult {
+        network_count: 0,
+        channels: Default::default(),
+        networks: Vec::new(),
+    };
+    for round in 1..=3u32 {
+        match scan::run_scan(&mut sdhci, chip, target_ssid) {
+            Ok(scan_result) => {
+                log::info!(
+                    "wilcd: M2 complete (round {round}): active scan found {} networks on channels {:?}",
+                    scan_result.network_count,
+                    scan_result.channels
+                );
+                scan_res = scan_result;
+            }
+            Err(err) => {
+                log::error!("wilcd: M2 scan failed: {err}");
             }
         }
-    };
+        let found = match target_ssid {
+            Some(t) => scan_res
+                .networks
+                .iter()
+                .any(|n| n.ssid_raw.iter().take_while(|&&b| b != 0).eq(t.as_bytes().iter())),
+            None => true,
+        };
+        if found {
+            break;
+        }
+        log::warn!("wilcd: target SSID not seen in scan round {round}; retrying");
+        thread::sleep(Duration::from_millis(500));
+    }
 
     // 11. Milestone 3: Connect via firmware supplicant
     let mut associated = false;
     let mut connected_bssid = [0xFFu8; 6];
+    let mut wpa_state: Option<wpa::Wpa> = None;
     if let Some((ssid, psk)) = creds {
         match connect::connect_wifi(&mut sdhci, chip, &scan_res, &ssid, &psk) {
-            Ok((bssid, ch)) => {
-                associated = true;
-                connected_bssid = bssid;
-                log::info!("wilcd: M3 complete: successfully connected to Wi-Fi on channel {ch}");
+            Ok(c) => {
+                connected_bssid = c.bssid;
+                log::info!("wilcd: M3 complete: associated on channel {}", c.channel);
+                if connect::host_supplicant() {
+                    let pmk = wpa::derive_pmk(&ssid, &psk);
+                    let mut w = wpa::Wpa::new(mac_addr, c.bssid, pmk);
+                    let ok = wpa::run_handshake(&mut w, &mut sdhci, chip, c.pending, Duration::from_secs(10));
+                    associated = ok;
+                    log::info!("wilcd: M3 handshake result: authenticated={ok}");
+                    wpa_state = Some(w);
+                } else {
+                    associated = true;
+                }
             }
             Err(err) => {
                 log::error!("wilcd: M3 association failed: {err}; interface will start unassociated");
@@ -397,8 +453,22 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     }
 
     // 11. Milestone 4: Serve network scheme `network.wlan0` to the Redox network stack
-    let adapter = net::WilcdAdapter::new(sdhci, chip, mac_addr, associated, connected_bssid);
+    let adapter = net::WilcdAdapter::new(sdhci, chip, mac_addr, associated, connected_bssid, wpa_state);
     net::run_network_scheme(adapter, daemon);
+}
+
+/// Parse "aa:bb:cc:dd:ee:ff" into a MAC address.
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let mut n = 0;
+    for part in s.split(':') {
+        if n >= 6 || part.len() != 2 {
+            return None;
+        }
+        out[n] = u8::from_str_radix(part, 16).ok()?;
+        n += 1;
+    }
+    (n == 6).then_some(out)
 }
 
 fn main() {

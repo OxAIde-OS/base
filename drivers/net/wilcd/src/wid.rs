@@ -78,6 +78,13 @@ pub const WID_BSSID: u16 = 0x3003;
 pub const WID_11I_PSK: u16 = 0x3008;
 pub const WID_SSID_PROBE_REQ: u16 = 0x3997;
 pub const WID_MAC_ADDR: u16 = 0x300C;
+pub const WID_DISCONNECT: u16 = 0x0016;
+pub const WID_FAILED_COUNT: u16 = 0x2000;
+pub const WID_RECEIVED_FRAGMENT_COUNT: u16 = 0x2005;
+pub const WID_SUCCESS_FRAME_COUNT: u16 = 0x2008;
+pub const WID_INFO_ELEMENT_ASSOCIATE: u16 = 0x4086;
+pub const WID_ADD_PTK: u16 = 0x301B;
+pub const WID_ADD_RX_GTK: u16 = 0x301C;
 pub const WID_FIRMWARE_INFO: u16 = 0x3010;
 pub const WID_SITE_SURVEY_RESULTS: u16 = 0x3012;
 pub const WID_JOIN_REQ_EXTENDED: u16 = 0x3998;
@@ -146,10 +153,9 @@ impl WilcCmdHdr {
     }
 }
 
-/// Build a SET ('W') configuration frame for a single WID element.
+/// Append one SET element (WID id, 16-bit length, value) to `payload`.
 /// Sourced from v11.3 `wilc_wlan_cfg.c:154-262`: All elements encode 16-bit length.
-pub fn build_set_cmd(seq: u8, wid: u16, val: WidVal) -> Vec<u8> {
-    let mut payload = Vec::new();
+fn encode_set_element(payload: &mut Vec<u8>, wid: u16, val: WidVal) {
     payload.extend_from_slice(&wid.to_le_bytes());
 
     match val {
@@ -184,7 +190,21 @@ pub fn build_set_cmd(seq: u8, wid: u16, val: WidVal) -> Vec<u8> {
             payload.push(checksum);
         }
     }
+}
 
+/// Build a SET ('W') configuration frame for a single WID element.
+pub fn build_set_cmd(seq: u8, wid: u16, val: WidVal) -> Vec<u8> {
+    let mut payload = Vec::new();
+    encode_set_element(&mut payload, wid, val);
+    build_frame(CMD_TYPE_WRITE, seq, &payload)
+}
+
+/// Build one SET ('W') frame carrying several WID elements (as the reference does for a connect).
+pub fn build_set_multi_cmd(seq: u8, elements: Vec<(u16, WidVal)>) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for (wid, val) in elements {
+        encode_set_element(&mut payload, wid, val);
+    }
     build_frame(CMD_TYPE_WRITE, seq, &payload)
 }
 

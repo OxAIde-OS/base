@@ -197,7 +197,25 @@ pub fn build_join_req_extended_80(
     buf
 }
 
-/// Connect to a Wi-Fi Access Point using WPA2-PSK via the firmware's internal supplicant.
+/// True when the 4-way handshake runs on the host (the default, as with mainline + wpa_supplicant
+/// on this chip). Create /etc/net/wilc-supplicant containing "fw" to use the firmware's internal
+/// supplicant (WID_11I_PSK) instead.
+pub fn host_supplicant() -> bool {
+    !fs::read_to_string("/etc/net/wilc-supplicant")
+        .map(|t| t.trim() == "fw")
+        .unwrap_or(false)
+}
+
+/// Result of a successful association.
+pub struct Connected {
+    pub bssid: [u8; 6],
+    pub channel: u8,
+    /// Data frames (e.g. EAPOL msg 1/4) that arrived before/with the connect indication.
+    pub pending: Vec<Vec<u8>>,
+}
+
+/// Connect to a Wi-Fi Access Point (open-system auth + association). WPA2 keys come either from
+/// the firmware's internal supplicant or from the host handshake (see `host_supplicant`).
 /// Sourced strictly from v11.3 `host_interface.c:1649-1685` & `1770-1950` (`Handle_Connect`).
 pub fn connect_wifi(
     sdhci: &mut Sdhci,
@@ -205,19 +223,53 @@ pub fn connect_wifi(
     scan_result: &ScanResult,
     ssid: &str,
     psk: &str,
-) -> Result<([u8; 6], u8)> {
+) -> Result<Connected> {
+    let host_mode = host_supplicant();
+    let mut pending: Vec<Vec<u8>> = Vec::new();
     log::info!("wilcd: starting Milestone 3 Wi-Fi connection sequence...");
 
-    // 1. Find matching candidates in scan results by target SSID
-    let target_clean = ssid.trim_matches('\0').trim();
+    // 1. Find matching candidates in scan results by target SSID (byte-exact, trailing NULs
+    //    ignored). HARD PRIVACY: only lengths / match counts are logged, never the bytes.
+    let target_bytes: &[u8] = {
+        let mut t = ssid.as_bytes();
+        while let [rest @ .., 0] = t {
+            t = rest;
+        }
+        t
+    };
+    for (i, n) in scan_result.networks.iter().enumerate() {
+        let mut r: &[u8] = &n.ssid_raw;
+        while let [rest @ .., 0] = r {
+            r = rest;
+        }
+        let common = r.iter().zip(target_bytes.iter()).take_while(|(a, b)| a == b).count();
+        log::info!(
+            "wilcd: scan BSS #{}: channel {}, RSSI {} dBm, ssid_len {} (target ssid_len {}, common prefix {} bytes, match={})",
+            i + 1,
+            n.channel,
+            n.rssi,
+            r.len(),
+            target_bytes.len(),
+            common,
+            r == target_bytes
+        );
+    }
     let candidates: Vec<&crate::scan::DiscoveredNetwork> = scan_result
         .networks
         .iter()
         .filter(|n| {
-            let n_clean = n.ssid.trim_matches('\0').trim();
-            n_clean == target_clean || n.ssid == ssid || n.ssid.as_bytes() == ssid.as_bytes()
+            let mut r: &[u8] = &n.ssid_raw;
+            while let [rest @ .., 0] = r {
+                r = rest;
+            }
+            r == target_bytes
         })
         .collect();
+    log::info!(
+        "wilcd: {} of {} scanned BSS(es) match the target SSID",
+        candidates.len(),
+        scan_result.networks.len()
+    );
 
     for cand in &candidates {
         log::info!(
@@ -274,7 +326,7 @@ pub fn connect_wifi(
     // 4. Configure WPA/RSNA Pre-Shared Key (WID_11I_PSK, 0x3008)
     // Sourced from host_interface.c:5301:
     // if ((u8Psklength > 7) && (u8Psklength < 65)) -> 64-hex PMK string accepted directly!
-    if !psk.is_empty() {
+    if !psk.is_empty() && !host_mode {
         let seq_psk = transport::alloc_seq();
         log::info!("wilcd: configuring WPA2 PSK/passphrase (WID_11I_PSK, len={}, seq={seq_psk})...", psk.len());
         let cmd_psk = wid::build_set_cmd(seq_psk, wid::WID_11I_PSK, WidVal::Str(psk.as_bytes().to_vec()));
@@ -284,99 +336,187 @@ pub fn connect_wifi(
         }
     }
 
-    // 5. Build and send Extended Join Request (WID_JOIN_REQ_EXTENDED, 0x3998)
-    // Sourced strictly from host_interface.c lines 1825-1950 (80-byte descriptor)
-    let seq_join = transport::alloc_seq();
-    log::info!(
-        "wilcd: issuing join request on channel {} (WID_JOIN_REQ_EXTENDED, 80 bytes, seq={seq_join})...",
-        target_channel
-    );
-    let join_bytes = build_join_req_extended_80(ssid, target_channel, &target_bssid, target);
-    let cmd_join = wid::build_set_cmd(seq_join, wid::WID_JOIN_REQ_EXTENDED, WidVal::Str(join_bytes));
-    if let Err(err) = transport::send_cmd_wait_resp(sdhci, chip, &cmd_join, seq_join, Duration::from_secs(3)) {
-        log::error!("wilcd: M3 FAILED: WID_JOIN_REQ_EXTENDED failed ({err})");
-        return Err(err);
+    // 5. Join. The firmware-16.x join descriptor layout is not documented; the black-box Linux
+    //    trace shows ONE 160-byte-payload config packet (= 148 byte descriptor as a single WID, or
+    //    ~136 bytes next to the 11i-mode/auth WIDs). Try the candidate layouts in order and fall
+    //    back on failure; /etc/net/wilc-join can force a list (e.g. "148" or "ref112,80").
+    // The RSN IE the firmware puts into the association request must match the one the host
+    // supplicant echoes in msg 2/4: CCMP group+pairwise, PSK, no extra capability bits.
+    let norm: Option<crate::scan::DiscoveredNetwork> = target.map(|n| {
+        let mut n = n.clone();
+        if host_mode {
+            n.rsn_grp_policy = 0x04;
+            n.rsn_pcip_policy = [0x04, 0xFF, 0xFF];
+            n.rsn_auth_policy = [0x02, 0xFF, 0xFF];
+            n.rsn_cap = [0x00, 0x00];
+            n.rsn_found = 1;
+            n.mode_802_11i = 2;
+        }
+        n
+    });
+    let variants = join_variants();
+    for (idx, variant) in variants.iter().enumerate() {
+        log::info!(
+            "wilcd: join attempt {}/{} with layout '{}' on channel {}",
+            idx + 1,
+            variants.len(),
+            variant,
+            target_channel
+        );
+        let base = build_join_req_extended_80(ssid, target_channel, &target_bssid, norm.as_ref());
+        let seq_join = transport::alloc_seq();
+        let cmd_join = match variant.as_str() {
+            "148" => {
+                let mut d = base;
+                d.resize(148, 0);
+                wid::build_set_cmd(seq_join, wid::WID_JOIN_REQ_EXTENDED, WidVal::Str(d))
+            }
+            "mixed136" => {
+                let mut d = base;
+                d.resize(136, 0);
+                wid::build_set_multi_cmd(
+                    seq_join,
+                    vec![
+                        (wid::WID_11I_MODE, WidVal::Char(enc_mode)),
+                        (wid::WID_AUTH_TYPE, WidVal::Char(0x01)),
+                        (wid::WID_JOIN_REQ_EXTENDED, WidVal::Str(d)),
+                    ],
+                )
+            }
+            "ref112" => {
+                // v11.3 reference order: association IEs (RSN IE), 11i mode, auth type, join (112 bytes).
+                let mut d = base;
+                d.resize(112, 0);
+                wid::build_set_multi_cmd(
+                    seq_join,
+                    vec![
+                        (wid::WID_INFO_ELEMENT_ASSOCIATE, WidVal::Bin(crate::eapol::WPA2_RSN_IE.to_vec())),
+                        (wid::WID_11I_MODE, WidVal::Char(enc_mode)),
+                        (wid::WID_AUTH_TYPE, WidVal::Char(0x01)),
+                        (wid::WID_JOIN_REQ_EXTENDED, WidVal::Str(d)),
+                    ],
+                )
+            }
+            _ => wid::build_set_cmd(seq_join, wid::WID_JOIN_REQ_EXTENDED, WidVal::Str(base)),
+        };
+        if let Err(err) = transport::send_cmd_wait_resp(sdhci, chip, &cmd_join, seq_join, Duration::from_secs(3)) {
+            log::error!("wilcd: join command ('{variant}') failed ({err})");
+            continue;
+        }
+        match wait_for_connect(sdhci, chip, host_mode, &mut pending) {
+            JoinOutcome::Connected => {
+                log::info!("wilcd: join layout '{variant}' associated");
+                return Ok(Connected { bssid: target_bssid, channel: target_channel, pending });
+            }
+            JoinOutcome::Failed(why) => {
+                log::warn!("wilcd: join layout '{variant}' failed: {why}");
+                // Let the firmware settle and drop anything stale before the next attempt.
+                let seq_dc = transport::alloc_seq();
+                let dc = wid::build_set_cmd(seq_dc, wid::WID_DISCONNECT, WidVal::Char(0));
+                let _ = transport::send_cmd_wait_resp(sdhci, chip, &dc, seq_dc, Duration::from_secs(1));
+                thread::sleep(Duration::from_millis(300));
+                transport::drain_rx(sdhci, chip);
+            }
+        }
     }
+    log::error!("wilcd: M3 association failed with all {} join layouts", variants.len());
+    Err(Error::new(ETIMEDOUT))
+}
 
-    // 6. Wait for connection status indication from firmware (up to 10s)
-    // Firmware indicates status via MSG_TYPE_STATUS_INFO ('I') with WID_STATUS (0x0005) == 1
-    // (WILC_MAC_STATUS_CONNECT) per wilc_wlan_if.h:43 & linux_wlan.c:576-583.
-    // HARD PRIVACY: Log every async message type and WID ID, but NEVER log SSID, PSK, or BSSID!
-    log::info!("wilcd: waiting for firmware association and WPA2 4-way handshake (timeout 10s)...");
-    let start_conn = Instant::now();
-    let conn_timeout = Duration::from_secs(10);
+/// Candidate join descriptor layouts, in the order they are tried.
+fn join_variants() -> Vec<String> {
+    if let Ok(t) = fs::read_to_string("/etc/net/wilc-join") {
+        let v: Vec<String> = t
+            .trim()
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| matches!(x.as_str(), "148" | "mixed136" | "ref112" | "80"))
+            .collect();
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    ["148", "mixed136", "ref112", "80"].iter().map(|s| s.to_string()).collect()
+}
+
+enum JoinOutcome {
+    Connected,
+    Failed(String),
+}
+
+/// Wait for the firmware's asynchronous connect indication (up to 8 s). Data frames (EAPOL
+/// msg 1/4 may precede the indication) are appended to `pending`. No queries are sent.
+fn wait_for_connect(
+    sdhci: &mut Sdhci,
+    chip: ChipModel,
+    host_mode: bool,
+    pending: &mut Vec<Vec<u8>>,
+) -> JoinOutcome {
+    log::info!("wilcd: waiting for firmware association (timeout 8s)...");
+    let start = Instant::now();
     let mut last_query = Instant::now();
-    let mut poll_count: u32 = 0;
-
-    while start_conn.elapsed() < conn_timeout {
-        poll_count += 1;
+    while start.elapsed() < Duration::from_secs(8) {
         if let Ok(Some(rx_buf)) = transport::rx_packet(sdhci, chip) {
-            let chunks = transport::parse_rx_chunks(&rx_buf);
-            for chunk in chunks {
+            let mut connected = false;
+            let mut failure: Option<String> = None;
+            for chunk in transport::parse_rx_chunks(&rx_buf) {
+                if !chunk.is_cfg {
+                    if !chunk.payload.is_empty() {
+                        log::info!("wilcd: data frame ({} bytes) received during connect", chunk.payload.len());
+                        pending.push(chunk.payload);
+                    }
+                    continue;
+                }
                 let wid_id = if chunk.payload.len() >= 6 {
                     u16::from_le_bytes([chunk.payload[4], chunk.payload[5]])
                 } else {
                     0
                 };
-
-                match chunk.msg_type {
-                    wid::MSG_TYPE_STATUS_INFO => {
-                        let status = if chunk.payload.len() >= 8 { chunk.payload[7] } else { 0 };
-                        let reason = if chunk.payload.len() >= 9 { chunk.payload[8] } else { 0 };
-                        let info = if chunk.payload.len() >= 10 { chunk.payload[9] } else { 0 };
-                        log::info!(
-                            "wilcd: async 'I' status info: WID={wid_id:#06x}, status={status}, reason={reason}, info={info}"
-                        );
-                        if wid_id == wid::WID_STATUS && status == 1 {
-                            log::info!(
-                                "wilcd: M3 complete: successfully associated and connected to Wi-Fi network in {:?}",
-                                start_conn.elapsed()
-                            );
-                            return Ok((target_bssid, target_channel));
+                if chunk.msg_type == wid::MSG_TYPE_STATUS_INFO {
+                    let status = chunk.payload.get(7).copied().unwrap_or(0);
+                    let reason = chunk.payload.get(8).copied().unwrap_or(0);
+                    let info = chunk.payload.get(9).copied().unwrap_or(0);
+                    log::info!(
+                        "wilcd: async 'I' status info: WID={wid_id:#06x}, status={status}, reason={reason}, info={info}, after {:?}",
+                        start.elapsed()
+                    );
+                    if wid_id == wid::WID_STATUS {
+                        if status == 1 {
+                            connected = true;
+                        } else if status == 0 {
+                            failure = Some(format!("firmware reported disconnect (reason {reason}, info {info})"));
                         }
                     }
-                    wid::MSG_TYPE_NETWORK_INFO => {
-                        log::info!(
-                            "wilcd: async 'N' network info: WID={wid_id:#06x}, len={}",
-                            chunk.payload.len()
-                        );
-                    }
-                    other => {
-                        log::info!(
-                            "wilcd: async message {other:#04x} ('{}'): WID={wid_id:#06x}, len={}",
-                            other as char,
-                            chunk.payload.len()
-                        );
-                    }
+                } else {
+                    log::info!(
+                        "wilcd: async message {:#04x} ('{}'): WID={wid_id:#06x}, len={}",
+                        chunk.msg_type,
+                        chunk.msg_type as char,
+                        chunk.payload.len()
+                    );
                 }
             }
+            if connected {
+                return JoinOutcome::Connected;
+            }
+            if let Some(f) = failure {
+                return JoinOutcome::Failed(f);
+            }
         }
-
-        // Periodically poll WID_STATUS in case the asynchronous indication occurred during transit
-        if last_query.elapsed() >= Duration::from_millis(1500) {
+        // Firmware-supplicant mode only: occasional status query in case an indication was missed.
+        if !host_mode && last_query.elapsed() >= Duration::from_millis(3000) {
             last_query = Instant::now();
             let seq_status = transport::alloc_seq();
             let cmd_status = wid::build_query_cmd(seq_status, wid::WID_STATUS);
             if let Ok(resp) = transport::send_cmd_wait_resp(sdhci, chip, &cmd_status, seq_status, Duration::from_millis(500)) {
-                if let Some(status_bytes) = resp.get(&wid::WID_STATUS) {
-                    let st = if !status_bytes.is_empty() { status_bytes[0] } else { 0 };
-                    log::info!("wilcd: periodic WID_STATUS query returned: status={st}");
-                    if st == 1 {
-                        log::info!(
-                            "wilcd: M3 complete: WID_STATUS query confirmed CONNECTED in {:?}",
-                            start_conn.elapsed()
-                        );
-                        return Ok((target_bssid, target_channel));
-                    }
+                if resp.get(&wid::WID_STATUS).and_then(|b| b.first()).copied() == Some(1) {
+                    return JoinOutcome::Connected;
                 }
             }
         }
-
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(25));
     }
-
-    log::error!("wilcd: M3 connection timed out after {conn_timeout:?} ({poll_count} polls)");
-    Err(Error::new(ETIMEDOUT))
+    JoinOutcome::Failed("timeout".to_string())
 }
 
 #[cfg(test)]
