@@ -87,6 +87,16 @@ const TX_DRAIN_PER_POLL: usize = 16;
 // Main-thread progress markers, read by the hang monitor thread (see `spawn_hang_monitor`).
 static PHASE: AtomicU32 = AtomicU32::new(0);
 static PHASE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+/// Set by poll_hw while traffic is active (RX within 100 ms or frames queued for TX): the tick thread then
+/// ticks fast, otherwise slowly so an idle poll loop (~3 ms of SDIO PIO per poll) does not keep the single
+/// driver thread busy and every scheme read waits behind a poll in progress.
+static TICK_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Longest a control request (DCMD) may wait for its response, wall clock.
+const BCDC_TIMEOUT: Duration = Duration::from_millis(600);
+/// Same for the bring-up path (`bcdc_transceive`), which keeps its old ~500 ms-per-100-tries budget but now as a hard limit.
+const BCDC_TIMEOUT_SETUP: Duration = Duration::from_secs(3);
+
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 const PH_IDLE: u32 = 1; // waiting in the event queue
@@ -276,7 +286,13 @@ fn bcdc_transceive(
 
     // Wait and read response frame
     let mut rx_buf = vec![0u8; 1536];
-    for _ in 0..100 {
+    // bring-up requests (firmware/CLM setup) may legitimately take longer than runtime ones
+    let deadline = Instant::now() + BCDC_TIMEOUT_SETUP;
+    for _ in 0..600 {
+        if Instant::now() >= deadline {
+            log::warn!("bwfmd: BCDC response timed out after {:?}", BCDC_TIMEOUT_SETUP);
+            break;
+        }
         thread::sleep(Duration::from_millis(5));
         match sdhci.cmd53_read(2, cc_base, false, &mut rx_buf) {
             Ok(()) => {
@@ -386,6 +402,10 @@ struct BwfmdAdapter {
 
 impl BwfmdAdapter {
     pub fn poll_hw(&mut self) {
+        TICK_FAST.store(
+            self.last_rx_active.elapsed() < Duration::from_millis(100) || !self.tx_queue.is_empty(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         mark(PH_POLL);
         // Stall watchdog: If link is up and no RX frame has arrived for 3 s,
         // log INTSTATUS, CCCR F2 ready/enable, credit/seq, rx_queue, tx_dropped,
@@ -838,7 +858,14 @@ impl BwfmdAdapter {
         self.sdhci.cmd53_write(2, self.cc_base, false, &frame)?;
 
         let mut rx_buf = vec![0u8; 2048];
+        // Hard wall-clock limit: each failed F2 read may itself wait up to a second inside sdhcid, so counting
+        // iterations (100 x 5 ms) is not a bound. Give up and let the caller recover.
+        let deadline = Instant::now() + BCDC_TIMEOUT;
         for _ in 0..100 {
+            if Instant::now() >= deadline {
+                log::warn!("bwfmd: BCDC response timed out after {:?}", BCDC_TIMEOUT);
+                break;
+            }
             thread::sleep(Duration::from_millis(5));
             match self.sdhci.cmd53_read(2, self.cc_base, false, &mut rx_buf) {
                 Ok(()) => {
@@ -878,6 +905,18 @@ impl BwfmdAdapter {
     }
 
     fn query_firmware_diagnostics(&mut self, context: &str) {
+        // Periodic firmware diagnostics (RSSI/channel/counters DCMDs) are OFF by default: they block the only thread
+        // (and so the scheme and smolnetd) on firmware round trips, and one never answered (Pi: [HANG] phase 7 for
+        // good). Create /etc/net/bwfm-diag to turn them back on for debugging.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::path::Path::new("/etc/net/bwfm-diag").exists()) {
+            return;
+        }
+        // Every DCMD can wait up to 500 ms for its response while data frames keep arriving, and a full
+        // pass is up to six of them: that held the main thread (and with it the scheme) for 3+ s under load
+        // ([HANG] phase 7). Stop issuing DCMDs after a 300 ms budget; the rest is optional detail.
+        let diag_start = Instant::now();
+        let late = || diag_start.elapsed() > Duration::from_millis(300);
         // 1. BWFM_C_GET_BSSID: non-zero = still associated; update ap_bssid
         let bssid_req = bcdc::create_dcmd_get(bcdc::BWFM_C_GET_BSSID, 301, 6);
         let bssid_assoc = if let Ok(data) = self.bcdc_dcmd(&bssid_req) {
@@ -903,7 +942,7 @@ impl BwfmdAdapter {
             0
         };
 
-        if rssi == 0 {
+        if rssi == 0 && !late() {
             // Fallback 1: scb_val with ea=0 (wildcard / current BSS)
             let rssi_req_zero = bcdc::create_scb_dcmd_get(bcdc::BWFM_C_GET_RSSI, 302, [0u8; 6]);
             if let Ok(data) = self.bcdc_dcmd(&rssi_req_zero) {
@@ -913,7 +952,7 @@ impl BwfmdAdapter {
             }
         }
 
-        if rssi == 0 {
+        if rssi == 0 && !late() {
             // Fallback 2: 16-byte scb_val buffer
             let rssi_req_16 = bcdc::create_scb_dcmd_get_len(bcdc::BWFM_C_GET_RSSI, 302, self.ap_bssid, 16);
             if let Ok(data) = self.bcdc_dcmd(&rssi_req_16) {
@@ -928,7 +967,9 @@ impl BwfmdAdapter {
         let mut hw_chan = 0i32;
         let mut target_chan = 0i32;
         let mut scan_chan = 0i32;
-        if let Ok(data) = self.bcdc_dcmd(&chan_req) {
+        if late() {
+            // out of budget
+        } else if let Ok(data) = self.bcdc_dcmd(&chan_req) {
             if data.len() >= 4 {
                 hw_chan = i32::from_le_bytes(data[0..4].try_into().unwrap());
             }
@@ -943,7 +984,9 @@ impl BwfmdAdapter {
             hw_chan as u32
         } else {
             let chanspec_req = bcdc::create_iovar_get("chanspec", 304, 4);
-            if let Ok(data) = self.bcdc_dcmd(&chanspec_req) {
+            if late() {
+                self.associated_channel as u32
+            } else if let Ok(data) = self.bcdc_dcmd(&chanspec_req) {
                 if data.len() >= 4 {
                     u32::from_le_bytes(data[0..4].try_into().unwrap()) & 0xff
                 } else {
@@ -2619,10 +2662,22 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("bwfmd: failed to create tick pipe");
     thread::Builder::new()
         .name("bwfmd-tick".into())
-        .spawn(move || loop {
-            thread::sleep(tick_interval);
+        .spawn(move || {
+            let idle = std::fs::read_to_string("/etc/net/wifi-tick-ms")
+                .ok()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .unwrap_or(20)
+                .clamp(1, 1000);
+            loop {
+            // /etc/net/wifi-tick-ms overrides the idle tick (default 20): test knob, see wilcd.
+            thread::sleep(if TICK_FAST.load(std::sync::atomic::Ordering::Relaxed) {
+                tick_interval
+            } else {
+                Duration::from_millis(idle)
+            });
             if tick_tx.write_all(&[0]).is_err() {
                 return;
+            }
             }
         })
         .expect("bwfmd: failed to spawn tick thread");
@@ -2637,6 +2692,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             }
         }
 
+        // The tick pipe must be NON-blocking: events are edge-style and can be stale (the byte was already
+        // drained by an earlier read), and a blocking read here then parks the scheme thread until the next tick
+        // (kernel `sys:wakeup` showed the handler blocked in PipeRead::read while netstack requests waited ~3 ticks).
+        let _ = syscall::fcntl(tick_rx.as_raw_fd() as usize, syscall::F_SETFL, syscall::O_NONBLOCK);
         let event_queue = EventQueue::<Source>::new().expect("bwfmd: failed to create event queue");
         event_queue
             .subscribe(tick_rx.as_raw_fd() as usize, Source::Tick, EventFlags::READ)
@@ -2651,6 +2710,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         let _ = scheme.tick();
 
         let mut drain = [0u8; 64];
+        let (mut ev_tick, mut ev_scheme, mut tick_us, mut poll_us) = (0u64, 0u64, 0u64, 0u64);
+        // Diagnostics: /etc/net/wifi-nopoll (exists) = never poll the bus from the loop (measures pure wake latency).
+        let nopoll = std::path::Path::new("/etc/net/wifi-nopoll").exists();
+        let mut last_ev_log = Instant::now();
         let mut event_queue = event_queue;
         spawn_hang_monitor();
         loop {
@@ -2662,16 +2725,40 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 None => break,
             };
 
+            // A scheme request is answered at once: poll_hw() is ~6 ms of SDIO PIO work, so running it before
+            // every tick() made each netstack read wait for it (rtt p50 2.25 ms, which cost smolnetd a
+            // round trip per poll). The bus work (RX, TX queue drain, stats) runs on the 1-5 ms tick only.
             match event.user_data {
                 Source::Tick => {
+                    ev_tick += 1;
                     let _ = tick_rx.read(&mut drain);
+                    if !nopoll {
+                        let t0 = Instant::now();
+                        scheme.adapter_mut().poll_hw();
+                        poll_us += t0.elapsed().as_micros() as u64;
+                    }
                 }
-                Source::Scheme => {}
+                Source::Scheme => ev_scheme += 1,
             }
-
-            scheme.adapter_mut().poll_hw();
             mark(PH_SCHEME);
+            let t0 = Instant::now();
             let _ = scheme.tick();
+            tick_us += t0.elapsed().as_micros() as u64;
+            if last_ev_log.elapsed() >= Duration::from_secs(10) {
+                log::info!(
+                    "bwfmd: main loop wakeups in {} s: tick {} scheme {}; scheme.tick() total {} us; poll_hw total {} us",
+                    last_ev_log.elapsed().as_secs(), ev_tick, ev_scheme, tick_us, poll_us
+                );
+                poll_us = 0;
+                last_ev_log = Instant::now();
+                ev_tick = 0;
+                ev_scheme = 0;
+                tick_us = 0;
+            }
+            if matches!(event.user_data, Source::Scheme) && !scheme.adapter().tx_queue.is_empty() {
+                // Frames just written by netstack: put them on the bus now, not on the next tick.
+                scheme.adapter_mut().drain_tx_queue();
+            }
         }
 
         process::exit(0);

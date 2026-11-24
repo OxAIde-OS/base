@@ -378,6 +378,7 @@ fn rx_pipeline_worker(
         let mut st = order.state.lock().unwrap();
         st.ready.insert(seq);
         GATE_MAX_SEQ.fetch_max(seq, Ordering::Relaxed);
+        let mut waited = Duration::ZERO;
         loop {
             let lowest = st.ready.first() == Some(&seq);
             let all_here = st.ready.len() >= order.workers;
@@ -385,6 +386,11 @@ fn rx_pipeline_worker(
                 Some(next) => seq <= next || (lowest && all_here),
                 None => lowest,
             };
+            // A sequence number that never shows up (a transfer lost by xhcid) would keep every worker at
+            // the gate for good if only "all workers waiting" could release it, and under load not all
+            // of them ever wait at once: after 20 ms the lowest ready transfer goes ahead.
+            let timed_out = waited >= Duration::from_millis(20);
+            let my_turn = my_turn || (lowest && timed_out && st.next.is_some());
             if my_turn {
                 if matches!(st.next, Some(next) if seq > next) {
                     GATE_FORCED.fetch_add(1, Ordering::Relaxed);
@@ -393,7 +399,11 @@ fn rx_pipeline_worker(
                 break;
             }
             GATE_WAITING.fetch_add(1, Ordering::Relaxed);
-            st = order.cv.wait(st).unwrap();
+            let (g, res) = order.cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
+            st = g;
+            if res.timed_out() {
+                waited += Duration::from_millis(10);
+            }
             GATE_WAITING.fetch_sub(1, Ordering::Relaxed);
         }
         // Deliver while holding the order lock so the next one can't pass us.

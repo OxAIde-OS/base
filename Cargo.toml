@@ -12,6 +12,7 @@ members = [
     "ipcd",
     "logd",
     "netlogd",
+    "netbench",
     "netstack",
     "ptyd",
     "ramfs",

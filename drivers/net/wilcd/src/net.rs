@@ -162,6 +162,8 @@ pub struct Shared {
     pub read_calls: AtomicU64,
     pub tx_queue_drops: AtomicU64,
     pub rx_queue_drops: AtomicU64,
+    /// The I/O thread, unparked by the scheme thread when a frame is queued for TX.
+    pub io_thread: std::sync::OnceLock<thread::Thread>,
 }
 
 impl Shared {
@@ -174,6 +176,7 @@ impl Shared {
             read_calls: AtomicU64::new(0),
             tx_queue_drops: AtomicU64::new(0),
             rx_queue_drops: AtomicU64::new(0),
+            io_thread: std::sync::OnceLock::new(),
         }
     }
 }
@@ -194,6 +197,10 @@ pub struct WilcdAdapter {
     pub bssid: [u8; 6],
     pub shared: Arc<Shared>,
     pub tx_bytes: usize,
+    /// Last time a frame went to the AP (data or keep-alive): the AP drops stations that stay silent (the u96's
+    /// association was torn down with reason 9 after ~320 s without traffic).
+    pub last_tx_frame: Instant,
+    pub keepalives: u64,
     pub rx_bytes: usize,
     pub last_stats_log: Instant,
     /// Host WPA2 supplicant (None when the firmware's internal supplicant is used).
@@ -251,6 +258,8 @@ impl WilcdAdapter {
             bssid,
             shared: Arc::new(Shared::new()),
             tx_bytes: 0,
+            last_tx_frame: Instant::now(),
+            keepalives: 0,
             rx_bytes: 0,
             last_stats_log: Instant::now(),
             wpa,
@@ -306,6 +315,10 @@ impl WilcdAdapter {
         }
         while do_rx && packets < 16 && reads < 16 {
             reads += 1;
+            // Let the scheme thread answer a pending netstack request between bus operations: a whole
+            // poll is ~6 ms of PIO register access and the thread would otherwise only get the CPU when
+            // the I/O thread's time slice ends (rtt of a read on network.wlan0 was 6.75 ms).
+            thread::yield_now();
             let rx = if stashed.is_empty() {
                 transport::rx_packet(&mut self.sdhci, self.chip)
             } else {
@@ -356,7 +369,14 @@ impl WilcdAdapter {
                                     // With the host supplicant the link is only usable once keys are in.
                                     self.associated = self.wpa.as_ref().map(|w| w.authenticated).unwrap_or(true);
                                 } else {
-                                    log::warn!("wilcd: firmware reports disconnected (status {status})");
+                                    let reason = chunk.payload.get(8).copied().unwrap_or(0);
+                                    let info = chunk.payload.get(9).copied().unwrap_or(0);
+                                    let m = format!(
+                                        "firmware reports disconnected (status {status}, reason {reason}, info {info}) after {} bytes RX / {} bytes TX",
+                                        self.rx_bytes, self.tx_bytes
+                                    );
+                                    crate::bus::note(&m);
+                                    log::warn!("wilcd: {m}");
                                     self.associated = false;
                                     if let Some(w) = self.wpa.as_mut() {
                                         w.authenticated = false;
@@ -384,8 +404,12 @@ impl WilcdAdapter {
                 Err(_) => None,
             };
             let Some(frame) = frame else { break };
+            thread::yield_now();
             match transport::vmm_tx_data_packet(&mut self.sdhci, self.chip, &frame, &self.bssid) {
-                Ok(()) => self.tx_bytes += frame.len(),
+                Ok(()) => {
+                    self.tx_bytes += frame.len();
+                    self.last_tx_frame = Instant::now();
+                }
                 Err(e) => {
                     self.tx_errors += 1;
                     if self.tx_errors <= 20 {
@@ -397,6 +421,24 @@ impl WilcdAdapter {
                 }
             }
             sent += 1;
+        }
+        // Keep-alive: an idle station is dropped by many APs (inactivity timeout, ~5 min seen). Every 20 s of silence
+        // send one small data frame to the AP itself (local-experimental ethertype 0x88b5, padded to the minimum
+        // Ethernet size); the AP counts it as station activity and does not forward it.
+        if self.associated && self.last_tx_frame.elapsed() >= Duration::from_secs(20) {
+            let mut frame = vec![0u8; 60];
+            frame[0..6].copy_from_slice(&self.bssid);
+            frame[6..12].copy_from_slice(&self.mac);
+            frame[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+            frame[14..14 + 15].copy_from_slice(b"wilcd-keepalive");
+            self.last_tx_frame = Instant::now();
+            match transport::vmm_tx_data_packet(&mut self.sdhci, self.chip, &frame, &self.bssid) {
+                Ok(()) => {
+                    self.tx_bytes += frame.len();
+                    self.keepalives += 1;
+                }
+                Err(e) => log::warn!("wilcd: keep-alive TX failed ({e})"),
+            }
         }
         self.shared.link.store(self.associated, Ordering::Relaxed);
         mark_io(IO_STATS);
@@ -568,6 +610,10 @@ impl NetworkAdapter for SchemeAdapter {
             return Ok(buf.len());
         }
         q.push_back(buf.to_vec());
+        drop(q);
+        if let Some(t) = self.shared.io_thread.get() {
+            t.unpark();
+        }
         Ok(buf.len())
     }
 }
@@ -579,25 +625,61 @@ pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
     let sch_adapter = SchemeAdapter { shared: shared.clone(), mac: adapter.mac };
 
     // I/O thread: the only user of the SDIO bus from now on.
-    thread::Builder::new()
+    let io_shared = shared.clone();
+    let io = thread::Builder::new()
         .name("wilcd-io".into())
         .spawn(move || {
             let mut adapter = adapter;
+            // Diagnostics: /etc/net/wifi-nopoll (exists) = never touch the bus after startup, to measure
+            // scheme wake-up latency with no polling at all; the busy share is logged either way.
+            let nopoll = std::path::Path::new("/etc/net/wifi-nopoll").exists();
+            let (mut polls, mut busy_us, mut last_log) = (0u64, 0u64, Instant::now());
             loop {
+                if nopoll {
+                    thread::sleep(Duration::from_millis(1000));
+                    continue;
+                }
+                let t0 = Instant::now();
                 adapter.poll_hw();
+                polls += 1;
+                busy_us += t0.elapsed().as_micros() as u64;
+                if last_log.elapsed() >= Duration::from_secs(10) {
+                    log::info!(
+                        "wilcd: I/O thread: {} polls, {} ms inside poll_hw in {} ms wall",
+                        polls, busy_us / 1000, last_log.elapsed().as_millis()
+                    );
+                    polls = 0;
+                    busy_us = 0;
+                    last_log = Instant::now();
+                }
                 mark_io(IO_SLEEP);
-                thread::sleep(Duration::from_millis(1));
+                // Poll fast while traffic is active; idle, poll every 20 ms (a TX frame unparks us). A poll is
+                // ~6 ms of PIO register access, so polling back to back kept this core busy ~85% of the
+                // time and every netstack read to the scheme thread waited for a time slice (rtt 6.75 ms).
+                let busy = adapter.last_rx_data.elapsed() < Duration::from_millis(100)
+                    || io_shared.tx.lock().map(|q| !q.is_empty()).unwrap_or(true);
+                thread::park_timeout(Duration::from_millis(if busy { 1 } else { 20 }));
             }
         })
         .expect("wilcd: failed to spawn I/O thread");
+    let _ = shared.io_thread.set(io.thread().clone());
 
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("wilcd: failed to create tick pipe");
     thread::Builder::new()
         .name("wilcd-tick".into())
-        .spawn(move || loop {
-            thread::sleep(Duration::from_millis(5));
+        .spawn(move || {
+            let ms = std::fs::read_to_string("/etc/net/wifi-tick-ms")
+                .ok()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .unwrap_or(5)
+                .clamp(1, 1000);
+            loop {
+            // /etc/net/wifi-tick-ms (default 5): test knob. If a scheme read's round trip follows this
+            // period (back-to-back reads each wait one tick), requests are only served on the tick.
+            thread::sleep(Duration::from_millis(ms));
             if tick_tx.write_all(&[0]).is_err() {
                 return;
+            }
             }
         })
         .expect("wilcd: failed to spawn tick thread");
@@ -611,6 +693,10 @@ pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
         }
     }
 
+    // The tick pipe must be NON-blocking: events are edge-style and can be stale (the byte was already
+    // drained by an earlier read), and a blocking read here then parks the scheme thread until the next tick
+    // (kernel `sys:wakeup` showed the handler blocked in PipeRead::read while netstack requests waited ~3 ticks).
+        let _ = syscall::fcntl(tick_rx.as_raw_fd() as usize, syscall::F_SETFL, syscall::O_NONBLOCK);
     let event_queue = EventQueue::<Source>::new().expect("wilcd: failed to create event queue");
     event_queue
         .subscribe(tick_rx.as_raw_fd() as usize, Source::Tick, EventFlags::READ)
@@ -625,6 +711,8 @@ pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
     let _ = scheme.tick();
 
     let mut drain = [0u8; 64];
+    let (mut ev_tick, mut ev_scheme, mut tick_us) = (0u64, 0u64, 0u64);
+    let mut last_ev_log = Instant::now();
     let mut event_queue = event_queue;
     spawn_hang_monitor(shared);
     loop {
@@ -638,14 +726,29 @@ pub fn run_network_scheme(adapter: WilcdAdapter, daemon: daemon::Daemon) -> ! {
 
         match event.user_data {
             Source::Tick => {
+                ev_tick += 1;
                 let _ = tick_rx.read(&mut drain);
             }
-            Source::Scheme => {}
+            Source::Scheme => ev_scheme += 1,
         }
 
         SCH_OP.store(OP_NONE, Ordering::Relaxed);
         mark_sch(SC_TICK);
+        let t0 = Instant::now();
         let _ = scheme.tick();
+        tick_us += t0.elapsed().as_micros() as u64;
+        if last_ev_log.elapsed() >= Duration::from_secs(10) {
+            // Which event woke the scheme thread: if requests are served on Tick events while Scheme
+            // events stay ~0, the scheme fd does not wake the event queue.
+            log::info!(
+                "wilcd: scheme thread wakeups in {} s: tick {} scheme {}; tick() total {} us",
+                last_ev_log.elapsed().as_secs(), ev_tick, ev_scheme, tick_us
+            );
+            last_ev_log = Instant::now();
+            ev_tick = 0;
+            ev_scheme = 0;
+            tick_us = 0;
+        }
     }
 
     process::exit(0);

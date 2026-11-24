@@ -118,16 +118,16 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
 
     let all = {
         use EventSource::*;
-        [Network, Time, IpScheme, UdpScheme, IcmpScheme, NetcfgScheme].map(Ok)
+        [Network, Time, IpScheme, UdpScheme, IcmpScheme, NetcfgScheme].map(|s| Ok((s, None)))
     };
 
     for event_res in all
         .into_iter()
-        .chain(event_queue.iter().map(|r| r.map(|e| e.user_data)))
+        .chain(event_queue.iter().map(|r| r.map(|e| (e.user_data, Some(e.fd)))))
     {
-        let ev = event_res.map_err(|e| anyhow!("event result is error: {:?}", e))?;
+        let (ev, fd) = event_res.map_err(|e| anyhow!("event result is error: {:?}", e))?;
         let _ = match ev {
-            EventSource::Network => smolnetd.on_network_scheme_event(),
+            EventSource::Network => smolnetd.on_network_scheme_event(fd),
             EventSource::Time => smolnetd.on_time_event(),
             EventSource::IpScheme => smolnetd.on_ip_scheme_event(),
             EventSource::UdpScheme => smolnetd.on_udp_scheme_event(),

@@ -65,6 +65,7 @@ pub struct Smolnetd {
 
     socket_set: Rc<RefCell<SocketSet>>,
     timer: ::std::time::Instant,
+    last_sweep: ::std::time::Instant,
 
     ip_scheme: IpScheme,
     udp_scheme: UdpScheme,
@@ -134,6 +135,7 @@ impl Smolnetd {
             router_device: network_device,
             socket_set: Rc::clone(&socket_set),
             timer: ::std::time::Instant::now(),
+            last_sweep: ::std::time::Instant::now(),
             time_file: unsafe { File::from_raw_fd(time_file.into_raw() as RawFd) },
             ip_scheme: IpScheme::new(
                 "ip",
@@ -172,7 +174,12 @@ impl Smolnetd {
         })
     }
 
-    pub fn on_network_scheme_event(&mut self) -> Result<()> {
+    /// `fd` = the adapter whose scheme fired (None: unknown, read every adapter).
+    pub fn on_network_scheme_event(&mut self, fd: Option<usize>) -> Result<()> {
+        match fd.and_then(|fd| self.adapters.name_of_fd(fd)) {
+            Some(name) => self.router_device.get_mut().pending.push(name),
+            None => self.router_device.get_mut().sweep = true,
+        }
         self.poll()?;
         Ok(())
     }
@@ -205,10 +212,14 @@ impl Smolnetd {
         if self.adapters.scan_due() {
             self.scan_adapters();
         }
+        // Safety net for a missed network event: read every adapter every 250 ms.
+        if self.last_sweep.elapsed() >= ::std::time::Duration::from_millis(250) {
+            self.last_sweep = ::std::time::Instant::now();
+            self.router_device.get_mut().sweep = true;
+        }
         let timeout = self.poll()?;
         self.schedule_time_event(timeout)?;
-        //TODO: Fix network scheme to ensure events are not missed
-        self.on_network_scheme_event()
+        Ok(())
     }
 
     pub fn on_netcfg_scheme_event(&mut self) -> Result<()> {

@@ -852,6 +852,13 @@ where
 
                     file.socket_handle = socket_handle;
                     file.data = data;
+                    // accept moved this file to a NEW listener: its readiness is edge-notified, and the flag
+                    // still says "already notified" from the connection just accepted. If the next
+                    // connection arrives before a notify pass saw this socket not ready, the wake-up is lost,
+                    // sshd sleeps in select with a connection pending and no listener left (new SYNs get RST).
+                    // Fewer polls (group a) make that window real; the old spurious polls hid it.
+                    file.read_notified = false;
+                    file.write_notified = false;
                 }
             }
             *self

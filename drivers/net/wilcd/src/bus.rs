@@ -229,8 +229,16 @@ pub trait Bus {
     fn bus_wilc_write_reg(&mut self, addr: u32, val: u32) -> Result<()>;
 }
 
+/// Every bus operation is a point where the scheme thread may take the CPU: a poll is many small PIO operations
+/// (~6 ms in total) and without yields a netstack read waits for the whole time slice of the I/O thread.
+#[inline]
+fn yield_to_scheme() {
+    std::thread::yield_now();
+}
+
 impl Bus for Sdhci {
     fn bus_cmd52_read(&self, function: u32, addr: u32) -> Result<u8> {
+        yield_to_scheme();
         let r = self.cmd52_read(function, addr);
         if tracing() {
             emit(Rec { t_us: now_us(), kind: 0, func: function as u8, inc: false, err: r.is_err(), block: 0, addr, a: 0, b: *r.as_ref().unwrap_or(&0) as u32 });
@@ -239,6 +247,7 @@ impl Bus for Sdhci {
     }
 
     fn bus_cmd52_write(&self, function: u32, addr: u32, val: u8) -> Result<u8> {
+        yield_to_scheme();
         let r = self.cmd52_write(function, addr, val);
         if tracing() {
             emit(Rec { t_us: now_us(), kind: 1, func: function as u8, inc: false, err: r.is_err(), block: 0, addr, a: val as u32, b: *r.as_ref().unwrap_or(&0) as u32 });
@@ -247,6 +256,7 @@ impl Bus for Sdhci {
     }
 
     fn bus_cmd53_read(&mut self, function: u32, addr: u32, inc: bool, buf: &mut [u8]) -> Result<()> {
+        yield_to_scheme();
         let len = buf.len();
         let block = self.func_block_size(function);
         let r = self.cmd53_read(function, addr, inc, buf);
@@ -257,6 +267,7 @@ impl Bus for Sdhci {
     }
 
     fn bus_cmd53_write(&mut self, function: u32, addr: u32, inc: bool, buf: &[u8]) -> Result<()> {
+        yield_to_scheme();
         let len = buf.len();
         let block = self.func_block_size(function);
         let r = self.cmd53_write(function, addr, inc, buf);

@@ -2071,6 +2071,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "netbench"
+version = "0.1.0"
+dependencies = [
+ "libredox 0.2.0",
+]
+
+[[package]]
 name = "netlogd"
 version = "0.1.0"
 dependencies = [
