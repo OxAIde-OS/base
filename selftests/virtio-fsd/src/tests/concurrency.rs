@@ -117,20 +117,14 @@ fn io_concurrent_append(ctx: &TestCtx) -> Outcome {
         let path_a = path.clone();
         let path_b = path.clone();
         let ha = scope.spawn(move || {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .append(true)
-                .open(&path_a)?;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path_a)?;
             for _ in 0..N {
                 f.write_all(&[0xAAu8; BLOCK])?;
             }
             Ok::<_, std::io::Error>(())
         });
         let hb = scope.spawn(move || {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .append(true)
-                .open(&path_b)?;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path_b)?;
             for _ in 0..N {
                 f.write_all(&[0xBBu8; BLOCK])?;
             }

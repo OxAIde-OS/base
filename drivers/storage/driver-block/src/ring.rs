@@ -217,7 +217,7 @@ impl<T: Disk> RingDiskWrapper<T> {
         start_lba: u64,
         buf: &mut [u8],
     ) -> syscall::Result<usize> {
-        if buf.len() as u64 % u64::from(self.disk.block_size()) != 0 {
+        if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
             return Err(Error::new(EINVAL));
         }
 
@@ -249,7 +249,7 @@ impl<T: Disk> RingDiskWrapper<T> {
         start_lba: u64,
         buf: &[u8],
     ) -> syscall::Result<usize> {
-        if buf.len() as u64 % u64::from(self.disk.block_size()) != 0 {
+        if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
             return Err(Error::new(EINVAL));
         }
 
@@ -530,7 +530,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                 let partition_table = disk.pt.as_ref().ok_or(Error::new(ENOENT))?;
                 let _partition = partition_table
                     .partitions
-                    .get(part_num as usize)
+                    .get(part_num)
                     .ok_or(Error::new(ENOENT))?;
 
                 (nsid, Some(part_num))
@@ -693,7 +693,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                     .map(|&id| {
                         self.handles.get(id).and_then(|handle| match handle {
                             Handle::Disk { num, pt } => {
-                                let disk = self.disks.get(&num).ok_or(Error::new(EBADF))?.clone();
+                                let disk = self.disks.get(num).ok_or(Error::new(EBADF))?.clone();
                                 let partition = if let Some(part_num) = pt {
                                     Some(
                                         disk.pt
@@ -755,7 +755,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                         .as_ref()
                         .ok_or(Error::new(EBADF))?
                         .partitions
-                        .get(part_num as usize)
+                        .get(part_num)
                         .ok_or(Error::new(EBADF))?;
                     stat.st_mode = MODE_FILE;
                     stat.st_size = part.size * u64::from(block_size);
@@ -887,7 +887,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                         .as_ref()
                         .ok_or(Error::new(EBADF))?
                         .partitions
-                        .get(part_num as usize)
+                        .get(part_num)
                         .ok_or(Error::new(EBADF))?;
 
                     Ok(part.size * u64::from(disk.block_size()))
@@ -897,7 +897,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
             }
 
             Handle::Ring(_) => Err(Error::new(EOPNOTSUPP)),
-            Handle::SchemeRoot => return Err(Error::new(EBADF)),
+            Handle::SchemeRoot => Err(Error::new(EBADF)),
         }
     }
 
@@ -1095,7 +1095,7 @@ impl<D: Disk> DiskWorker<D> {
                     cqe = entry;
                 }
                 Err(RingPushError::Broken(_entry)) => {
-                    return Err(format!("Failed to push response: broken"));
+                    return Err("Failed to push response: broken".to_string());
                 }
             }
         }

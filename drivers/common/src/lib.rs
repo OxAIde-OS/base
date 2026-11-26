@@ -65,7 +65,7 @@ pub fn memory_root_fd() -> &'static libredox::Fd {
 /// aarch64 and x86 have very different cache-coherency rules, so this API as written is likely
 /// not sufficient to describe the memory caching behavior in a cross-platform manner. As such,
 /// consider this API unstable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)] // Make sure the discriminants match mmap_prep in pcid/src/scheme.rs
 pub enum MemoryType {
     /// A region of memory that implements Write-back caching.
@@ -73,6 +73,7 @@ pub enum MemoryType {
     /// In write-back caching, the processor will first store data in its local cache, and then
     /// flush it to the actual storage location at regular intervals, or as applications access
     /// the data.
+    #[default]
     Writeback = 0b00,
     /// A region of memory that does not implement caching. Writes to these regions are immediate.
     Uncacheable = 0b01,
@@ -87,11 +88,6 @@ pub enum MemoryType {
     /// Memory stored in an intermediate Write Combine Buffer and released later
     /// Memory-Mapped I/O. This is an aarch64-specific term.
     DeviceMemory = 0b11,
-}
-impl Default for MemoryType {
-    fn default() -> Self {
-        Self::Writeback
-    }
 }
 
 /// Represents the protection level of an area of memory.

@@ -328,10 +328,10 @@ impl<T: FuseTransporter + 'static> SchemeAsync for VirtioFsScheme<T> {
             .vfs
             .open(walk.nodeid, flags, is_dir, walk.rel_path, caller)
             .await?;
-        return Ok(OpenResult::ThisScheme {
+        Ok(OpenResult::ThisScheme {
             number: fd,
             flags: NewFdFlags::POSITIONED,
-        });
+        })
     }
 
     async fn unlinkat(
@@ -526,7 +526,7 @@ impl<T: FuseTransporter + 'static> SchemeAsync for VirtioFsScheme<T> {
             st_ctime_nsec: attrs.ctimensec,
         };
 
-        return Ok(());
+        Ok(())
     }
 
     async fn fstatvfs(&mut self, id: usize, stat: &mut StatVfs, _ctx: &CallerCtx) -> Result<()> {
