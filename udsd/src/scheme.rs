@@ -432,7 +432,7 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
 
         match S::recvfd_inner(self.get_socket(recvfd_request.id())?, recvfd_request) {
             Ok(fds) => {
-                if let Err(e) = recvfd_request.move_fd(&self.socket, FmoveFdFlags::empty(), &fds) {
+                if let Err(e) = recvfd_request.move_fd(self.socket, FmoveFdFlags::empty(), &fds) {
                     eprintln!("recvfd_inner: move_fd failed with error: {:?}", e);
                     return Err(Error::new(EPROTO));
                 }

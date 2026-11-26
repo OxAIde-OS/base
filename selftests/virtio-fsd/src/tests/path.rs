@@ -66,13 +66,13 @@ fn path_root_dotdot_stays_in_scheme(ctx: &TestCtx) -> Outcome {
         "openat('..') left the scheme: {p}"
     );
     let root_str = ctx.root().to_string_lossy();
-    if let Some(scheme) = scheme_root_of(&root_str) {
-        if root_str.trim_end_matches('/') == scheme {
-            check!(
-                p.trim_end_matches('/') == scheme,
-                "scheme-root/.. should stay at scheme root: {p}"
-            );
-        }
+    if let Some(scheme) = scheme_root_of(&root_str)
+        && root_str.trim_end_matches('/') == scheme
+    {
+        check!(
+            p.trim_end_matches('/') == scheme,
+            "scheme-root/.. should stay at scheme root: {p}"
+        );
     }
     Outcome::Pass
 }

@@ -2047,7 +2047,7 @@ fn apply_timespec(fuse_in: &mut fuse_setattr_in, ts: &TimeSpec, atime: bool) -> 
             };
             Ok(())
         }
-        nsec if nsec >= 0 && nsec < 1_000_000_000 && ts.tv_sec >= 0 => {
+        nsec if (0..1_000_000_000).contains(&nsec) && ts.tv_sec >= 0 => {
             if atime {
                 fuse_in.valid |= FATTR_ATIME;
                 fuse_in.atime = ts.tv_sec as u64;

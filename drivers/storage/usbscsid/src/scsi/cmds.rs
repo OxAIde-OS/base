@@ -139,8 +139,9 @@ impl FixedFormatSenseData {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SenseKey {
+    #[default]
     NoSense = 0x00,
     RecoveredError = 0x01,
     NotReady = 0x02,
@@ -157,11 +158,6 @@ pub enum SenseKey {
     VolumeOverflow = 0x0D,
     Miscompare = 0x0E,
     Completed = 0x0F,
-}
-impl Default for SenseKey {
-    fn default() -> Self {
-        Self::NoSense
-    }
 }
 
 pub const ADD_SENSE_CODE05_INVAL_CDB_FIELD: u8 = 0x24;
