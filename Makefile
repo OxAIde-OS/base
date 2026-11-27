@@ -16,9 +16,10 @@ INITFS_BINS = ipcd init logd ramfs randd udsd zerod \
 	acpid fbbootlogd hwd inputd lived \
 	pcid pcid-spawner rtcd vesad
 INITFS_DRIVERS_BINS = nvmed virtio-blkd virtio-gpud
-BASE_BINS = fbcond getty inputd pcid pcid-spawner redoxerd audiod dhcpd ptyd netstack nbdd
+BASE_BINS = fbcond getty inputd pcid pcid-spawner redoxerd \
+	audiod dhcpd ptyd netstack nbdd usbctl
 DRIVERS_BINS = e1000d ihdad ihdgd ixgbed rtl8139d rtl8168d \
-	usbctl usbhidd usbhubd usbscsid virtio-netd xhcid
+	usbhidd usbhubd usbscsid virtio-netd xhcid
 SELFTEST_DIRS := $(patsubst selftests/%/Cargo.toml,%,$(wildcard selftests/*/Cargo.toml))
 TEST_BINS := $(addsuffix -selftest,$(SELFTEST_DIRS))
 
