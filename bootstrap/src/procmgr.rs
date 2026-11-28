@@ -17,8 +17,8 @@ use arrayvec::ArrayString;
 use hashbrown::hash_map::{Entry, OccupiedEntry, VacantEntry};
 use hashbrown::{DefaultHashBuilder, HashMap};
 use libredox::protocol::{
-    PidfdCall, ProcCall, ProcKillTarget, ProcMeta, Rlimit, RtSigInfo, SIGCHLD, SIGCONT, SIGHUP,
-    SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, ThreadCall, WaitFlags,
+    CrashDumpContext, PidfdCall, ProcCall, ProcKillTarget, ProcMeta, Rlimit, RtSigInfo, SIGCHLD,
+    SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, ThreadCall, WaitFlags,
 };
 use redox_rt::proc::FdGuard;
 use redox_scheme::scheme::{IntoTag, Op, OpCall};
@@ -35,6 +35,8 @@ use syscall::{
     O_RDONLY, PAGE_SIZE, ProcSchemeAttrs, Result, SenderInfo, SetSighandlerData, SigProcControl,
     Sigcontrol, sig_bit,
 };
+
+mod crashdump;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum VirtualId {
@@ -372,6 +374,7 @@ struct Process {
     sid: ProcessId,
     name: ArrayString<NAME_CAPAC>,
     prio: u32,
+    rdebug_addr: Option<NonZeroUsize>,
 
     ruid: u32,
     euid: u32,
@@ -655,6 +658,7 @@ impl<'a> ProcScheme<'a> {
                     awaiting_threads_term: Vec::new(),
                     waitpid: BTreeMap::new(),
                     waitpid_waiting: VecDeque::new(),
+                    rdebug_addr: None,
 
                     sig_pctl: None,
                     rtqs: Vec::new(),
@@ -816,6 +820,7 @@ impl<'a> ProcScheme<'a> {
 
             waitpid: BTreeMap::new(),
             waitpid_waiting: VecDeque::new(),
+            rdebug_addr: None,
 
             sig_pctl: None,
             rtqs: Vec::new(),
@@ -1298,6 +1303,26 @@ impl<'a> ProcScheme<'a> {
                         ))
                     }
                     ProcCall::ControlTerm => Response::ready_err(EINVAL, op),
+                    ProcCall::RDebug => {
+                        let Some(proc_rc) = self.processes.get(&fd_pid) else {
+                            return Response::ready_err(ESRCH, op);
+                        };
+                        proc_rc.borrow_mut().rdebug_addr = NonZeroUsize::new(metadata[1] as usize);
+                        Response::ready_ok(0, op)
+                    }
+                    ProcCall::CrashDump => {
+                        let Ok(ctx) = plain::from_bytes::<CrashDumpContext>(payload) else {
+                            return Response::ready_err(EINVAL, op);
+                        };
+                        let Some(proc_rc) = self.processes.get(&fd_pid) else {
+                            return Response::ready_err(ESRCH, op);
+                        };
+                        let proc = proc_rc.borrow();
+                        if let Some(any_thread) = proc.threads.first() {
+                            let _ = crashdump::dump_crash(&proc, &any_thread.borrow(), ctx);
+                        }
+                        Response::ready_ok(0, op)
+                    }
                 }
             }
             Handle::ProcObj(fd_pid) => {
