@@ -111,6 +111,7 @@ pub struct NvmeCmdQueue {
     pub data: Dma<[UnsafeCell<NvmeCmd>]>,
     pub tail: u16,
     pub head: u16,
+    pub next_cid: u16,
 
     doorbell: &'static mut Mmio<u32>,
 }
@@ -121,6 +122,7 @@ impl NvmeCmdQueue {
             data: unsafe { Dma::zeroed_slice(64)?.assume_init() },
             tail: 0,
             head: 0,
+            next_cid: 0,
             doorbell,
         })
     }
@@ -129,7 +131,7 @@ impl NvmeCmdQueue {
         self.head == self.tail
     }
     pub fn is_full(&self) -> bool {
-        self.head == self.tail + 1
+        self.head == ((self.tail + 1) & (self.data.len() as u16 - 1))
     }
 
     /// Add a new submission command entry to the queue. The caller must ensure that the queue have free
