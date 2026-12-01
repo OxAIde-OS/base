@@ -71,6 +71,10 @@ const TX_STALL_AFTER: Duration = Duration::from_secs(3);
 /// Give up after this many abandoned tx threads (each leaks a blocked thread).
 const TX_MAX_RECOVERIES: u32 = 10;
 
+/// Set by the watchdog when resetting the endpoint did not help: the link
+/// thread re-initialises the chip (MAC and PHY, which also restarts
+/// autonegotiation) and then re-applies the link.
+static REINIT_REQ: AtomicBool = AtomicBool::new(false);
 static TX_STALLS: AtomicU64 = AtomicU64::new(0);
 /// Milliseconds since start when the current bulk-out write began; 0 = idle.
 static TX_BUSY_SINCE_MS: AtomicU64 = AtomicU64::new(0);
@@ -313,7 +317,11 @@ fn tx_watchdog(
             log::warn!("tx recovered after {:?}; link restored", started.elapsed());
             tx_stalled.store(false, Ordering::Release);
         }
-        // else: the next loop iteration sees the new write pending too
+        else {
+            // The new path is stuck too: the chip itself is wedged.
+            log::error!("tx still stuck after the endpoint reset: re-initialising the chip");
+            REINIT_REQ.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -442,6 +450,15 @@ fn link_thread(dev: Axge, link_up: Arc<AtomicBool>, initial: Option<device::Link
     let mut current = initial;
     let mut ticks = 0u32;
     loop {
+        if REINIT_REQ.swap(false, Ordering::AcqRel) {
+            match dev.init() {
+                Ok(_) => log::warn!("chip re-initialised"),
+                Err(err) => log::error!("chip re-init failed: {}", err),
+            }
+            // autonegotiation restarted: let the poll below re-apply the link
+            current = None;
+            link_up.store(false, Ordering::Relaxed);
+        }
         ticks += 1;
         if ticks % 30 == 0 {
             log::info!(
