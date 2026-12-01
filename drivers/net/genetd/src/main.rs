@@ -242,6 +242,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             Some(Err(e)) => panic!("genetd: failed to get next event: {e}"),
             None => break,
         };
+        driver_network::lat::mark("d_evt");
         match event.user_data {
             Source::Irq => {
                 driver_network::lat::mark("d_irq");
@@ -290,6 +291,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             Source::Scheme => {}
         }
         service_and_tick(&mut scheme);
+        driver_network::lat::mark("d_tickd");
     }
     unreachable!()
 }

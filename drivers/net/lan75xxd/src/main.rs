@@ -693,6 +693,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     let mut drain = [0u8; 1];
     for event in event_queue.map(|e| e.expect("lan75xxd: failed to get next event")) {
+        driver_network::lat::mark("d_evt");
         MAIN_EVENTS.fetch_add(1, Ordering::Relaxed);
         if let Source::Rx = event.user_data {
             MAIN_EVENTS_RX.fetch_add(1, Ordering::Relaxed);
@@ -702,6 +703,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             let _ = wake_rx.read(&mut drain);
         }
         scheme.tick().expect("lan75xxd: scheme tick failed");
+        driver_network::lat::mark("d_tickd");
     }
     unreachable!()
 }
