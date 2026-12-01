@@ -16,6 +16,21 @@
 //! Options (before the command): -b KiB   transfer chunk size (default 64)   -v   progress every second
 //! Default port 5001. Sizes accept K/M/G suffixes (binary), e.g. 32M.
 
+// Status output must never abort the tool: a closed stdout/stderr (e.g. the ssh session that started it was
+// killed) makes the std macros panic on EPIPE. Shadow them with versions that ignore write errors.
+macro_rules! println {
+    ($($a:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($a)*);
+    }};
+}
+macro_rules! eprintln {
+    ($($a:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($a)*);
+    }};
+}
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -803,6 +818,14 @@ fn do_scmfd(mode: &str) -> std::io::Result<()> {
 fn do_scmfd(_mode: &str) -> std::io::Result<()> { eprintln!("netbench: scmfd is Redox-only"); Ok(()) }
 
 fn main() {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        // SIGPIPE (13) ignored: writes to a dead stdout/peer return EPIPE instead of killing us.
+        unsafe { signal(13, 1) };
+    }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Opts { chunk: 64 * 1024, verbose: false };
     loop {
