@@ -66,6 +66,15 @@ pub(super) fn set_crtc<T: GraphicsAdapter>(
         None
     };
 
+    log::info!(
+        "driver-graphics: SETCRTC kms crtc {} fb {} mode {:?} connectors {:?} (handle vt {}, active vt {})",
+        crtc_id.0,
+        data.fb_id(),
+        mode.as_ref().map(|m| (m.hdisplay, m.vdisplay)),
+        connector_ids.iter().map(|c| c.0).collect::<Vec<_>>(),
+        handle.vt,
+        active_vt
+    );
     let plane = objects.get_plane(crtc.primary_plane)?;
     let vt_state = vts.get_mut(&handle.vt).unwrap();
     let new_crtc_state = &mut vt_state.crtc_state[crtc.crtc_index as usize];
