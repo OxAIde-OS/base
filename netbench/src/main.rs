@@ -474,6 +474,9 @@ fn do_acceptloop(_port: u16, _max: u64, _mode: &str) -> std::io::Result<()> {
 /// child runs, then verifies. Any mismatch means a child write reached the parent (broken CoW / stale TLB).
 #[cfg(target_os = "redox")]
 fn do_forkcow(rounds: u64, mib: usize, mode: &str) -> std::io::Result<()> {
+    if mode == "lazy" {
+        return do_lazycow(rounds);
+    }
     extern "C" {
         fn fork() -> i32;
         fn _exit(code: i32) -> !;
@@ -566,6 +569,69 @@ fn do_forkcow(rounds: u64, mib: usize, mode: &str) -> std::io::Result<()> {
         }
     }
     println!("forkcow: {rounds} rounds, {bad} corrupted");
+    Ok(())
+}
+
+/// `forkcow ROUNDS 0 lazy`: arc4random-like pattern. Each round: a fresh 4-page anonymous private mmap, only some pages
+/// written (the others read-only touched or untouched = lazy/zero), fork, the child exits at once, the parent keeps
+/// writing the remaining pages and then checks every page (written ones must hold their pattern, never-written ones zero).
+#[cfg(target_os = "redox")]
+fn do_lazycow(rounds: u64) -> std::io::Result<()> {
+    extern "C" {
+        fn fork() -> i32;
+        fn _exit(code: i32) -> !;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+    const PG: usize = 4096;
+    let mut bad = 0u64;
+    for round in 1..=rounds {
+        let p = unsafe { mmap(std::ptr::null_mut(), 4 * PG, 6, 0x22, -1, 0) };
+        if (p as isize) == -1 || p.is_null() {
+            println!("lazycow: mmap failed");
+            break;
+        }
+        let pat = |pg: usize| (((round as usize) * 7 + pg * 13) & 0xff) as u8 | 1;
+        // per-page state before the fork: bit pg of `wmask` = written, bit pg of `rmask` = only read
+        let wmask = (round as usize) % 16;
+        let rmask = ((round as usize) / 16) % 16 & !wmask;
+        let mut sink = 0u8;
+        for pg in 0..4 {
+            if wmask & (1 << pg) != 0 {
+                unsafe { std::ptr::write_bytes(p.add(pg * PG), pat(pg), PG) };
+            } else if rmask & (1 << pg) != 0 {
+                sink ^= unsafe { std::ptr::read_volatile(p.add(pg * PG)) };
+            }
+        }
+        let _ = sink;
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            unsafe { _exit(0) };
+        }
+        // parent, racing the child's exit: write the not-yet-written pages that are not 'never touched'
+        let mut expect: [Option<u8>; 4] = [None; 4];
+        for pg in 0..4 {
+            if wmask & (1 << pg) != 0 {
+                expect[pg] = Some(pat(pg));
+            } else if (round as usize + pg) % 2 == 0 {
+                unsafe { std::ptr::write_bytes(p.add(pg * PG), pat(pg) ^ 0x80, PG) };
+                expect[pg] = Some(pat(pg) ^ 0x80);
+            }
+        }
+        for pg in 0..4 {
+            let sl = unsafe { std::slice::from_raw_parts(p.add(pg * PG), PG) };
+            let want = expect[pg].unwrap_or(0);
+            if let Some(i) = sl.iter().position(|&b| b != want) {
+                bad += 1;
+                println!("lazycow: round {round} page {pg} (w={wmask:x} r={rmask:x}) byte {i} is {:#x}, expected {want:#x}", sl[i]);
+            }
+        }
+        let mut st = 0i32;
+        unsafe { waitpid(pid, &mut st, 0) };
+        unsafe { munmap(p, 4 * PG) };
+    }
+    println!("lazycow: {rounds} rounds, {bad} corrupted pages");
     Ok(())
 }
 
