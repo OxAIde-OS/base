@@ -10,6 +10,7 @@ daemon = { path = "../../../daemon" }
 redox-scheme.workspace = true
 scheme-utils = { path = "../../../scheme-utils" }
 redox_syscall = { workspace = true, features = ["std"] }
+log.workspace = true
 
 [lints]
 workspace = true

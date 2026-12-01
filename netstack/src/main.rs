@@ -12,6 +12,7 @@ use redox_scheme::Socket;
 use crate::scheme::Smolnetd;
 
 mod error;
+mod lat;
 mod link;
 mod logger;
 mod port_set;
@@ -126,6 +127,7 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
         .chain(event_queue.iter().map(|r| r.map(|e| (e.user_data, Some(e.fd)))))
     {
         let (ev, fd) = event_res.map_err(|e| anyhow!("event result is error: {:?}", e))?;
+        lat::mark("n_ev");
         let _ = match ev {
             EventSource::Network => smolnetd.on_network_scheme_event(fd),
             EventSource::Time => smolnetd.on_time_event(),

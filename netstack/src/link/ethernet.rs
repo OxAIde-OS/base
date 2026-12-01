@@ -107,11 +107,13 @@ impl EthernetLink {
 
         f(frame.payload_mut());
 
+        crate::lat::frame("n_tx", &self.output_buffer);
         match self.network_file.write_all(&self.output_buffer) {
             Ok(()) => self.errors = 0,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => self.io_error("write", e),
         }
+        crate::lat::frame("n_txd", &self.output_buffer);
     }
 
     fn process_arp(&mut self, packet: &[u8], now: Instant) {
@@ -370,6 +372,7 @@ impl LinkDevice for EthernetLink {
                 return None;
             }
             self.errors = 0;
+            crate::lat::frame("n_rd", &input_buffer[..]);
             let packet = EthernetFrame::new_unchecked(&input_buffer[..]);
             let Ok(repr) = EthernetRepr::parse(&packet) else {
                 debug!("Dropped incomming frame on {} (Malformed)", self.name);

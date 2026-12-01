@@ -12,6 +12,10 @@ use syscall::{
     Error, EventFlags, Result, Stat, EACCES, EAGAIN, EEXIST, EINVAL, EWOULDBLOCK, MODE_FILE,
 };
 
+// Opt-in ICMP latency trace, shared with netstack (see netstack/src/lat.rs).
+#[path = "../../../../netstack/src/lat.rs"]
+pub mod lat;
+
 pub trait NetworkAdapter {
     /// Link (carrier) state: Some(true) up, Some(false) down, None if the driver can't tell.
     fn link_up(&mut self) -> Option<bool> {
@@ -251,7 +255,10 @@ impl<T: NetworkAdapter> ResourceSync for Data<T> {
         fcntl_flags: u32,
     ) -> Result<usize> {
         match scheme_data.adapter.read_packet(buf)? {
-            Some(count) => Ok(count),
+            Some(count) => {
+                lat::frame("d_rd", &buf[..count]);
+                Ok(count)
+            }
             None => {
                 if fcntl_flags & O_NONBLOCK as u32 != 0 {
                     Err(Error::new(EAGAIN))
@@ -269,7 +276,10 @@ impl<T: NetworkAdapter> ResourceSync for Data<T> {
         _offset: u64,
         _fcntl_flags: u32,
     ) -> Result<usize> {
-        scheme_data.adapter.write_packet(buf)
+        lat::frame("d_wr", buf);
+        let r = scheme_data.adapter.write_packet(buf);
+        lat::frame("d_sub", buf);
+        r
     }
 
     fn fevent(

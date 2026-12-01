@@ -144,6 +144,7 @@ fn tx_thread(mut bulk_out: XhciEndpHandle, out_max_packet: usize, tx: Arc<TxQueu
                     break;
                 }
                 let frame = frames.pop_front().unwrap();
+                driver_network::lat::frame("d_txs", &frame);
                 framing::append_tx(&frame, &mut transfer);
                 count += 1;
             }
@@ -155,6 +156,9 @@ fn tx_thread(mut bulk_out: XhciEndpHandle, out_max_packet: usize, tx: Arc<TxQueu
         }
         match bulk_out.transfer_write(&transfer) {
             Ok(_) => {
+                if transfer.len() > 8 {
+                    driver_network::lat::frame("d_txd", &transfer[8..]);
+                }
                 TX_FRAMES.fetch_add(count, Ordering::Relaxed);
                 TX_TRANSFERS.fetch_add(1, Ordering::Relaxed);
             }
@@ -265,6 +269,7 @@ fn rx_thread(
             }
         };
 
+        driver_network::lat::mark("d_irq");
         rx_deliver(&buf[..len.min(buf.len())], &queue, &mut wake, &wake_pending);
     }
 }
@@ -282,6 +287,7 @@ fn rx_deliver(
         let mut q = queue.lock().unwrap();
         let stats = framing::parse_rx(data, |frame| {
             if q.len() < RX_QUEUE_MAX {
+                driver_network::lat::frame("d_rx", frame);
                 q.push_back(frame.to_vec());
                 new_frames += 1;
             }
@@ -370,6 +376,7 @@ fn rx_pipeline_worker(
                 continue;
             }
         };
+        driver_network::lat::mark("d_irq");
         let seq = u64::from_le_bytes(buf[..8].try_into().unwrap());
         let len = n - 8;
         RX_XFERS.fetch_add(1, Ordering::Relaxed);

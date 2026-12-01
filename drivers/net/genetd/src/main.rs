@@ -244,6 +244,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         };
         match event.user_data {
             Source::Irq => {
+                driver_network::lat::mark("d_irq");
                 let irq = irq.as_mut().expect("irq event without irq");
                 let mut count = [0u8; 8];
                 // 0 bytes: nothing new since the last acknowledgement.

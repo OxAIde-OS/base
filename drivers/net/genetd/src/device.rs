@@ -596,6 +596,7 @@ impl Genet {
                 let frame = unsafe { std::slice::from_raw_parts(src, len - RX_PAD) }.to_vec();
                 self.stats.rx_frames += 1;
                 self.stats.rx_bytes += frame.len() as u64;
+                driver_network::lat::frame("d_rx", &frame);
                 self.rx_queue.push_back(frame);
             }
             self.rx_cons = (self.rx_cons + 1) & DMA_PROD_CONS_MASK;

@@ -100,6 +100,7 @@ impl Router {
     pub fn dispatch(&mut self, now: Instant) {
         while let Ok(((), packet)) = self.tx_buffer.dequeue() {
             if let Ok(mut packet) = smoltcp::wire::Ipv4Packet::new_checked(packet) {
+                crate::lat::ip("n_disp", packet.as_ref());
                 let dst_addr = IpAddress::Ipv4(packet.dst_addr());
                 if packet.dst_addr().is_broadcast() {
                     let buf = packet.into_inner();
