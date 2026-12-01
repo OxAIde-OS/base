@@ -89,8 +89,8 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
             return Err(SyscallError::new(syscall::EACCES));
         }
 
-        let rx_packets = vec![0; 0xffff];
-        let tx_packets = vec![0; 0xffff];
+        let rx_packets = vec![0; tcp_buf_size()];
+        let tx_packets = vec![0; tcp_buf_size()];
         let rx_buffer = TcpSocketBuffer::new(rx_packets);
         let tx_buffer = TcpSocketBuffer::new(tx_packets);
         let socket = TcpSocket::new(rx_buffer, tx_buffer);
@@ -238,8 +238,8 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
                     let new_handle = SchemeFile::Socket(tcp_handle.clone_with_data(None));
 
                     // Creating a socket to continue listening
-                    let rx_packets = vec![0; 0xffff];
-                    let tx_packets = vec![0; 0xffff];
+                    let rx_packets = vec![0; tcp_buf_size()];
+                    let tx_packets = vec![0; tcp_buf_size()];
                     let rx_buffer = TcpSocketBuffer::new(rx_packets);
                     let tx_buffer = TcpSocketBuffer::new(tx_packets);
                     let socket = TcpSocket::new(rx_buffer, tx_buffer);
@@ -446,4 +446,24 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
 /// (`is_active()`), and a read that follows at once (fast CPU/NIC) used to see `!may_recv()` and return 0.
 fn handshaking(socket: &TcpSocket) -> bool {
     matches!(socket.state(), TcpState::SynReceived | TcpState::SynSent)
+}
+
+/// Per-socket TCP buffer size in bytes (used for both rx and tx). Default 64 KiB - 1 (no window scaling); a
+/// larger value from /etc/net/tcp_buf (KiB) makes smoltcp scale the window (the shift follows the rx capacity).
+/// Memory: 2 x this per socket (the listener keeps one spare socket), allocated zeroed so untouched pages stay lazy.
+pub(crate) fn tcp_buf_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let kib = std::fs::read_to_string("/etc/net/tcp_buf")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&k| (4..=16 * 1024).contains(&k));
+        match kib {
+            Some(k) if k > 64 => {
+                info!("tcp: socket buffers {k} KiB (window scaling on)");
+                k * 1024
+            }
+            _ => 0xffff,
+        }
+    })
 }
