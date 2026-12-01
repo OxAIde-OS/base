@@ -39,7 +39,7 @@ impl CommandBlockWrapper {
             return Err(ProtocolError::TooLargeCommandBlock(cb.len()));
         }
 
-        command_block[..cb.len()].copy_from_slice(&cb);
+        command_block[..cb.len()].copy_from_slice(cb);
         Ok(Self {
             signature: CBW_SIGNATURE,
             tag,

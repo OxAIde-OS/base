@@ -55,10 +55,10 @@ pub fn run_suite<Ctx>(cfg: &BaseConfig, ctx: &Ctx, cases: &[TestCase<Ctx>]) -> S
             continue;
         }
 
-        if let Some(filter) = &cfg.filter {
-            if !case.name.contains(filter) {
-                continue;
-            }
+        if let Some(filter) = &cfg.filter
+            && !case.name.contains(filter)
+        {
+            continue;
         }
 
         if cfg.list_only {

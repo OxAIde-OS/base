@@ -71,15 +71,15 @@ fn main() -> ExitCode {
     }
     println!();
 
-    if !cfg.list_only {
-        if let Err(e) = fsutil::open_dir(&cfg.root) {
-            eprintln!(
-                "error: cannot open test root {}: {e}\n\
-                 Is virtio-fsd running and the path present on the mount?",
-                cfg.root.display()
-            );
-            return ExitCode::from(2);
-        }
+    if !cfg.list_only
+        && let Err(e) = fsutil::open_dir(&cfg.root)
+    {
+        eprintln!(
+            "error: cannot open test root {}: {e}\n\
+             Is virtio-fsd running and the path present on the mount?",
+            cfg.root.display()
+        );
+        return ExitCode::from(2);
     }
 
     let mut cases = Vec::new();

@@ -90,7 +90,7 @@ fn alloc_and_map(length: usize, handle: &VirtaddrTranslationHandle) -> Result<(u
                 "NOT CONTIGUOUS"
             );
         }
-        Ok((phys, virt as *mut ()))
+        Ok((phys, virt))
     }
 }
 
@@ -139,7 +139,7 @@ impl<T> Dma<T> {
     /// - An '[Err]' containing an error.
     pub fn zeroed() -> Result<Dma<MaybeUninit<T>>> {
         let aligned_len = size_of::<T>().next_multiple_of(PAGE_SIZE);
-        let (phys, virt) = alloc_and_map(aligned_len, &*VIRTTOPHYS_HANDLE)?;
+        let (phys, virt) = alloc_and_map(aligned_len, &VIRTTOPHYS_HANDLE)?;
         Ok(Dma {
             phys,
             virt: virt.cast(),
@@ -155,7 +155,7 @@ impl<T> Dma<MaybeUninit<T>> {
     /// # Returns
     /// - `[Dma]<T>` - The original structure without the [`MaybeUninit`] wrapper around its contents.
     ///
-    /// # Notes
+    /// # Safety
     /// - This is unsafe because it assumes that the memory stored within the `[Dma]<T>` is a valid
     ///   instance of T. If it isn't (for example -- if it was initialized with [`Dma::zeroed`]),
     ///   then the underlying memory may not contain the expected T structure.
@@ -216,7 +216,7 @@ impl<T> Dma<[T]> {
             .checked_mul(size_of::<T>())
             .unwrap()
             .next_multiple_of(PAGE_SIZE);
-        let (phys, virt) = alloc_and_map(aligned_len, &*VIRTTOPHYS_HANDLE)?;
+        let (phys, virt) = alloc_and_map(aligned_len, &VIRTTOPHYS_HANDLE)?;
 
         Ok(Dma {
             phys,

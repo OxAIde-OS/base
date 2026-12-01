@@ -35,7 +35,7 @@ fn block_read(
 ) -> io::Result<usize> {
     // TODO: Yield sometimes, perhaps after a few blocks or something.
 
-    if buf.len() == 0 {
+    if buf.is_empty() {
         return Ok(0);
     }
     let to_copy = usize::try_from(
@@ -51,7 +51,7 @@ fn block_read(
     let mut block_bytes = [0u8; 4096];
     let block_bytes = &mut block_bytes[..blk_size];
 
-    while curr_buf.len() > 0 {
+    while !curr_buf.is_empty() {
         // TODO: Async/await? I mean, shouldn't AHCI be async?
 
         let blk_offset =
@@ -149,10 +149,8 @@ impl<T: Disk> DiskWrapper<T> {
 
         impl<'a, D: Disk, E: ExecutorTrait> Seek for Device<'a, D, E> {
             fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-                let size = i64::try_from(self.disk.size()).or(Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "Disk larger than 2^63 - 1 bytes",
-                )))?;
+                let size = i64::try_from(self.disk.size())
+                    .or(Err(io::Error::other("Disk larger than 2^63 - 1 bytes")))?;
 
                 self.offset = match from {
                     SeekFrom::Start(new_pos) => cmp::min(self.disk.size(), new_pos),
@@ -230,7 +228,7 @@ impl<T: Disk> DiskWrapper<T> {
         block: u64,
         buf: &mut [u8],
     ) -> syscall::Result<usize> {
-        if buf.len() as u64 % u64::from(self.disk.block_size()) != 0 {
+        if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
             return Err(Error::new(EINVAL));
         }
 
@@ -261,7 +259,7 @@ impl<T: Disk> DiskWrapper<T> {
         block: u64,
         buf: &[u8],
     ) -> syscall::Result<usize> {
-        if buf.len() as u64 % u64::from(self.disk.block_size()) != 0 {
+        if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
             return Err(Error::new(EINVAL));
         }
 
@@ -304,7 +302,7 @@ impl<T: Disk> DiskScheme<T> {
         let socket = Socket::nonblock().expect("failed to create disk scheme");
 
         let mut inner = DiskSchemeInner {
-            scheme_name: scheme_name,
+            scheme_name,
             disks: disks
                 .into_iter()
                 .map(|(k, disk)| (k, DiskWrapper::new(disk, executor)))
@@ -498,13 +496,13 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
                 let mut list = String::new();
 
                 for (nsid, disk) in self.disks.iter() {
-                    write!(list, "{}\n", nsid).unwrap();
+                    writeln!(list, "{nsid}").unwrap();
 
                     if disk.pt.is_none() {
                         continue;
                     }
                     for part_num in 0..disk.pt.as_ref().unwrap().partitions.len() {
-                        write!(list, "{}p{}\n", nsid, part_num).unwrap();
+                        writeln!(list, "{nsid}p{part_num}").unwrap();
                     }
                 }
 

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::{cmp, slice};
 
 use libc::{ucred, AF_UNIX};
-use redox_scheme::{CallerCtx, OpenResult, RecvFdRequest, SendFdRequest};
+use redox_scheme::{CallerCtx, OpenResult, RecvFdRequest};
 use syscall::error::*;
 use syscall::flag::*;
 use syscall::schemev2::NewFdFlags;
@@ -865,70 +865,52 @@ impl super::scheme::Socket for Socket {
     fn sendfd_inner(
         scheme: &UdsScheme<Self>,
         socket: &RefCell<Self>,
-        sendfd_request: &SendFdRequest,
-    ) -> Result<usize> {
+        new_fds: &[usize],
+    ) -> Result<()> {
         let (receiver_id, receiver_rc) = Self::get_connected_peer(scheme, socket)?;
 
-        let mut new_fds = Vec::new();
-        new_fds.resize(sendfd_request.num_fds(), usize::MAX);
-        if let Err(e) =
-            sendfd_request.obtain_fd(scheme.socket, FobtainFdFlags::UPPER_TBL, &mut new_fds)
-        {
-            eprintln!("sendfd_inner: obtain_fd failed with error: {:?}", e);
-            return Err(e);
-        }
         {
             let mut receiver = receiver_rc.borrow_mut();
-
             let connection = receiver.require_connected_connection(MsgFlags::default())?;
-            for new_fd in &new_fds {
-                connection.fds.push_back(*new_fd);
+            for &new_fd in new_fds {
+                connection.fds.push_back(new_fd);
             }
         }
 
         scheme.post_fevent(receiver_id, EVENT_READ)?;
 
-        Ok(new_fds.len())
+        Ok(())
     }
 
     fn recvfd_inner(
-        scheme: &UdsScheme<Self>,
         socket_rc: &RefCell<Self>,
         recvfd_request: &RecvFdRequest,
-    ) -> Result<OpenResult> {
+    ) -> Result<Vec<usize>, Result<OpenResult>> {
         let mut socket = socket_rc.borrow_mut();
-
-        if recvfd_request.num_fds() == 0 {
-            return Ok(OpenResult::OtherSchemeMultiple { num_fds: 0 });
-        }
 
         match socket.state {
             State::Established | State::Accepted => {
-                let connection = socket.require_connected_connection(MsgFlags::default())?;
+                let connection = socket
+                    .require_connected_connection(MsgFlags::default())
+                    .map_err(Err)?;
 
-                if connection.fds.len() < recvfd_request.num_fds() {
-                    return if connection.is_peer_shutdown {
-                        Ok(OpenResult::OtherSchemeMultiple { num_fds: 0 }) // EOF, no data to read
-                    } else if socket.flags & O_NONBLOCK == O_NONBLOCK {
-                        Err(Error::new(EAGAIN))
+                if connection.fds.len() < recvfd_request.num_fds() && !connection.is_peer_shutdown {
+                    return if socket.flags & O_NONBLOCK == O_NONBLOCK {
+                        Err(Err(Error::new(EAGAIN)))
                     } else {
-                        Ok(OpenResult::WouldBlock)
+                        Err(Ok(OpenResult::WouldBlock))
                     };
                 }
 
-                let fds: Vec<usize> = connection.fds.drain(..recvfd_request.num_fds()).collect();
-                if let Err(e) = recvfd_request.move_fd(scheme.socket, FmoveFdFlags::empty(), &fds) {
-                    eprintln!("recvfd_inner: move_fd failed with error: {:?}", e);
-                    return Err(Error::new(EPROTO));
-                }
-
-                Ok(OpenResult::OtherSchemeMultiple {
-                    num_fds: recvfd_request.num_fds(),
-                })
+                let fds: Vec<usize> = connection
+                    .fds
+                    .drain(..cmp::min(connection.fds.len(), recvfd_request.num_fds()))
+                    .collect();
+                Ok(fds)
             }
-            State::Closed => Err(Error::new(EPIPE)),
-            State::Listening => Err(Error::new(EOPNOTSUPP)),
-            _ => Err(Error::new(ENOTCONN)),
+            State::Closed => Err(Err(Error::new(EPIPE))),
+            State::Listening => Err(Err(Error::new(EOPNOTSUPP))),
+            _ => Err(Err(Error::new(ENOTCONN))),
         }
     }
 
@@ -987,7 +969,7 @@ impl super::scheme::Socket for Socket {
         }
     }
 
-    fn handle_closure(scheme: &mut UdsScheme<Self>, _id: usize, socket_rc: Rc<RefCell<Self>>) {
+    fn handle_closure(scheme: &mut UdsScheme<Self>, socket_rc: Rc<RefCell<Self>>) {
         let state = socket_rc.borrow().state;
         match state {
             State::Listening => {
