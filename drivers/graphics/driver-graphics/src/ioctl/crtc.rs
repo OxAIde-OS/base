@@ -66,6 +66,9 @@ pub(super) fn set_crtc<T: GraphicsAdapter>(
         None
     };
 
+    // Per-frame under GPU compositing: only the first calls are worth logging.
+    static SETCRTC_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SETCRTC_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
     log::info!(
         "driver-graphics: SETCRTC kms crtc {} fb {} mode {:?} connectors {:?} (handle vt {}, active vt {})",
         crtc_id.0,
@@ -75,6 +78,7 @@ pub(super) fn set_crtc<T: GraphicsAdapter>(
         handle.vt,
         active_vt
     );
+    }
     let plane = objects.get_plane(crtc.primary_plane)?;
     let vt_state = vts.get_mut(&handle.vt).unwrap();
     let new_crtc_state = &mut vt_state.crtc_state[crtc.crtc_index as usize];
