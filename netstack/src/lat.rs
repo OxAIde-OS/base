@@ -3,7 +3,7 @@
 //! Off unless FORCE_ON is set at build time (drivers), or the file /etc/netlat exists (netstack only) (looked for again every 16th call until found). The same file is
 //! included by driver-network (via #[path]) so the netstack and the network drivers stamp on one clock
 //! (CLOCK_MONOTONIC, ns). Records are keyed by the ICMP echo id/seq/type; marks without a packet use key 0.
-//! They are buffered and printed in batches to stderr:  `LAT <proc> stage,key,t_ns;...`
+//! They are kept in a ring and printed once, after 3 s without traffic:  `LAT <proc> stage,key,t_ns;...`
 //! `tools-local/lat-join.py` joins the lines from all processes into per-hop medians/p90.
 #![allow(dead_code)]
 
@@ -15,8 +15,6 @@ use std::sync::Mutex;
 const FORCE_ON: bool = false;
 
 static STATE: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 off, 2 on
-static BUF: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
-const FLUSH_AT: usize = 24;
 
 static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -68,18 +66,72 @@ fn key_of_ip(ip: &[u8]) -> Option<u64> {
     Some((icmp[0] as u64) << 32 | (icmp[4] as u64) << 24 | (icmp[5] as u64) << 16 | (icmp[6] as u64) << 8 | icmp[7] as u64)
 }
 
+/// Records go to a ring in memory; a background thread prints them only after the traffic has been quiet for
+/// QUIET_SECS (printing to the serial console blocks for tens of ms and masks interrupts while it runs, which
+/// would distort the very latencies being measured).
+const RING: usize = 32768;
+const QUIET_SECS: u64 = 3;
+struct Ring {
+    recs: Vec<(&'static str, u64, u64)>,
+    next: usize,
+    wrapped: bool,
+    last_t: u64,
+    started: bool,
+}
+static RING_BUF: Mutex<Ring> = Mutex::new(Ring { recs: Vec::new(), next: 0, wrapped: false, last_t: 0, started: false });
+
 fn push(stage: &'static str, key: u64, t: u64) {
-    let Ok(mut b) = BUF.lock() else { return };
-    b.push((stage, key, t));
-    if b.len() >= FLUSH_AT {
-        let mut line = String::with_capacity(FLUSH_AT * 32);
-        for (s, k, t) in b.drain(..) {
-            use std::fmt::Write;
-            let _ = write!(line, "{s},{k:x},{t};");
+    let Ok(mut r) = RING_BUF.lock() else { return };
+    if r.recs.is_empty() {
+        r.recs = vec![("", 0, 0); RING];
+    }
+    let i = r.next;
+    r.recs[i] = (stage, key, t);
+    r.next = (i + 1) % RING;
+    if r.next == 0 {
+        r.wrapped = true;
+    }
+    r.last_t = t;
+    if !r.started {
+        r.started = true;
+        drop(r);
+        let _ = std::thread::Builder::new().name("lat-dump".into()).spawn(dump_thread);
+    }
+}
+
+fn dump_thread() {
+    let name = std::env::args().next().unwrap_or_default();
+    let name = name.rsplit('/').next().unwrap_or("?").to_string();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let batch = {
+            let Ok(mut r) = RING_BUF.lock() else { continue };
+            if r.recs.is_empty() || now_ns().saturating_sub(r.last_t) < QUIET_SECS * 1_000_000_000 {
+                continue;
+            }
+            let (start, n) = if r.wrapped { (r.next, RING) } else { (0, r.next) };
+            if n == 0 {
+                continue;
+            }
+            let mut v = Vec::with_capacity(n);
+            for k in 0..n {
+                let rec = r.recs[(start + k) % RING];
+                if !rec.0.is_empty() {
+                    v.push(rec);
+                }
+            }
+            r.next = 0;
+            r.wrapped = false;
+            v
+        };
+        for chunk in batch.chunks(40) {
+            let mut line = String::with_capacity(40 * 32);
+            for (s, k, t) in chunk {
+                use std::fmt::Write;
+                let _ = write!(line, "{s},{k:x},{t};");
+            }
+            log::info!("LAT {name} {line}");
         }
-        let name = std::env::args().next().unwrap_or_default();
-        let name = name.rsplit('/').next().unwrap_or("?");
-        log::info!("LAT {name} {line}");
     }
 }
 
