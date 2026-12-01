@@ -3,7 +3,7 @@ use std::str;
 use libredox::flag;
 use scheme_utils::FpathWriter;
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer};
+use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 use syscall::{self, Error as SyscallError, Result as SyscallResult};
 
@@ -46,7 +46,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
     }
 
     fn at_eof(&self, data: &Self::DataT) -> bool {
-        data.is_none() && !self.may_recv()
+        data.is_none() && !self.may_recv() && !handshaking(self)
     }
 
     fn hop_limit(&self) -> u8 {
@@ -194,7 +194,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         } else if self.can_recv(&file.data) {
             let length = self.recv_slice(buf).expect("Can't receive slice");
             Ok(length)
-        } else if !self.may_recv() {
+        } else if !self.may_recv() && !handshaking(self) {
             Ok(0)
         } else if file.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
             Err(SyscallError::new(syscall::EAGAIN))
@@ -439,4 +439,11 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
             _ => Err(SyscallError::new(syscall::ENOPROTOOPT)),
         }
     }
+}
+
+/// A connection that is still in the three-way handshake (SYN-RECEIVED/SYN-SENT) has `may_recv() == false`
+/// but is not at EOF: a read must wait for ESTABLISHED. accept() already hands out a SYN-RECEIVED socket
+/// (`is_active()`), and a read that follows at once (fast CPU/NIC) used to see `!may_recv()` and return 0.
+fn handshaking(socket: &TcpSocket) -> bool {
+    matches!(socket.state(), TcpState::SynReceived | TcpState::SynSent)
 }
