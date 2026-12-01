@@ -438,7 +438,8 @@ impl PciScheme {
             ChannelState::AwaitingData => {
                 let func = tree.get_mut(&addr).unwrap();
 
-                let request = bincode::deserialize_from(buf).map_err(|_| Error::new(EINVAL))?;
+                let request = postcard::from_bytes(buf).map_err(|_| Error::new(EINVAL))?;
+
                 let response = crate::driver_handler::DriverHandler::new(
                     func.inner.clone(),
                     &mut func.endpoint_header,
@@ -447,12 +448,8 @@ impl PciScheme {
                 )
                 .respond(request);
 
-                let mut output_bytes = vec![0_u8; 8];
-                bincode::serialize_into(&mut output_bytes, &response)
-                    .map_err(|_| Error::new(EIO))?;
-                let len = output_bytes.len() - 8;
-                output_bytes[..8].copy_from_slice(&u64::to_le_bytes(len as u64));
-                *state = ChannelState::AwaitingResponseRead(output_bytes.into());
+                let output_bytes = serialize_response(&response)?;
+                *state = ChannelState::AwaitingResponseRead(output_bytes);
 
                 Ok(buf.len())
             }
@@ -474,4 +471,49 @@ fn parse_pci_addr(addr: &str) -> Option<PciAddress> {
     let function = u8::from_str_radix(function, 16).ok()?;
 
     Some(PciAddress::new(segment, bus, device, function))
+}
+
+fn serialize_response<T: serde::Serialize>(response: &T) -> Result<VecDeque<u8>> {
+    let mut output_bytes =
+        postcard::to_extend(&response, VecDeque::new()).map_err(|_| Error::new(EIO))?;
+    let response_length = output_bytes.len().try_into().unwrap();
+
+    for b in u64::to_le_bytes(response_length).into_iter().rev() {
+        output_bytes.push_front(b);
+    }
+
+    Ok(output_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_serialize_response() {
+        let response =
+            pcid_interface::PcidClientResponse::Config(pcid_interface::SubdriverArguments {
+                func: pcid_interface::PciFunction {
+                    addr: PciAddress::new(0, 1, 2, 3),
+                    bars: [pcid_interface::PciBar::None; 6],
+                    rom: None,
+                    legacy_interrupt_line: None,
+                    full_device_id: pcid_interface::FullDeviceId {
+                        vendor_id: 11111,
+                        device_id: 22222,
+                        class: 5,
+                        subclass: 6,
+                        interface: 7,
+                        revision: 8,
+                    },
+                },
+            });
+
+        let r = VecDeque::from([
+            22, 0, 0, 0, 0, 0, 0, 0, // size
+            1, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 231, 86, 206, 173, 1, 5, 6, 7, 8, // data
+        ]);
+
+        assert_eq!(Ok(r), serialize_response(&response));
+    }
 }

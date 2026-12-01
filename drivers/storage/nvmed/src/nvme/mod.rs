@@ -116,7 +116,8 @@ impl ThreadCtxt {
                     fail();
                     return None;
                 }
-                let cmd_id = sq.tail;
+                let cmd_id = sq.next_cid;
+                sq.next_cid = sq.next_cid.wrapping_add(1);
                 let _tail = sq.submit_unchecked(cmd_init(cmd_id));
 
                 Some((sq_id, cmd_id))

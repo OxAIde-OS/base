@@ -149,7 +149,7 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
         if available_for_read > 0 {
             for &handle_id in self.scheme.handle_ids() {
                 post_fevent(
-                    &self.handler.socket(),
+                    self.handler.socket(),
                     handle_id,
                     syscall::flag::EVENT_READ.bits(),
                 )?;
@@ -269,7 +269,7 @@ impl<T: NetworkAdapter> ResourceSync for Data<T> {
         _offset: u64,
         _fcntl_flags: u32,
     ) -> Result<usize> {
-        Ok(scheme_data.adapter.write_packet(buf)?)
+        scheme_data.adapter.write_packet(buf)
     }
 
     fn fevent(
