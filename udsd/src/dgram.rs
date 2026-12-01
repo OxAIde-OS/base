@@ -8,11 +8,11 @@ use std::rc::Rc;
 
 use libc::{AF_UNIX, SO_DOMAIN, SO_PASSCRED};
 use libredox::Fd;
-use redox_scheme::{CallerCtx, OpenResult, RecvFdRequest, SendFdRequest};
+use redox_scheme::{CallerCtx, OpenResult, RecvFdRequest};
 use syscall::error::*;
 use syscall::flag::*;
 use syscall::schemev2::NewFdFlags;
-use syscall::{Error, FobtainFdFlags};
+use syscall::Error;
 
 use crate::common::{
     get_uid_gid_from_pid, path_buf_to_str, read_msghdr_info, read_num, AncillaryData, Credential,
@@ -524,59 +524,39 @@ impl super::scheme::Socket for Socket {
     fn sendfd_inner(
         scheme: &UdsScheme<Self>,
         socket: &RefCell<Self>,
-        sendfd_request: &SendFdRequest,
-    ) -> Result<usize> {
-        if sendfd_request.num_fds() == 0 {
-            return Ok(0);
-        }
-        let mut new_fds = Vec::new();
-        new_fds.resize(sendfd_request.num_fds(), usize::MAX);
-        if let Err(e) =
-            sendfd_request.obtain_fd(scheme.socket, FobtainFdFlags::UPPER_TBL, &mut new_fds)
-        {
-            eprintln!("sendfd_inner: obtain_fd failed with error: {:?}", e);
-            return Err(e);
+        new_fds: &[usize],
+    ) -> Result<()> {
+        if new_fds.is_empty() {
+            return Ok(());
         }
         let (remote_id, remote_rc) = Self::get_connected_peer(scheme, socket)?;
         {
             let mut remote = remote_rc.borrow_mut();
-            for new_fd in &new_fds {
-                remote.fds.push_back(*new_fd);
+            for &new_fd in new_fds {
+                remote.fds.push_back(new_fd);
             }
         }
 
         scheme.post_fevent(remote_id, EVENT_READ)?;
-        Ok(new_fds.len())
+        Ok(())
     }
 
     fn recvfd_inner(
-        scheme: &UdsScheme<Self>,
         socket_rc: &RefCell<Self>,
         recvfd_request: &RecvFdRequest,
-    ) -> Result<OpenResult> {
-        if recvfd_request.num_fds() == 0 {
-            return Ok(OpenResult::OtherSchemeMultiple { num_fds: 0 });
-        }
-
+    ) -> Result<Vec<usize>, Result<OpenResult>> {
         let mut socket = socket_rc.borrow_mut();
 
         if socket.fds.len() < recvfd_request.num_fds() {
             return if socket.flags & O_NONBLOCK == O_NONBLOCK {
-                Ok(OpenResult::WouldBlock)
+                Err(Err(Error::new(EAGAIN)))
             } else {
-                Err(Error::new(EWOULDBLOCK))
+                Err(Ok(OpenResult::WouldBlock))
             };
         }
 
         let fds: Vec<usize> = socket.fds.drain(..recvfd_request.num_fds()).collect();
-        if let Err(e) = recvfd_request.move_fd(scheme.socket, FmoveFdFlags::empty(), &fds) {
-            eprintln!("recvfd_inner: move_fd failed with error: {:?}", e);
-            return Err(Error::new(EPROTO));
-        }
-
-        Ok(OpenResult::OtherSchemeMultiple {
-            num_fds: recvfd_request.num_fds(),
-        })
+        Ok(fds)
     }
 
     fn read_inner(&mut self, buf: &mut [u8], flags: u32) -> Result<usize> {
@@ -593,13 +573,11 @@ impl super::scheme::Socket for Socket {
         }
     }
 
-    fn handle_closure(_scheme: &mut UdsScheme<Self>, id: usize, socket_rc: Rc<RefCell<Self>>) {
+    fn handle_closure(_scheme: &mut UdsScheme<Self>, socket_rc: Rc<RefCell<Self>>) {
         let mut socket = socket_rc.borrow_mut();
-        if socket.primary_id == id {
-            socket.state = State::Closed;
-            socket.peer = None;
-            socket.path = None;
-        }
+        socket.state = State::Closed;
+        socket.peer = None;
+        socket.path = None;
     }
 
     fn path(&self) -> Option<&str> {

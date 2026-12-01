@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::prelude::*;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::Path;
 use std::ptr::{self, NonNull};
@@ -269,9 +269,8 @@ pub struct PciFunctionHandle {
     mapped_bars: [Option<MappedBar>; 6],
 }
 
-fn send<T: Serialize>(w: &mut File, message: &T) {
-    let mut data = Vec::new();
-    bincode::serialize_into(&mut data, message).expect("couldn't serialize pcid message");
+fn send<T: Serialize, W: Write>(w: &mut W, message: &T) {
+    let data = postcard::to_stdvec(message).expect("couldn't serialize pcid message");
     match w.write(&data) {
         Ok(len) => assert_eq!(len, data.len()),
         Err(err) => {
@@ -280,7 +279,7 @@ fn send<T: Serialize>(w: &mut File, message: &T) {
         }
     }
 }
-fn recv<T: DeserializeOwned>(r: &mut File) -> T {
+fn recv<T: DeserializeOwned, R: Read>(r: &mut R) -> T {
     let mut length_bytes = [0u8; 8];
     if let Err(err) = r.read_exact(&mut length_bytes) {
         log::error!("reading pcid response length failed: {err}");
@@ -296,7 +295,7 @@ fn recv<T: DeserializeOwned>(r: &mut File) -> T {
         process::exit(1);
     }
 
-    bincode::deserialize_from(&data[..]).expect("couldn't deserialize pcid message")
+    postcard::from_bytes(&data[..]).expect("couldn't deserialize pcid message")
 }
 
 impl PciFunctionHandle {
@@ -484,4 +483,33 @@ pub fn pci_daemon<F: FnOnce(Daemon, PciFunctionHandle) -> !>(f: F) -> ! {
         let pcid_handle = PciFunctionHandle::connect_default();
         f(daemon, pcid_handle)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic]
+    fn send_buf_too_small() {
+        let mut buf = std::io::Cursor::new([0u8; 0]);
+        send(&mut buf, &PcidClientRequest::RequestConfig);
+    }
+
+    #[test]
+    fn send_test() {
+        let mut buf = Vec::new();
+        send(&mut buf, &PcidClientRequest::RequestConfig);
+
+        assert!(!buf.is_empty());
+        assert_eq!(Some(&1), buf.first());
+    }
+
+    #[test]
+    fn recv_test() {
+        let mut buf = std::io::Cursor::new([4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let r = recv::<PcidClientResponse, _>(&mut buf);
+
+        assert!(matches!(r, PcidClientResponse::EnabledDevice));
+    }
 }

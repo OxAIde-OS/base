@@ -36,16 +36,11 @@ impl SendCommandStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SendCommandStatusKind {
+    #[default]
     Success,
     Failed,
-}
-
-impl Default for SendCommandStatusKind {
-    fn default() -> Self {
-        Self::Success
-    }
 }
 
 pub trait Protocol {

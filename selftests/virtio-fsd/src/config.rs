@@ -72,10 +72,10 @@ impl Config {
         cfg.root = PathBuf::from(format!("/scheme/virtio-fs.{}", cfg.share_tag));
         cfg.debug_root = PathBuf::from(format!("/scheme/virtio-fs-debug.{}", cfg.share_tag));
 
-        if let Ok(v) = env::var("VIRTIO_FSD_SELFTEST_THREADS") {
-            if let Ok(n) = v.parse() {
-                cfg.base.threads = n;
-            }
+        if let Ok(v) = env::var("VIRTIO_FSD_SELFTEST_THREADS")
+            && let Ok(n) = v.parse()
+        {
+            cfg.base.threads = n;
         }
 
         cfg
