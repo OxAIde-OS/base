@@ -177,11 +177,14 @@ impl<const N: usize> Xhci<N> {
         let lec = self.cap.lec();
         let log_max_psa_size = self.cap.max_psa_size();
 
-        let port_speed_id = self.ports.lock().unwrap()[port.root_hub_port_index()].speed();
-        let speed_id: &ProtocolSpeed = self.lookup_psiv(port, port_speed_id).ok_or_else(|| {
-            warn!("no speed_id");
-            Error::new(EIO)
-        })?;
+        // The device's own speed (what the slot was addressed with), not the root
+        // port's: a low/full-speed device behind a high-speed hub was given high-speed
+        // endpoint intervals (bInterval 10 -> 2^9 x 125 us = 64 ms polling).
+        let speed_id: &ProtocolSpeed = self
+            .port_states
+            .get(&port)
+            .ok_or(Error::new(EBADFD))?
+            .protocol_speed;
 
         {
             let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
