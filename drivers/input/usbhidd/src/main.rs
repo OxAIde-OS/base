@@ -74,7 +74,15 @@ fn main() -> Result<()> {
     xbox360::initialize_led(&handle, &override_name_opt, endp_int_out_opt);
 
     let mut endpoint_opt = match endp_int_in_opt {
-        Some((endp_num, _endp_desc)) => match handle.open_endpoint(endp_num as u8) {
+        Some((endp_num, endp_desc)) => match {
+            log::info!(
+                "interrupt IN endpoint {endp_num}: bInterval {}, wMaxPacketSize {}, attributes {:#x}",
+                endp_desc.interval,
+                { endp_desc.max_packet_size },
+                endp_desc.attributes
+            );
+            handle.open_endpoint(endp_num as u8)
+        } {
             Ok(ok) => Some(ok),
             Err(err) => {
                 log::warn!("failed to open endpoint {endp_num}: {err}");
@@ -109,6 +117,8 @@ fn main() -> Result<()> {
         report_len,
         hid.handler.descriptor.input_reports().len()
     );
+    let mut stat_since = time::Instant::now();
+    let (mut stat_n, mut stat_read, mut stat_max) = (0u32, time::Duration::ZERO, time::Duration::ZERO);
     loop {
         let timer = time::Instant::now();
         report_reader::read(
@@ -121,6 +131,26 @@ fn main() -> Result<()> {
             &mut report_buffer,
         )?;
 
+        // Per-device report rate and latency (touchpad vs mouse comparisons): every 5 s while active.
+        {
+            let spent = timer.elapsed();
+            stat_n += 1;
+            stat_read += spent;
+            stat_max = stat_max.max(spent);
+            if stat_since.elapsed() >= time::Duration::from_secs(5) {
+                log::info!(
+                    "{}: {:.1} reports/s, avg {:.2} ms per read (incl. 1 ms pacing), max {:.1} ms",
+                    name,
+                    f64::from(stat_n) / stat_since.elapsed().as_secs_f64(),
+                    stat_read.as_secs_f64() * 1e3 / f64::from(stat_n.max(1)),
+                    stat_max.as_secs_f64() * 1e3
+                );
+                stat_since = time::Instant::now();
+                stat_n = 0;
+                stat_read = time::Duration::ZERO;
+                stat_max = time::Duration::ZERO;
+            }
+        }
         hid.handle_report(&report_buffer, &mut display, &mut |leds| {
             if let Err(err) = requests::set_report(
                 &handle,
