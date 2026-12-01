@@ -146,6 +146,50 @@ fn marshal(p: &mut [u8], base: usize, ptrs: &[Ptr], fx: &mut Fixups) -> Result<(
     Ok(())
 }
 
+/// Live resource accounting, logged about once a second while clients are
+/// active (the SP3 freezes ~60 s into GPU sessions; this shows what grows).
+mod acct {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static IOCTLS: AtomicU64 = AtomicU64::new(0);
+    pub static CREATES: AtomicU64 = AtomicU64::new(0);
+    pub static CREATE_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static CLOSES: AtomicU64 = AtomicU64::new(0);
+    pub static MAPS: AtomicU64 = AtomicU64::new(0);
+    pub static UNMAPS: AtomicU64 = AtomicU64::new(0);
+    pub static MAP_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static UNMAP_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static MAX_IOCTL_US: AtomicU64 = AtomicU64::new(0);
+    pub static LAST_NR: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+
+    pub fn tick(clients: usize, exports: usize) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if now.saturating_sub(LAST_LOG.load(Relaxed)) < 1000 {
+            return;
+        }
+        LAST_LOG.store(now, Relaxed);
+        log::info!(
+            "i915d: gem stats: {} clients {} exports; {} ioctls (last nr {:#x}, max {} us); gem create {} ({} KiB) close {}; mmap {} ({} KiB) munmap {} ({} KiB); live map {} KiB",
+            clients,
+            exports,
+            IOCTLS.load(Relaxed),
+            LAST_NR.load(Relaxed),
+            MAX_IOCTL_US.swap(0, Relaxed),
+            CREATES.load(Relaxed),
+            CREATE_BYTES.load(Relaxed) / 1024,
+            CLOSES.load(Relaxed),
+            MAPS.load(Relaxed),
+            MAP_BYTES.load(Relaxed) / 1024,
+            UNMAPS.load(Relaxed),
+            UNMAP_BYTES.load(Relaxed) / 1024,
+            MAP_BYTES.load(Relaxed).saturating_sub(UNMAP_BYTES.load(Relaxed)) / 1024
+        );
+    }
+}
+
 struct Client {
     /// The client's i915 file, opened on its first ioctl that needs one:
     /// device probing (libdrm, Mesa's loader) opens the node many times
@@ -320,6 +364,7 @@ impl SchemeSync for RenderScheme {
             }
             return Err(Error::new(EINVAL));
         }
+        acct::tick(self.clients.len(), self.exports.len());
         let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
         let cmd = *metadata.first().ok_or(Error::new(EINVAL))? as u32;
         let nr = cmd & 0xff;
@@ -350,6 +395,24 @@ impl SchemeSync for RenderScheme {
             };
             file.ioctl_raw(cmd, payload.as_mut_ptr().cast()).map_err(|e| errno(-e))
         });
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let us = t0.elapsed().as_micros() as u64;
+            acct::IOCTLS.fetch_add(1, Relaxed);
+            acct::LAST_NR.store(nr as u64, Relaxed);
+            acct::MAX_IOCTL_US.fetch_max(us, Relaxed);
+            if r.is_ok() {
+                if nr == NR_GEM_CREATE {
+                    acct::CREATES.fetch_add(1, Relaxed);
+                    acct::CREATE_BYTES.fetch_add(rd_u64(payload, 0), Relaxed);
+                } else if nr == 0x09 {
+                    acct::CLOSES.fetch_add(1, Relaxed);
+                }
+            }
+            if us > 200_000 {
+                log::warn!("i915d: slow ioctl nr {nr:#x}: {us} us");
+            }
+        }
         let st = client.stats.entry(nr).or_default();
         st.0 += 1;
         st.1 += u32::from(r.is_err());
@@ -431,6 +494,8 @@ impl SchemeSync for RenderScheme {
         }
         let va = client.file()?.mmap(offset, size).map_err(|e| errno(-e))?;
         client.maps.insert(offset, va);
+        acct::MAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        acct::MAP_BYTES.fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(va as usize)
     }
 
@@ -443,6 +508,8 @@ impl SchemeSync for RenderScheme {
         }
         let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
         if let (Some(va), Some(file)) = (client.maps.remove(&offset), client.file.as_ref()) {
+            acct::UNMAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            acct::UNMAP_BYTES.fetch_add(_size as u64, std::sync::atomic::Ordering::Relaxed);
             file.munmap(va);
         }
         Ok(())
