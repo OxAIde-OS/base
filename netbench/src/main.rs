@@ -475,7 +475,13 @@ fn do_acceptloop(_port: u16, _max: u64, _mode: &str) -> std::io::Result<()> {
 #[cfg(target_os = "redox")]
 fn do_forkcow(rounds: u64, mib: usize, mode: &str) -> std::io::Result<()> {
     if mode == "lazy" {
-        return do_lazycow(rounds);
+        return do_lazycow(rounds, 0);
+    }
+    if mode == "lazysig" {
+        return do_lazycow(rounds, 1);
+    }
+    if mode == "lazysig0" {
+        return do_lazycow(rounds, 2);
     }
     extern "C" {
         fn fork() -> i32;
@@ -576,7 +582,40 @@ fn do_forkcow(rounds: u64, mib: usize, mode: &str) -> std::io::Result<()> {
 /// written (the others read-only touched or untouched = lazy/zero), fork, the child exits at once, the parent keeps
 /// writing the remaining pages and then checks every page (written ones must hold their pattern, never-written ones zero).
 #[cfg(target_os = "redox")]
-fn do_lazycow(rounds: u64) -> std::io::Result<()> {
+fn do_lazycow(rounds: u64, sigmode: u8) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CHLD: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn on_chld(_sig: i32) {
+        extern "C" {
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        }
+        let mut st = 0i32;
+        // like sshd's main_sigchld_handler: reap whatever is there
+        while unsafe { waitpid(-1, &mut st, 1 /* WNOHANG */) } > 0 {}
+        CHLD.fetch_add(1, Ordering::Relaxed);
+    }
+    #[repr(C)]
+    struct SigAction {
+        handler: Option<extern "C" fn(i32)>,
+        flags: i32,
+        restorer: usize,
+        mask: u64,
+    }
+    extern "C" {
+        fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+        fn usleep(us: u32) -> i32;
+    }
+    if sigmode != 0 {
+        let act = SigAction {
+            handler: Some(on_chld),
+            flags: if sigmode == 1 { 0x0800_0000 /* SA_RESTART (redox) */ } else { 0 },
+            restorer: 0,
+            mask: 0,
+        };
+        let rc = unsafe { sigaction(17, &act, std::ptr::null_mut()) };
+        println!("lazycow: SIGCHLD handler installed rc={rc} restart={}", sigmode == 1);
+    }
+    let mut sigbad = 0u64;
     extern "C" {
         fn fork() -> i32;
         fn _exit(code: i32) -> !;
@@ -609,6 +648,47 @@ fn do_lazycow(rounds: u64) -> std::io::Result<()> {
         if pid == 0 {
             unsafe { _exit(0) };
         }
+        if sigmode != 0 {
+            // pure-register work while SIGCHLD arrives asynchronously: any register/stack damage on signal
+            // delivery or return changes the result. Also interruptible syscalls.
+            let canary = [0x1122_3344_5566_7788u64 ^ round; 8];
+            let mut x = round.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let (mut a, mut b, mut c, mut d, mut e, mut f) = (1u64, 2u64, 3u64, 4u64, 5u64, 6u64);
+            for i in 0..20000u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                a = a.wrapping_add(x);
+                b ^= a.rotate_left(5);
+                c = c.wrapping_add(b ^ i);
+                d ^= c.rotate_left(11);
+                e = e.wrapping_add(d);
+                f ^= e.rotate_left(3);
+                if i % 5000 == 0 {
+                    unsafe { usleep(100) };
+                }
+            }
+            // recompute independently
+            let mut x2 = round.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let (mut a2, mut b2, mut c2, mut d2, mut e2, mut f2) = (1u64, 2u64, 3u64, 4u64, 5u64, 6u64);
+            for i in 0..20000u64 {
+                x2 ^= x2 << 13;
+                x2 ^= x2 >> 7;
+                x2 ^= x2 << 17;
+                a2 = a2.wrapping_add(x2);
+                b2 ^= a2.rotate_left(5);
+                c2 = c2.wrapping_add(b2 ^ i);
+                d2 ^= c2.rotate_left(11);
+                e2 = e2.wrapping_add(d2);
+                f2 ^= e2.rotate_left(3);
+            }
+            let ok = (a, b, c, d, e, f, x) == (a2, b2, c2, d2, e2, f2, x2)
+                && canary.iter().all(|&w| std::hint::black_box(w) == 0x1122_3344_5566_7788u64 ^ round);
+            if !ok {
+                sigbad += 1;
+                println!("lazycow: round {round}: REGISTER/STACK STATE DAMAGED around SIGCHLD");
+            }
+        }
         // parent, racing the child's exit: write the not-yet-written pages that are not 'never touched'
         let mut expect: [Option<u8>; 4] = [None; 4];
         for pg in 0..4 {
@@ -631,7 +711,7 @@ fn do_lazycow(rounds: u64) -> std::io::Result<()> {
         unsafe { waitpid(pid, &mut st, 0) };
         unsafe { munmap(p, 4 * PG) };
     }
-    println!("lazycow: {rounds} rounds, {bad} corrupted pages");
+    println!("lazycow: {rounds} rounds, {bad} corrupted pages, {sigbad} damaged register/stack states, {} SIGCHLD handled", CHLD.load(Ordering::Relaxed));
     Ok(())
 }
 
