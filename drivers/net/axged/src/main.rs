@@ -14,6 +14,13 @@
 //! * rx: blocking bulk-in reads, splits aggregated frames into a queue, then
 //!   wakes main through a pipe.
 //! * link: polls the PHY once a second and reprograms the MAC on changes.
+//! * watchdog: a bulk-out write that does not complete for TX_STALL_AFTER
+//!   (seen on the SP3 under heavy shared-bus load: one TX transfer never
+//!   completed, TX froze for good while RX kept working) takes the link
+//!   down for netstack (routes fail over to the other interface), abandons
+//!   the stuck tx thread, resets the endpoint, and restarts TX on a fresh
+//!   stateless transfer handle. The link comes back after a probe frame
+//!   goes out.
 
 use std::collections::VecDeque;
 use std::io::{PipeWriter, Read, Write};
@@ -59,18 +66,40 @@ const RX_MAX_FAILURES: u32 = 50;
 
 /// TX frames queued for the tx thread before new ones are dropped.
 const TX_QUEUE_MAX: usize = 64;
+/// A bulk-out write pending this long is considered lost.
+const TX_STALL_AFTER: Duration = Duration::from_secs(3);
+/// Give up after this many abandoned tx threads (each leaks a blocked thread).
+const TX_MAX_RECOVERIES: u32 = 10;
+
+static TX_STALLS: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds since start when the current bulk-out write began; 0 = idle.
+static TX_BUSY_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+/// Generation of the live tx thread; an abandoned thread exits when its
+/// stuck write finally returns.
+static TX_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // +1 so that 0 stays "idle"
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
 
 struct UsbEthernet {
     mac: [u8; 6],
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    /// Swapped by the watchdog when it restarts the tx thread.
+    tx: Arc<Mutex<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     out_max_packet: usize,
     rx_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    /// PHY link state (link thread)
     link_up: Arc<AtomicBool>,
+    /// TX path declared dead by the watchdog and not yet proven alive again
+    tx_stalled: Arc<AtomicBool>,
 }
 
 impl NetworkAdapter for UsbEthernet {
     fn link_up(&mut self) -> Option<bool> {
-        Some(self.link_up.load(Ordering::Relaxed))
+        // A dead TX path counts as link down so netstack fails over.
+        Some(self.link_up.load(Ordering::Relaxed) && !self.tx_stalled.load(Ordering::Relaxed))
     }
 
     fn mac_address(&mut self) -> [u8; 6] {
@@ -100,7 +129,7 @@ impl NetworkAdapter for UsbEthernet {
         }
         let mut frame = Vec::with_capacity(buf.len() + 8);
         framing::build_tx(buf, self.out_max_packet, &mut frame);
-        match self.tx.try_send(frame) {
+        match self.tx.lock().unwrap().try_send(frame) {
             Ok(()) => Ok(buf.len()),
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                 TX_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -112,20 +141,179 @@ impl NetworkAdapter for UsbEthernet {
     }
 }
 
-fn tx_thread(mut bulk_out: XhciEndpHandle, frames: std::sync::mpsc::Receiver<Vec<u8>>) {
+/// How a tx thread sends one frame.
+trait TxSink: Send {
+    fn send(&mut self, frame: &[u8]) -> std::result::Result<(), String>;
+    /// Called after a failed send.
+    fn recover(&mut self);
+}
+
+/// The first tx thread: the endpoint's ctl+data pair.
+struct CtlSink(XhciEndpHandle);
+
+impl TxSink for CtlSink {
+    fn send(&mut self, frame: &[u8]) -> std::result::Result<(), String> {
+        self.0.transfer_write(frame).map(|_| ()).map_err(|e| e.to_string())
+    }
+    fn recover(&mut self) {
+        if let Err(err) = self.0.reset(false) {
+            log::warn!("tx endpoint reset failed: {}", err);
+        }
+    }
+}
+
+/// Replacement tx threads: a stateless xfer file (several may exist per
+/// endpoint, so it works while the stuck thread still holds ctl/data).
+struct XferSink(std::fs::File);
+
+impl TxSink for XferSink {
+    fn send(&mut self, frame: &[u8]) -> std::result::Result<(), String> {
+        match self.0.write(frame) {
+            Ok(n) if n == frame.len() => Ok(()),
+            Ok(n) => Err(format!("short write {} of {}", n, frame.len())),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+    fn recover(&mut self) {}
+}
+
+fn tx_thread(
+    mut sink: impl TxSink,
+    frames: std::sync::mpsc::Receiver<Vec<u8>>,
+    generation: u64,
+    alive: Arc<AtomicBool>,
+) {
     for frame in frames {
-        match bulk_out.transfer_write(&frame) {
-            Ok(_) => {
+        if TX_GEN.load(Ordering::Acquire) != generation {
+            return; // abandoned by the watchdog
+        }
+        TX_BUSY_SINCE_MS.store(now_ms(), Ordering::Release);
+        let res = sink.send(&frame);
+        if TX_GEN.load(Ordering::Acquire) != generation {
+            return; // the write returned after we were replaced
+        }
+        TX_BUSY_SINCE_MS.store(0, Ordering::Release);
+        match res {
+            Ok(()) => {
                 TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                // a completed write proves the path works
+                alive.store(true, Ordering::Release);
             }
             Err(err) => {
                 TX_ERRORS.fetch_add(1, Ordering::Relaxed);
                 log::warn!("tx failed: {}", err);
-                if let Err(err) = bulk_out.reset(false) {
-                    log::warn!("tx endpoint reset failed: {}", err);
-                }
+                sink.recover();
             }
         }
+    }
+}
+
+/// Minimal broadcast frame (local experimental ethertype 0x88b5) used to
+/// find out whether a restarted TX path completes transfers.
+fn probe_frame(mac: [u8; 6], out_max_packet: usize) -> Vec<u8> {
+    let mut eth = Vec::with_capacity(60);
+    eth.extend_from_slice(&[0xff; 6]);
+    eth.extend_from_slice(&mac);
+    eth.extend_from_slice(&[0x88, 0xb5]);
+    eth.resize(60, 0);
+    let mut frame = Vec::new();
+    framing::build_tx(&eth, out_max_packet, &mut frame);
+    frame
+}
+
+/// Watches the tx thread. See the module docs.
+fn tx_watchdog(
+    scheme: String,
+    port: PortId,
+    bulk_out: u8,
+    mac: [u8; 6],
+    out_max_packet: usize,
+    tx: Arc<Mutex<std::sync::mpsc::SyncSender<Vec<u8>>>>,
+    tx_stalled: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+) {
+    let mut recoveries = 0u32;
+    loop {
+        thread::sleep(Duration::from_millis(500));
+        let since = TX_BUSY_SINCE_MS.load(Ordering::Acquire);
+        if since == 0 {
+            continue;
+        }
+        let pending = Duration::from_millis(now_ms().saturating_sub(since));
+        if pending < TX_STALL_AFTER {
+            continue;
+        }
+        TX_STALLS.fetch_add(1, Ordering::Relaxed);
+        tx_stalled.store(true, Ordering::Release);
+        log::error!(
+            "tx write pending for {:?}: bulk-out stalled (tx calls {} frames {} dropped {}); \
+             taking the link down and restarting TX (recovery {}/{})",
+            pending,
+            TX_CALLS.load(Ordering::Relaxed),
+            TX_FRAMES.load(Ordering::Relaxed),
+            TX_DROPPED.load(Ordering::Relaxed),
+            recoveries + 1,
+            TX_MAX_RECOVERIES
+        );
+        if recoveries >= TX_MAX_RECOVERIES {
+            log::error!("tx keeps stalling: leaving the link down");
+            // Stay down; nothing more to try.
+            loop {
+                thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        recoveries += 1;
+
+        let handle = match XhciClientHandle::new(scheme.clone(), port) {
+            Ok(h) => h,
+            Err(err) => {
+                log::error!("tx recovery: cannot reopen port: {}", err);
+                thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+        // Reset the endpoint (best effort): drops the lost transfer from the
+        // ring and clears a halt.
+        match handle.open_endpoint(bulk_out) {
+            Ok(mut ep) => {
+                if let Err(err) = ep.reset(false) {
+                    log::warn!("tx recovery: endpoint reset failed: {}", err);
+                }
+            }
+            Err(err) => log::warn!("tx recovery: cannot open the endpoint control: {}", err),
+        }
+        let file = match handle.open_endpoint_xfer(bulk_out) {
+            Ok(f) => f,
+            Err(err) => {
+                log::error!("tx recovery: cannot open an xfer handle: {}", err);
+                thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+
+        // Replace the tx thread: new generation, new queue.
+        let generation = TX_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        TX_BUSY_SINCE_MS.store(0, Ordering::Release);
+        alive.store(false, Ordering::Release);
+        let (new_tx, new_rx) = std::sync::mpsc::sync_channel(TX_QUEUE_MAX);
+        let alive2 = alive.clone();
+        thread::Builder::new()
+            .name(format!("axged-tx{generation}"))
+            .spawn(move || tx_thread(XferSink(file), new_rx, generation, alive2))
+            .expect("axged: failed to spawn tx thread");
+        let probe = probe_frame(mac, out_max_packet);
+        let _ = new_tx.try_send(probe);
+        *tx.lock().unwrap() = new_tx; // the old sender drops: the old thread ends
+        // Wait for the probe to complete.
+        let started = std::time::Instant::now();
+        while !alive.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if alive.load(Ordering::Acquire) {
+            log::warn!("tx recovered after {:?}; link restored", started.elapsed());
+            tx_stalled.store(false, Ordering::Release);
+        }
+        // else: the next loop iteration sees the new write pending too
     }
 }
 
@@ -257,7 +445,7 @@ fn link_thread(dev: Axge, link_up: Arc<AtomicBool>, initial: Option<device::Link
         ticks += 1;
         if ticks % 30 == 0 {
             log::info!(
-                "stats: rx xfers {} bytes {} frames {} malformed {} delivered {}; tx calls {} dropped {} frames {} errors {}; main events {} (rx pipe {}) link {}",
+                "stats: rx xfers {} bytes {} frames {} malformed {} delivered {}; tx calls {} dropped {} frames {} errors {} stalls {}; main events {} (rx pipe {}) link {}",
                 RX_XFERS.load(Ordering::Relaxed),
                 RX_BYTES.load(Ordering::Relaxed),
                 RX_FRAMES.load(Ordering::Relaxed),
@@ -267,6 +455,7 @@ fn link_thread(dev: Axge, link_up: Arc<AtomicBool>, initial: Option<device::Link
                 TX_DROPPED.load(Ordering::Relaxed),
                 TX_FRAMES.load(Ordering::Relaxed),
                 TX_ERRORS.load(Ordering::Relaxed),
+                TX_STALLS.load(Ordering::Relaxed),
                 MAIN_EVENTS.load(Ordering::Relaxed),
                 MAIN_EVENTS_RX.load(Ordering::Relaxed),
                 link_up.load(Ordering::Relaxed),
@@ -425,10 +614,27 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     }
 
     let (tx, tx_frames) = std::sync::mpsc::sync_channel(TX_QUEUE_MAX);
-    thread::Builder::new()
-        .name("axged-tx".into())
-        .spawn(move || tx_thread(bulk_out, tx_frames))
-        .expect("axged: failed to spawn tx thread");
+    let tx = Arc::new(Mutex::new(tx));
+    let tx_alive = Arc::new(AtomicBool::new(true));
+    let tx_stalled = Arc::new(AtomicBool::new(false));
+    {
+        let alive = tx_alive.clone();
+        thread::Builder::new()
+            .name("axged-tx".into())
+            .spawn(move || tx_thread(CtlSink(bulk_out), tx_frames, 0, alive))
+            .expect("axged: failed to spawn tx thread");
+    }
+    {
+        let (scheme, tx, stalled, alive) =
+            (scheme.clone(), tx.clone(), tx_stalled.clone(), tx_alive.clone());
+        let (bulk_out, out_max_packet) = (eps.bulk_out, eps.out_max_packet);
+        thread::Builder::new()
+            .name("axged-txwd".into())
+            .spawn(move || {
+                tx_watchdog(scheme, port, bulk_out, mac, out_max_packet, tx, stalled, alive)
+            })
+            .expect("axged: failed to spawn tx watchdog");
+    }
 
     let adapter = UsbEthernet {
         mac,
@@ -436,6 +642,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         out_max_packet: eps.out_max_packet,
         rx_queue,
         link_up,
+        tx_stalled,
     };
     let mut scheme = NetworkScheme::new(move || adapter, daemon, format!("network.{name}"));
 
