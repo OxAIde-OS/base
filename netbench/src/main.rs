@@ -721,6 +721,87 @@ fn do_forkcow(_rounds: u64, _mib: usize, _mode: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "redox")]
+fn do_scmfd(mode: &str) -> std::io::Result<()> {
+    // Reproducer for udsd recvfd accounting: send 1 fd with SCM_RIGHTS, then shut down; the receiver offers
+    // cmsg space for 4 fds. Expect exactly 1 valid fd with cmsg_len == CMSG_LEN(4), then a second recvmsg of 0 bytes, no fds.
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    #[repr(C)]
+    struct Iov { base: *mut u8, len: usize }
+    #[repr(C)]
+    struct Msghdr { name: *mut u8, namelen: u32, iov: *mut Iov, iovlen: usize, control: *mut u8, controllen: usize, flags: i32 }
+    extern "C" {
+        fn sendmsg(fd: i32, m: *const Msghdr, flags: i32) -> isize;
+        fn recvmsg(fd: i32, m: *mut Msghdr, flags: i32) -> isize;
+        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+        fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    }
+    let nsend: usize = if mode == "two" { 2 } else { 1 };
+    let path = "/tmp/scmfd.sock";
+    let _ = std::fs::remove_file(path);
+    let data = "/tmp/scmfd.dat";
+    std::fs::write(data, b"hello-scmfd")?;
+    let l = UnixListener::bind(path)?;
+    eprintln!("scmfd: bound");
+    let th = std::thread::spawn(move || UnixStream::connect(path));
+    let (s, _) = l.accept()?;
+    eprintln!("scmfd: accepted");
+    let c = th.join().unwrap()?;
+    eprintln!("scmfd: connected");
+    let files: Vec<std::fs::File> = (0..nsend).map(|_| std::fs::File::open(data)).collect::<Result<_, _>>()?;
+    // sender: one message, nsend fds
+    let mut cbuf = [0u64; 16];
+    let cb = cbuf.as_mut_ptr() as *mut u8;
+    unsafe {
+        *(cb as *mut usize) = 16 + 4 * nsend;
+        *(cb.add(8) as *mut i32) = 1; // SOL_SOCKET
+        *(cb.add(12) as *mut i32) = 1; // SCM_RIGHTS
+        for (i, f) in files.iter().enumerate() {
+            *(cb.add(16 + 4 * i) as *mut i32) = f.as_raw_fd();
+        }
+    }
+    let mut b = [b'x'];
+    let mut iov = Iov { base: b.as_mut_ptr(), len: 1 };
+    let m = Msghdr { name: std::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, control: cb, controllen: (16 + 4 * nsend + 7) & !7, flags: 0 };
+    eprintln!("scmfd: sending");
+    let r = unsafe { sendmsg(c.as_raw_fd(), &m, 0) };
+    println!("scmfd: sendmsg -> {r} ({nsend} fds)");
+    drop(files);
+    drop(c);
+    let mut bad = 0;
+    for pass in 1..=2 {
+        let mut rb = [0u8; 8];
+        let mut riov = Iov { base: rb.as_mut_ptr(), len: 8 };
+        let mut rc = [0u64; 16];
+        let rm0 = Msghdr { name: std::ptr::null_mut(), namelen: 0, iov: &mut riov, iovlen: 1, control: rc.as_mut_ptr() as *mut u8, controllen: 16 + 4 * 4 + 4, flags: 0 };
+        let mut rm = rm0;
+        let n = unsafe { recvmsg(s.as_raw_fd(), &mut rm, 0) };
+        let cl = rm.controllen;
+        let (clen, lvl, ty) = unsafe { (rc[0] as usize, *((rc.as_ptr() as *const u8).add(8) as *const i32), *((rc.as_ptr() as *const u8).add(12) as *const i32)) };
+        let nfds = if cl >= 16 { (clen - 16) / 4 } else { 0 };
+        println!("scmfd: pass {pass}: recvmsg -> {n} controllen={cl} cmsg_len={clen} level={lvl} type={ty} nfds={nfds}");
+        let mut good = 0;
+        for i in 0..nfds {
+            let fd = unsafe { *((rc.as_ptr() as *const u8).add(16 + 4 * i) as *const i32) };
+            let valid = fd >= 0 && unsafe { fcntl(fd, 1, 0) } >= 0;
+            let mut buf = [0u8; 16];
+            let got = if valid { unsafe { read(fd, buf.as_mut_ptr(), 16) } } else { -1 };
+            let ok = valid && &buf[..got.max(0) as usize] == b"hello-scmfd";
+            println!("scmfd:   fd[{i}]={fd} valid={valid} read={got} ok={ok}");
+            if ok { good += 1 }
+            if valid { drop(unsafe { OwnedFd::from_raw_fd(fd) }); }
+        }
+        let expect_fds = if pass == 1 { nsend } else { 0 };
+        if good != expect_fds || nfds != expect_fds || (pass == 2 && n != 0) { bad += 1; println!("scmfd:   pass {pass} BAD (expected {expect_fds} valid fds)"); }
+    }
+    let _ = std::fs::remove_file(path);
+    println!("RESULT test=scmfd {}", if bad == 0 { "PASS" } else { "FAIL" });
+    Ok(())
+}
+#[cfg(not(target_os = "redox"))]
+fn do_scmfd(_mode: &str) -> std::io::Result<()> { eprintln!("netbench: scmfd is Redox-only"); Ok(()) }
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Opts { chunk: 64 * 1024, verbose: false };
@@ -784,6 +865,7 @@ fn main() {
             do_acceptloop(port, max, mode)
         }
         "noop" => Ok(()),
+        "scmfd" => do_scmfd(rest.first().map(|s| s.as_str()).unwrap_or("one")),
         "forkcow" => {
             let (r, m, mode) = match rest {
                 [] => (200, 8, "write"),

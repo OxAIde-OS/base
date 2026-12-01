@@ -411,6 +411,8 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
     }
 
     fn on_sendfd(&mut self, sendfd_request: &SendFdRequest) -> Result<usize> {
+        // Validate the socket before taking ownership of the caller's fds.
+        let socket = self.get_socket(sendfd_request.id())?;
         let mut new_fds = Vec::new();
         new_fds.resize(sendfd_request.num_fds(), usize::MAX);
         if let Err(e) =
@@ -420,7 +422,13 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
             return Err(e);
         }
 
-        S::sendfd_inner(self, self.get_socket(sendfd_request.id())?, &new_fds)?;
+        if let Err(e) = S::sendfd_inner(self, socket, &new_fds) {
+            // The fds were not queued on the peer: close them, or they leak inside udsd.
+            for &fd in &new_fds {
+                let _ = libredox::call::close(fd);
+            }
+            return Err(e);
+        }
 
         Ok(new_fds.len())
     }
@@ -432,14 +440,18 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
 
         match S::recvfd_inner(self.get_socket(recvfd_request.id())?, recvfd_request) {
             Ok(fds) => {
-                if let Err(e) = recvfd_request.move_fd(self.socket, FmoveFdFlags::empty(), &fds) {
-                    eprintln!("recvfd_inner: move_fd failed with error: {:?}", e);
-                    return Err(Error::new(EPROTO));
+                // The peer may have shut down with fewer fds queued than requested (or none at EOF):
+                // report only what was actually moved, never the requested count.
+                if !fds.is_empty() {
+                    if let Err(e) =
+                        recvfd_request.move_fd(self.socket, FmoveFdFlags::empty(), &fds)
+                    {
+                        eprintln!("recvfd_inner: move_fd failed with error: {:?}", e);
+                        return Err(Error::new(EPROTO));
+                    }
                 }
 
-                Ok(OpenResult::OtherSchemeMultiple {
-                    num_fds: recvfd_request.num_fds(),
-                })
+                Ok(OpenResult::OtherSchemeMultiple { num_fds: fds.len() })
             }
             Err(err) => err,
         }
