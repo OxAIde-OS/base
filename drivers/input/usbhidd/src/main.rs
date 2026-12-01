@@ -117,6 +117,12 @@ fn main() -> Result<()> {
         report_len,
         hid.handler.descriptor.input_reports().len()
     );
+    let dev_info = format!(
+        "{:?} bInterval {} maxpkt {}",
+        desc.product_str.as_deref().unwrap_or(""),
+        endp_int_in_opt.as_ref().map_or(0, |(_, d)| d.interval),
+        endp_int_in_opt.as_ref().map_or(0, |(_, d)| { d.max_packet_size })
+    );
     let mut stat_since = time::Instant::now();
     let (mut stat_n, mut stat_read, mut stat_max) = (0u32, time::Duration::ZERO, time::Duration::ZERO);
     loop {
@@ -139,8 +145,9 @@ fn main() -> Result<()> {
             stat_max = stat_max.max(spent);
             if stat_since.elapsed() >= time::Duration::from_secs(5) {
                 log::info!(
-                    "{}: {:.1} reports/s, avg {:.2} ms per read (incl. 1 ms pacing), max {:.1} ms",
+                    "{} [{}]: {:.1} reports/s, avg {:.2} ms per read (incl. 1 ms pacing), max {:.1} ms",
                     name,
+                    dev_info,
                     f64::from(stat_n) / stat_since.elapsed().as_secs_f64(),
                     stat_read.as_secs_f64() * 1e3 / f64::from(stat_n.max(1)),
                     stat_max.as_secs_f64() * 1e3
