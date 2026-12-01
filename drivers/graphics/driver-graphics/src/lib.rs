@@ -399,23 +399,25 @@ impl<T: GraphicsAdapter> GraphicsSchemeData<T> {
             let crtc_id = self.objects.crtc_ids()[crtc_idx];
             let crtc = self.objects.get_crtc(crtc_id).unwrap();
 
-            self.adapter
-                .set_crtc(
-                    &self.objects,
-                    crtc,
-                    crtc_state.clone(),
-                    connectors_by_crtc.entry(crtc_id).or_default(),
-                )
-                .unwrap();
+            // A failing restore (e.g. the new VT has no valid fb yet) must not
+            // kill the driver: i915d aborted here on the SP3 and took the GPU down.
+            if let Err(err) = self.adapter.set_crtc(
+                &self.objects,
+                crtc,
+                crtc_state.clone(),
+                connectors_by_crtc.entry(crtc_id).or_default(),
+            ) {
+                log::warn!("activate {vt}: set_crtc {crtc_id:?} failed: {err}");
+            }
         }
 
         for (plane_idx, plane_state) in vt_state.plane_state.iter().enumerate() {
             let plane_id = self.objects.plane_ids()[plane_idx];
             let plane = self.objects.get_plane(plane_id).unwrap();
 
-            self.adapter
-                .set_plane(&self.objects, plane, plane_state.clone(), None)
-                .unwrap();
+            if let Err(err) = self.adapter.set_plane(&self.objects, plane, plane_state.clone(), None) {
+                log::warn!("activate {vt}: set_plane {plane_id:?} failed: {err}");
+            }
         }
     }
 }
