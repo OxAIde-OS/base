@@ -372,7 +372,7 @@ impl GraphicsAdapter for DrmAdapter {
                 (),
                 Some((Plane { crtc_drm_id: c, cursor: true }, ())),
             );
-            log::info!("i915d: KMS crtc {} = DRM CRTC {c}", id.0);
+            log::info!("i915d: KMS crtc {id:?} = DRM CRTC {c}");
             kms_crtcs.push(id);
         }
         for &c in &conns {
