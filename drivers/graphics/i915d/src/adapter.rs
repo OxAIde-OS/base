@@ -293,6 +293,15 @@ impl DrmAdapter {
             // something to replace it with, instead of going dark.
             return Ok(());
         }
+        let is_flip = self.hw.get(&crtc).is_some_and(|h| h.mode == next.mode && h.connectors == next.connectors);
+        if !is_flip {
+            log::info!(
+                "i915d: SETCRTC CRTC {crtc}: fb {}, mode {:?}, connectors {:?}",
+                next.fb_id,
+                mode.as_ref().map(|m| (m.hdisplay, m.vdisplay, m.vrefresh)),
+                next.connectors
+            );
+        }
         let mut sc: drm_mode_crtc = unsafe { std::mem::zeroed() };
         sc.crtc_id = crtc;
         if let Some(m) = mode {
@@ -302,7 +311,10 @@ impl DrmAdapter {
             sc.mode = m;
             sc.mode_valid = 1;
         }
-        self.drm.ioctl(nr::MODE_SETCRTC, &mut sc).map_err(err)?;
+        if let Err(e) = self.drm.ioctl(nr::MODE_SETCRTC, &mut sc) {
+            log::warn!("i915d: SETCRTC on CRTC {crtc} failed: {e}");
+            return Err(err(e));
+        }
         // A page flip (same mode and connectors, another framebuffer) is the
         // per-frame case under GPU compositing: debug only.
         let flip = self.hw.get(&crtc).is_some_and(|h| h.mode == next.mode && h.connectors == next.connectors);
@@ -521,6 +533,14 @@ impl GraphicsAdapter for DrmAdapter {
             .filter_map(|&id| objects.get_connector(id).ok())
             .map(|c| c.lock().unwrap().driver_data.drm_id)
             .collect();
+        if self.hw.get(&crtc.driver_data.drm_id).is_none() {
+            log::info!(
+                "i915d: set_crtc CRTC {}: mode {:?} connectors {:?} (not programmed yet)",
+                crtc.driver_data.drm_id,
+                state.mode.as_ref().map(|m| (m.hdisplay, m.vdisplay)),
+                connectors
+            );
+        }
         self.want.insert(crtc.driver_data.drm_id, CrtcWant { mode: state.mode, connectors });
         let fb_id = self.hw.get(&crtc.driver_data.drm_id).map_or(0, |hw| hw.fb_id);
         if state.mode.is_none() || fb_id != 0 {
