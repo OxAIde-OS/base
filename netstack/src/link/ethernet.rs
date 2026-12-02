@@ -122,11 +122,17 @@ impl EthernetLink {
                     continue;
                 }
                 self.rx_pos = start + len;
+                crate::prof::add(crate::prof::S::XRxFrames, 1);
                 let n = len.min(buf.len());
                 buf[..n].copy_from_slice(&self.rx_batch[start..start + n]);
                 return Ok(());
             }
-            let n = self.network_file.read(&mut self.rx_batch)?;
+            let n = {
+                let _p = crate::prof::span(crate::prof::S::ReadSys);
+                self.network_file.read(&mut self.rx_batch)?
+            };
+            crate::prof::add(crate::prof::S::XRxBatches, 1);
+            crate::prof::add(crate::prof::S::XRxBytes, n as u64);
             self.rx_len = n;
             self.rx_pos = 0;
             if n == 0 {
@@ -158,6 +164,7 @@ impl EthernetLink {
 
         crate::lat::frame("n_tx", &self.output_buffer);
         if self.batch {
+            crate::prof::add(crate::prof::S::XTxFrames, 1);
             self.tx_batch.extend_from_slice(&(self.output_buffer.len() as u16).to_le_bytes());
             self.tx_batch.extend_from_slice(&self.output_buffer);
             if self.tx_batch.len() >= Self::BATCH_BUF - 4096 {
@@ -178,6 +185,9 @@ impl EthernetLink {
             return;
         }
         let batch = std::mem::take(&mut self.tx_batch);
+        crate::prof::add(crate::prof::S::XTxBatches, 1);
+        crate::prof::add(crate::prof::S::XTxBytes, batch.len() as u64);
+        let _p = crate::prof::span(crate::prof::S::WriteSys);
         match self.network_file.write_all(&batch) {
             Ok(()) => self.errors = 0,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}

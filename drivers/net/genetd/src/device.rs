@@ -573,6 +573,7 @@ impl Genet {
     }
 
     fn rx_drain(&mut self) {
+        let _p = driver_network::prof::span(driver_network::prof::S::DrvRxDrain);
         let prod = self.rd(rx_dma_prod_index(Q)) & DMA_PROD_CONS_MASK;
         let total = prod.wrapping_sub(self.rx_cons) & DMA_PROD_CONS_MASK;
         if total == 0 {

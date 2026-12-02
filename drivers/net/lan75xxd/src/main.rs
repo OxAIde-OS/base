@@ -154,7 +154,10 @@ fn tx_thread(mut bulk_out: XhciEndpHandle, out_max_packet: usize, tx: Arc<TxQueu
             // xhcid does not send; the chip delimits frames by TX_CMD_A anyway.
             log::debug!("tx of {} bytes is a multiple of the max packet", transfer.len());
         }
-        match bulk_out.transfer_write(&transfer) {
+        let _pu = driver_network::prof::span(driver_network::prof::S::DrvUsbTx);
+        let res = bulk_out.transfer_write(&transfer);
+        drop(_pu);
+        match res {
             Ok(_) => {
                 if transfer.len() > 8 {
                     driver_network::lat::frame("d_txd", &transfer[8..]);
@@ -281,6 +284,7 @@ fn rx_deliver(
     wake: &mut PipeWriter,
     wake_pending: &AtomicBool,
 ) {
+    let _p = driver_network::prof::span(driver_network::prof::S::DrvRxDeliver);
     let len = data.len();
     let mut new_frames = 0;
     {

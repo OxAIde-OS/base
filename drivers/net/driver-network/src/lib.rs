@@ -15,6 +15,8 @@ use syscall::{
 // Opt-in ICMP latency trace, shared with netstack (see netstack/src/lat.rs).
 #[path = "../../../../netstack/src/lat.rs"]
 pub mod lat;
+#[path = "../../../../netstack/src/prof.rs"]
+pub mod prof;
 
 pub trait NetworkAdapter {
     /// Link (carrier) state: Some(true) up, Some(false) down, None if the driver can't tell.
@@ -138,6 +140,7 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
     // to call when an irq is received to indicate that blocked requests can
     // be processed.
     pub fn tick(&mut self) -> io::Result<()> {
+        let _p = prof::span(prof::S::DrvTick);
         self.handler
             .read_and_process_requests(&mut self.scheme)
             .expect("driver-network: failed to read from socket");
@@ -264,12 +267,14 @@ impl<T: NetworkAdapter> ResourceSync for Batch<T> {
         _offset: u64,
         fcntl_flags: u32,
     ) -> Result<usize> {
+        let _p = prof::span(prof::S::DrvRead);
         let mut pos = 0;
         while buf.len() - pos >= 2 + BATCH_MAX_FRAME {
             let (head, rest) = buf[pos..].split_at_mut(2);
             match scheme_data.adapter.read_packet(&mut rest[..BATCH_MAX_FRAME])? {
                 Some(count) => {
                     lat::frame("d_rd", &rest[..count]);
+                    prof::add(prof::S::XRxFrames, 1);
                     head.copy_from_slice(&(count as u16).to_le_bytes());
                     pos += 2 + count;
                 }
@@ -292,6 +297,7 @@ impl<T: NetworkAdapter> ResourceSync for Batch<T> {
         _offset: u64,
         _fcntl_flags: u32,
     ) -> Result<usize> {
+        let _p = prof::span(prof::S::DrvWrite);
         let mut pos = 0;
         while pos + 2 <= buf.len() {
             let len = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
@@ -299,6 +305,7 @@ impl<T: NetworkAdapter> ResourceSync for Batch<T> {
                 return Err(Error::new(EINVAL));
             };
             lat::frame("d_wr", frame);
+            prof::add(prof::S::XTxFrames, 1);
             scheme_data.adapter.write_packet(frame)?;
             lat::frame("d_sub", frame);
             pos += 2 + len;

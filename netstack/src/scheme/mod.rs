@@ -198,7 +198,10 @@ impl Smolnetd {
     }
 
     pub fn on_tcp_scheme_event(&mut self) -> Result<()> {
-        self.tcp_scheme.on_scheme_event()?;
+        {
+            let _p = crate::prof::span(crate::prof::S::App);
+            self.tcp_scheme.on_scheme_event()?;
+        }
         let _ = self.poll()?;
         Ok(())
     }
@@ -270,12 +273,21 @@ impl Smolnetd {
                 }
                 iter_limit -= 1;
 
-                self.router_device.get_mut().poll(timestamp);
+                {
+                    let _p = crate::prof::span(crate::prof::S::RouterRx);
+                    self.router_device.get_mut().poll(timestamp);
+                }
 
                 // TODO: Check what if the bool returned by poll can be useful
-                iface.poll(timestamp, &mut self.router_device, &mut socket_set);
+                {
+                    let _p = crate::prof::span(crate::prof::S::Smoltcp);
+                    iface.poll(timestamp, &mut self.router_device, &mut socket_set);
+                }
 
-                self.router_device.get_mut().dispatch(timestamp);
+                {
+                    let _p = crate::prof::span(crate::prof::S::Dispatch);
+                    self.router_device.get_mut().dispatch(timestamp);
+                }
 
                 if !self.router_device.get_ref().can_recv() {
                     match iface.poll_delay(timestamp, &socket_set) {
@@ -287,13 +299,19 @@ impl Smolnetd {
             }
         };
 
-        self.notify_sockets()?;
+        {
+            let _p = crate::prof::span(crate::prof::S::Notify);
+            self.notify_sockets()?;
+        }
 
         let timeout = ::std::cmp::min(
             ::std::cmp::max(Smolnetd::MIN_CHECK_TIMEOUT, timeout),
             Smolnetd::MAX_CHECK_TIMEOUT,
         );
-        self.arm_timer(timeout)?;
+        {
+            let _p = crate::prof::span(crate::prof::S::Arm);
+            self.arm_timer(timeout)?;
+        }
         Ok(timeout)
     }
 
