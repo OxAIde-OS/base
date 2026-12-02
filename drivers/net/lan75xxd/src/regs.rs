@@ -84,7 +84,7 @@ pub const PHY_ADDR: u32 = 1;
 
 pub const ADDR_FILTX_VALID: u32 = 0x8000_0000;
 
-pub const DEFAULT_BULKIN_DELAY: u32 = 0x0000_2000;
+pub const DEFAULT_BULKIN_DELAY: u32 = 0x0000_0100; // was 0x2000 (~137 us hold-back); u96 fetch +4%, no ping change
 /// Burst cap in 512-byte units: high speed / other
 pub const BURST_MIN_BUFSZ: u32 = 37;
 pub const BURST_MAX_BUFSZ: u32 = 129;
