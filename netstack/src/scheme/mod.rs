@@ -64,8 +64,9 @@ pub struct Smolnetd {
     time_file: File,
 
     socket_set: Rc<RefCell<SocketSet>>,
-    timer: ::std::time::Instant,
     last_sweep: ::std::time::Instant,
+    /// Absolute CLOCK_MONOTONIC ms of the earliest timer event registered with the time scheme (i64::MAX: none).
+    next_wake_ms: i64,
 
     ip_scheme: IpScheme,
     udp_scheme: UdpScheme,
@@ -134,8 +135,8 @@ impl Smolnetd {
             iface: Rc::clone(&iface),
             router_device: network_device,
             socket_set: Rc::clone(&socket_set),
-            timer: ::std::time::Instant::now(),
             last_sweep: ::std::time::Instant::now(),
+            next_wake_ms: i64::MAX,
             time_file: unsafe { File::from_raw_fd(time_file.into_raw() as RawFd) },
             ip_scheme: IpScheme::new(
                 "ip",
@@ -217,8 +218,7 @@ impl Smolnetd {
             self.last_sweep = ::std::time::Instant::now();
             self.router_device.get_mut().sweep = true;
         }
-        let timeout = self.poll()?;
-        self.schedule_time_event(timeout)?;
+        self.poll()?;
         Ok(())
     }
 
@@ -227,7 +227,11 @@ impl Smolnetd {
         Ok(())
     }
 
-    fn schedule_time_event(&mut self, timeout: Duration) -> Result<()> {
+    /// Make sure a time event fires within `timeout`. Every poll calls this, whatever event caused it: smoltcp's
+    /// timers (delayed ACK, retransmit, zero-window probe) are armed by packet and scheme events, and the one-shot
+    /// time scheme timer used to be re-armed only from the time event itself, so a deadline created by another event
+    /// waited for the previously registered wake-up (up to MAX_CHECK_TIMEOUT).
+    fn arm_timer(&mut self, timeout: Duration) -> Result<()> {
         let mut time = TimeSpec::default();
         if self.time_file.read(&mut time)? < size_of::<TimeSpec>() {
             return Err(Error::from_syscall_error(
@@ -235,13 +239,18 @@ impl Smolnetd {
                 "Can't read current time",
             ));
         }
-        let mut time_ms = time.tv_sec * 1000i64 + i64::from(time.tv_nsec) / 1_000_000i64;
-        time_ms += timeout.total_millis() as i64;
-        time.tv_sec = time_ms / 1000;
-        time.tv_nsec = ((time_ms % 1000) * 1_000_000) as i32;
+        let now_ms = time.tv_sec * 1000i64 + i64::from(time.tv_nsec) / 1_000_000i64;
+        let target_ms = now_ms + (timeout.total_millis() as i64).max(1);
+        // Already registered and still in the future, and not later than needed: nothing to do.
+        if self.next_wake_ms > now_ms && self.next_wake_ms <= target_ms {
+            return Ok(());
+        }
+        time.tv_sec = target_ms / 1000;
+        time.tv_nsec = ((target_ms % 1000) * 1_000_000) as i32;
         self.time_file
             .write_all(&time)
             .map_err(|e| Error::from_io_error(e, "Failed to write to time file"))?;
+        self.next_wake_ms = target_ms;
         Ok(())
     }
 
@@ -252,7 +261,10 @@ impl Smolnetd {
             let mut socket_set = self.socket_set.borrow_mut();
 
             loop {
-                let timestamp = Instant::from(self.timer);
+                // NOT Instant::from(self.timer): smoltcp 0.14 converts a std Instant as "time since an arbitrary reference",
+                // so the creation-time Instant gave a constant timestamp and no smoltcp timer (delayed ACK, retransmit,
+                // zero-window probe, keep-alive) ever expired.
+                let timestamp = Instant::from(::std::time::Instant::now());
                 if iter_limit == 0 {
                     break MIN_DURATION;
                 }
@@ -277,10 +289,12 @@ impl Smolnetd {
 
         self.notify_sockets()?;
 
-        Ok(::std::cmp::min(
+        let timeout = ::std::cmp::min(
             ::std::cmp::max(Smolnetd::MIN_CHECK_TIMEOUT, timeout),
             Smolnetd::MAX_CHECK_TIMEOUT,
-        ))
+        );
+        self.arm_timer(timeout)?;
+        Ok(timeout)
     }
 
     fn notify_sockets(&mut self) -> Result<()> {

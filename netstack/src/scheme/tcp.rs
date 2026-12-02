@@ -93,8 +93,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         let tx_packets = vec![0; tcp_buf_size()];
         let rx_buffer = TcpSocketBuffer::new(rx_packets);
         let tx_buffer = TcpSocketBuffer::new(tx_packets);
-        let mut socket = TcpSocket::new(rx_buffer, tx_buffer);
-        large_buf_tuning(&mut socket);
+        let socket = TcpSocket::new(rx_buffer, tx_buffer);
 
         // TODO: claim port with ethernet ip address
         if local_endpoint.port == 0 {
@@ -243,8 +242,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
                     let tx_packets = vec![0; tcp_buf_size()];
                     let rx_buffer = TcpSocketBuffer::new(rx_packets);
                     let tx_buffer = TcpSocketBuffer::new(tx_packets);
-                    let mut socket = TcpSocket::new(rx_buffer, tx_buffer);
-        large_buf_tuning(&mut socket);
+                    let socket = TcpSocket::new(rx_buffer, tx_buffer);
                     let new_socket_handle = socket_set.add(socket);
                     {
                         let tcp_socket = socket_set.get_mut::<TcpSocket>(new_socket_handle);
@@ -468,13 +466,4 @@ pub(crate) fn tcp_buf_size() -> usize {
             _ => 0xffff,
         }
     })
-}
-
-/// With a >64 KiB receive buffer (window scaling on) smoltcp's delayed-ACK timer never produced the ACK of the first
-/// segment in our poll loop, and the connection stalled for good (netbench loop 2M with 1 MiB buffers; board->PC
-/// fetch hung on the u96). ACK immediately for those sockets; the default 64 KiB sockets are unchanged.
-fn large_buf_tuning(socket: &mut TcpSocket<'_>) {
-    if tcp_buf_size() > 0xffff {
-        socket.set_ack_delay(None);
-    }
 }

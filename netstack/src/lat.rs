@@ -16,27 +16,10 @@ const FORCE_ON: bool = false;
 
 static STATE: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 off, 2 on
 
-static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Daemons started from the initfs run before /etc is mounted: while off, look for the file again
-/// on every 16th call (a stat per 16 packets), and stay on once it was seen.
+/// Compile-time only: no per-packet file lookups (a stat per few packets cost 3x throughput on the u96).
+#[inline(always)]
 pub fn on() -> bool {
-    // Build-time switch (NETLAT=1 in the environment of the base build): the drivers run in a namespace without
-    // the file scheme, so they can't see /etc/netlat.
-    if FORCE_ON {
-        return true;
-    }
-    if STATE.load(Ordering::Relaxed) == 2 {
-        return true;
-    }
-    if CALLS.fetch_add(1, Ordering::Relaxed) & 15 != 0 {
-        return false;
-    }
-    if std::path::Path::new("/etc/netlat").exists() {
-        STATE.store(2, Ordering::Relaxed);
-        return true;
-    }
-    false
+    FORCE_ON
 }
 
 fn now_ns() -> u64 {
