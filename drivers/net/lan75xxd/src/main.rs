@@ -60,8 +60,8 @@ mod regs;
 use device::Lan75xx;
 
 /// Transfers kept in flight (the LAN75XX_*_INFLIGHT environment variables override; the daemon has no environment on a board).
-const DEFAULT_TX_INFLIGHT: usize = 1;
-const DEFAULT_RX_INFLIGHT: usize = 1;
+const DEFAULT_TX_INFLIGHT: usize = 4;
+const DEFAULT_RX_INFLIGHT: usize = 4;
 
 /// Bulk-in buffer: larger than the burst cap at high speed (37 x 512 bytes)
 /// plus a maximum frame.
@@ -784,6 +784,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let mut drain = [0u8; 1];
     for event in event_queue.map(|e| e.expect("lan75xxd: failed to get next event")) {
         driver_network::lat::mark("d_evt");
+        driver_network::prof::ev(driver_network::prof::E::DEvt);
         MAIN_EVENTS.fetch_add(1, Ordering::Relaxed);
         if let Source::Rx = event.user_data {
             MAIN_EVENTS_RX.fetch_add(1, Ordering::Relaxed);

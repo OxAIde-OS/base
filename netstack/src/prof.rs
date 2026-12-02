@@ -62,6 +62,31 @@ fn freq() -> u64 {
     }
 }
 
+/// Raw event stamps (for the request-arrival -> read analysis, tools-local/prof-trace.py): the first TRACE_MAX events of
+/// each 4 s window with traffic are printed as `PTR <proc> kind,cycles;...`.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum E {
+    NReadStart = 1, NReadEnd, NWriteStart, NWriteEnd,
+    DEvt, DTickStart, DReadEnter, DReadExit, DWriteEnter, DWriteExit, DTickEnd,
+}
+const TRACE_MAX: usize = 600;
+static TR_N: AtomicU64 = AtomicU64::new(0);
+static TR_KIND: [AtomicU64; TRACE_MAX] = [const { AtomicU64::new(0) }; TRACE_MAX];
+static TR_T: [AtomicU64; TRACE_MAX] = [const { AtomicU64::new(0) }; TRACE_MAX];
+
+#[inline(always)]
+pub fn ev(e: E) {
+    if !PROF_ON {
+        return;
+    }
+    let i = TR_N.fetch_add(1, Ordering::Relaxed) as usize;
+    if i < TRACE_MAX {
+        TR_T[i].store(now(), Ordering::Relaxed);
+        TR_KIND[i].store(e as u64, Ordering::Release);
+    }
+}
+
 pub struct Span(usize, u64);
 
 #[inline(always)]
@@ -137,8 +162,21 @@ fn dump_thread() {
                 let _ = write!(line, "{}={},{};", NAMES[i], c, v * 1_000_000 / f);
             }
         }
+        let n = (TR_N.swap(0, Ordering::Relaxed) as usize).min(TRACE_MAX);
         if frames >= 100 && !line.is_empty() {
             log::info!("PROF {name} wall_us={wall_us} {line}");
+            let mut tr = String::new();
+            for i in 0..n {
+                use std::fmt::Write;
+                let _ = write!(tr, "{},{};", TR_KIND[i].load(Ordering::Acquire), TR_T[i].load(Ordering::Relaxed));
+                if tr.len() > 700 || i + 1 == n {
+                    log::info!("PTR {name} f={f} {tr}");
+                    tr.clear();
+                }
+            }
+        }
+        for i in 0..TRACE_MAX {
+            TR_KIND[i].store(0, Ordering::Relaxed);
         }
     }
 }

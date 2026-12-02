@@ -141,6 +141,8 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
     // be processed.
     pub fn tick(&mut self) -> io::Result<()> {
         let _p = prof::span(prof::S::DrvTick);
+        prof::ev(prof::E::DTickStart);
+        let _x = ExitEv(prof::E::DTickEnd);
         self.handler
             .read_and_process_requests(&mut self.scheme)
             .expect("driver-network: failed to read from socket");
@@ -245,6 +247,14 @@ impl<T: NetworkAdapter> ResourceSync for SchemeRoot<T> {
     }
 }
 
+/// Records a trace event when dropped (end of a scope).
+struct ExitEv(prof::E);
+impl Drop for ExitEv {
+    fn drop(&mut self) {
+        prof::ev(self.0);
+    }
+}
+
 struct Batch<T>(PhantomData<T>);
 
 impl<T> std::fmt::Debug for Batch<T> {
@@ -268,6 +278,8 @@ impl<T: NetworkAdapter> ResourceSync for Batch<T> {
         fcntl_flags: u32,
     ) -> Result<usize> {
         let _p = prof::span(prof::S::DrvRead);
+        prof::ev(prof::E::DReadEnter);
+        let _x = ExitEv(prof::E::DReadExit);
         let mut pos = 0;
         while buf.len() - pos >= 2 + BATCH_MAX_FRAME {
             let (head, rest) = buf[pos..].split_at_mut(2);
@@ -298,6 +310,8 @@ impl<T: NetworkAdapter> ResourceSync for Batch<T> {
         _fcntl_flags: u32,
     ) -> Result<usize> {
         let _p = prof::span(prof::S::DrvWrite);
+        prof::ev(prof::E::DWriteEnter);
+        let _x = ExitEv(prof::E::DWriteExit);
         let mut pos = 0;
         while pos + 2 <= buf.len() {
             let len = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;

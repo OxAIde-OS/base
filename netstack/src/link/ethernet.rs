@@ -127,10 +127,13 @@ impl EthernetLink {
                 buf[..n].copy_from_slice(&self.rx_batch[start..start + n]);
                 return Ok(());
             }
-            let n = {
+            crate::prof::ev(crate::prof::E::NReadStart);
+            let res = {
                 let _p = crate::prof::span(crate::prof::S::ReadSys);
-                self.network_file.read(&mut self.rx_batch)?
+                self.network_file.read(&mut self.rx_batch)
             };
+            crate::prof::ev(crate::prof::E::NReadEnd);
+            let n = res?;
             crate::prof::add(crate::prof::S::XRxBatches, 1);
             crate::prof::add(crate::prof::S::XRxBytes, n as u64);
             self.rx_len = n;
@@ -188,7 +191,10 @@ impl EthernetLink {
         crate::prof::add(crate::prof::S::XTxBatches, 1);
         crate::prof::add(crate::prof::S::XTxBytes, batch.len() as u64);
         let _p = crate::prof::span(crate::prof::S::WriteSys);
-        match self.network_file.write_all(&batch) {
+        crate::prof::ev(crate::prof::E::NWriteStart);
+        let wres = self.network_file.write_all(&batch);
+        crate::prof::ev(crate::prof::E::NWriteEnd);
+        match wres {
             Ok(()) => self.errors = 0,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => self.io_error("write", e),

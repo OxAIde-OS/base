@@ -243,6 +243,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             None => break,
         };
         driver_network::lat::mark("d_evt");
+        driver_network::prof::ev(driver_network::prof::E::DEvt);
         match event.user_data {
             Source::Irq => {
                 driver_network::lat::mark("d_irq");
