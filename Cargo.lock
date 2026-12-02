@@ -958,6 +958,7 @@ version = "0.1.0"
 dependencies = [
  "daemon",
  "libredox 0.2.0",
+ "log",
  "redox-scheme",
  "redox_syscall 0.9.5",
  "scheme-utils",
