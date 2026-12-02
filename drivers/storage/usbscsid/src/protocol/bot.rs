@@ -253,12 +253,16 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
             _ => (),
         }
 
+        // A data phase that failed at the xHCI level: the transfer did NOT complete, whatever the
+        // CSW says. Reporting it as success silently corrupts writes (#6).
+        let mut data_failed = false;
         let early_residue: Option<NonZeroU32> = match data {
             DeviceReqData::In(buffer) => match self.bulk_in.transfer_read(buffer).or_else(|err| {
                 // xhcid reports a stalled data phase as an I/O error: the
                 // device rejected the command. Clear the halt and read the
                 // CSW, which carries the failure (BOT 6.7.2).
                 eprintln!("usbscsid: data-in failed ({err}), clearing halt");
+                data_failed = true;
                 self.bulk_in.reset(false).ok();
                 self.handle
                     .clear_feature(PortReqRecipient::Endpoint, u16::from(self.bulk_in_addr), FEATURE_ENDPOINT_HALT)
@@ -294,6 +298,7 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
             },
             DeviceReqData::Out(buffer) => match self.bulk_out.transfer_write(buffer).or_else(|err| {
                 eprintln!("usbscsid: data-out failed ({err}), clearing halt");
+                data_failed = true;
                 self.bulk_out.reset(false).ok();
                 self.handle
                     .clear_feature(PortReqRecipient::Endpoint, u16::from(self.bulk_out_addr), FEATURE_ENDPOINT_HALT)
@@ -331,7 +336,18 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
         };
 
         let mut csw_buffer = [0u8; 13];
-        self.read_csw(&mut csw_buffer)?;
+        if let Err(err) = self.read_csw(&mut csw_buffer) {
+            if data_failed {
+                self.reset_recovery_force().ok();
+            }
+            return Err(err);
+        }
+        if data_failed {
+            // The halt was cleared and the CSW consumed so the device is in sync again; the
+            // command itself failed and must be reported as an error to the SCSI/block layer.
+            eprintln!("usbscsid: command {:02x?} failed: data phase error (CSW status {})", cb, csw_buffer[12]);
+            return Err(ProtocolError::ProtocolError("data phase failed"));
+        }
         let csw = plain::from_bytes::<CommandStatusWrapper>(&csw_buffer).unwrap();
 
         let residue = early_residue.or(NonZeroU32::new(csw.data_residue));

@@ -32,6 +32,9 @@ pub enum ScsiError {
     #[error("protocol error when sending command: {0}")]
     ProtocolError(#[from] ProtocolError),
 
+    #[error("the device reported a failed {0} command (CSW status: failed)")]
+    CommandFailed(&'static str),
+
     #[error("overflow")]
     Overflow(&'static str),
 }
@@ -346,6 +349,9 @@ impl Scsi {
             &self.command_buffer[..cdb_len],
             DeviceReqData::In(&mut self.data_buffer[..bytes_to_read]),
         )?;
+        if status.kind == SendCommandStatusKind::Failed {
+            return Err(ScsiError::CommandFailed("READ"));
+        }
         buffer[..bytes_to_read].copy_from_slice(&self.data_buffer[..bytes_to_read]);
         Ok(status.bytes_transferred(bytes_to_read as u32))
     }
@@ -382,6 +388,9 @@ impl Scsi {
             &self.command_buffer[..cdb_len],
             DeviceReqData::Out(&buffer[..bytes_to_write]),
         )?;
+        if status.kind == SendCommandStatusKind::Failed {
+            return Err(ScsiError::CommandFailed("WRITE"));
+        }
         Ok(status.bytes_transferred(bytes_to_write as u32))
     }
 }

@@ -162,11 +162,37 @@ impl Disk for UsbDisk<'_> {
 
     async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
         match self.scsi.write(self.protocol, block, buffer) {
-            Ok(bytes_written) => Ok(bytes_written as usize),
+            Ok(bytes_written) => {
+                // USBSCSID_VERIFY=1: read every write back and compare (silent write corruption, #6).
+                if verify_writes() {
+                    let mut back = vec![0u8; buffer.len()];
+                    match self.scsi.read(self.protocol, block, &mut back) {
+                        Ok(_) if back[..] == buffer[..] => {}
+                        Ok(_) => {
+                            let first = back.iter().zip(buffer).position(|(a, b)| a != b).unwrap_or(0);
+                            eprintln!(
+                                "usbscsid: VERIFY MISMATCH at block {block} (+{first} bytes, {} bytes written)",
+                                buffer.len()
+                            );
+                            return Err(Error::new(EIO));
+                        }
+                        Err(err) => {
+                            eprintln!("usbscsid: VERIFY read-back failed at block {block}: {err}");
+                            return Err(Error::new(EIO));
+                        }
+                    }
+                }
+                Ok(bytes_written as usize)
+            }
             Err(err) => {
                 eprintln!("usbscsid: WRITE IO ERROR: {err}");
                 Err(Error::new(EIO))
             }
         }
     }
+}
+
+fn verify_writes() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("USBSCSID_VERIFY").is_some())
 }
