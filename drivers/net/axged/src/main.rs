@@ -392,8 +392,44 @@ fn find_endpoints(handle: &XhciClientHandle, interface: u8) -> Option<(Endpoints
     None
 }
 
+/// Generation of the live rx thread; an abandoned thread exits when its read returns.
+static RX_GEN: AtomicU64 = AtomicU64::new(0);
+static RX_STALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Where an rx thread reads bulk-in transfers from.
+enum RxSource {
+    /// The endpoint's ctl+data pair.
+    Ctl(XhciEndpHandle),
+    /// A stateless xfer file (8-byte sequence number, then the data).
+    Xfer(std::fs::File, Vec<u8>),
+}
+
+impl RxSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::result::Result<usize, String> {
+        match self {
+            RxSource::Ctl(ep) => ep
+                .transfer_read(buf)
+                .map(|st| st.bytes_transferred as usize)
+                .map_err(|e| e.to_string()),
+            RxSource::Xfer(file, tmp) => {
+                tmp.resize(buf.len() + 8, 0);
+                let n = file.read(tmp).map_err(|e| e.to_string())?;
+                let data = n.saturating_sub(8);
+                buf[..data].copy_from_slice(&tmp[8..8 + data]);
+                Ok(data)
+            }
+        }
+    }
+    fn recover(&mut self) {
+        if let RxSource::Ctl(ep) = self {
+            let _ = ep.reset(false);
+        }
+    }
+}
+
 fn rx_thread(
-    mut bulk_in: XhciEndpHandle,
+    mut source: RxSource,
+    generation: u64,
     queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     mut wake: PipeWriter,
     wake_pending: Arc<AtomicBool>,
@@ -401,12 +437,16 @@ fn rx_thread(
     let mut buf = vec![0u8; RX_BUF_SIZE];
     let mut failures = 0u32;
     loop {
-        let len = match bulk_in.transfer_read(&mut buf) {
-            Ok(status) => {
+        let res = source.read(&mut buf);
+        if RX_GEN.load(Ordering::Acquire) != generation {
+            return; // abandoned by the rx watchdog
+        }
+        let len = match res {
+            Ok(n) => {
                 failures = 0;
                 RX_XFERS.fetch_add(1, Ordering::Relaxed);
-                RX_BYTES.fetch_add(u64::from(status.bytes_transferred), Ordering::Relaxed);
-                status.bytes_transferred as usize
+                RX_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                n
             }
             Err(err) => {
                 failures += 1;
@@ -415,7 +455,7 @@ fn rx_thread(
                     log::error!("too many rx failures, assuming adapter was unplugged");
                     process::exit(1);
                 }
-                let _ = bulk_in.reset(false);
+                source.recover();
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -446,6 +486,98 @@ fn rx_thread(
     }
 }
 
+/// RX has no per-transfer deadline (an idle network legitimately leaves the bulk-in read pending), so
+/// a stall is detected statistically: TX keeps completing frames while not one RX transfer
+/// completes. Seen on the SP3 during a bulk scp upload (#16): `rx xfers` frozen, `tx calls` rising.
+/// First reset the bulk-in endpoint (drops a lost transfer), then, if RX still does not move,
+/// replace the rx thread with one reading through a fresh stateless xfer handle.
+fn rx_watchdog(
+    scheme: String,
+    port: PortId,
+    bulk_in: u8,
+    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    wake: PipeWriter,
+    wake_pending: Arc<AtomicBool>,
+    link_up: Arc<AtomicBool>,
+) {
+    let (mut last_tx, mut last_rx) = (TX_CALLS.load(Ordering::Relaxed), RX_XFERS.load(Ordering::Relaxed));
+    let mut quiet = 0u32;
+    let mut stage = 0u32;
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let (tx, rx) = (TX_CALLS.load(Ordering::Relaxed), RX_XFERS.load(Ordering::Relaxed));
+        let starving = link_up.load(Ordering::Relaxed) && rx == last_rx && tx.wrapping_sub(last_tx) >= 50;
+        let moved = rx != last_rx;
+        (last_tx, last_rx) = (tx, rx);
+        if !starving {
+            quiet = 0;
+            if moved {
+                stage = 0;
+            }
+            continue;
+        }
+        quiet += 1;
+        if quiet < 3 {
+            continue;
+        }
+        quiet = 0;
+        RX_STALLS.fetch_add(1, Ordering::Relaxed);
+        log::error!(
+            "rx starved: no bulk-in transfer completed for 3 s while tx calls rose to {} (rx xfers {}, frames {}); recovery stage {}",
+            tx, rx, RX_FRAMES.load(Ordering::Relaxed), stage
+        );
+        let handle = match XhciClientHandle::new(scheme.clone(), port) {
+            Ok(h) => h,
+            Err(err) => {
+                log::error!("rx recovery: cannot reopen port: {}", err);
+                continue;
+            }
+        };
+        if stage == 0 {
+            match handle.open_endpoint(bulk_in) {
+                Ok(mut ep) => {
+                    match ep.status() {
+                        Ok(st) => log::warn!("rx recovery: bulk-in endpoint state {:?}", st),
+                        Err(err) => log::warn!("rx recovery: endpoint status failed: {}", err),
+                    }
+                    if let Err(err) = ep.reset(false) {
+                        log::warn!("rx recovery: endpoint reset failed: {}", err);
+                    }
+                }
+                Err(err) => log::warn!("rx recovery: cannot open the endpoint control: {}", err),
+            }
+            stage = 1;
+            continue;
+        }
+        // The endpoint reset did not bring RX back: new generation, new handle.
+        if RX_GEN.load(Ordering::Relaxed) >= 8 {
+            log::error!("rx keeps stalling: giving up");
+            continue;
+        }
+        let file = match handle.open_endpoint_xfer(bulk_in) {
+            Ok(f) => f,
+            Err(err) => {
+                log::error!("rx recovery: cannot open an xfer handle: {}", err);
+                continue;
+            }
+        };
+        let generation = RX_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let (q, w, pending) = (queue.clone(), match wake.try_clone() {
+            Ok(w) => w,
+            Err(err) => {
+                log::error!("rx recovery: cannot clone the wake pipe: {}", err);
+                continue;
+            }
+        }, wake_pending.clone());
+        thread::Builder::new()
+            .name(format!("axged-rx{generation}"))
+            .spawn(move || rx_thread(RxSource::Xfer(file, Vec::new()), generation, q, w, pending))
+            .expect("axged: failed to spawn rx thread");
+        log::warn!("rx recovery: restarted RX on a fresh xfer handle (generation {})", generation);
+        stage = 1;
+    }
+}
+
 fn link_thread(dev: Axge, link_up: Arc<AtomicBool>, initial: Option<device::Link>) {
     let mut current = initial;
     let mut ticks = 0u32;
@@ -462,7 +594,7 @@ fn link_thread(dev: Axge, link_up: Arc<AtomicBool>, initial: Option<device::Link
         ticks += 1;
         if ticks % 30 == 0 {
             log::info!(
-                "stats: rx xfers {} bytes {} frames {} malformed {} delivered {}; tx calls {} dropped {} frames {} errors {} stalls {}; main events {} (rx pipe {}) link {}",
+                "stats: rx xfers {} bytes {} frames {} malformed {} delivered {}; tx calls {} dropped {} frames {} errors {} stalls {}; rx stalls {}; main events {} (rx pipe {}) link {}",
                 RX_XFERS.load(Ordering::Relaxed),
                 RX_BYTES.load(Ordering::Relaxed),
                 RX_FRAMES.load(Ordering::Relaxed),
@@ -473,6 +605,7 @@ fn link_thread(dev: Axge, link_up: Arc<AtomicBool>, initial: Option<device::Link
                 TX_FRAMES.load(Ordering::Relaxed),
                 TX_ERRORS.load(Ordering::Relaxed),
                 TX_STALLS.load(Ordering::Relaxed),
+                RX_STALLS.load(Ordering::Relaxed),
                 MAIN_EVENTS.load(Ordering::Relaxed),
                 MAIN_EVENTS_RX.load(Ordering::Relaxed),
                 link_up.load(Ordering::Relaxed),
@@ -613,14 +746,24 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
     let (mut wake_rx, wake_tx) = std::io::pipe().expect("axged: failed to create pipe");
     let wake_pending = Arc::new(AtomicBool::new(false));
+    let wake_tx_wd = wake_tx.try_clone().expect("axged: failed to clone the wake pipe");
 
     {
         let q = rx_queue.clone();
         let pending = wake_pending.clone();
         thread::Builder::new()
             .name("axged-rx".into())
-            .spawn(move || rx_thread(bulk_in, q, wake_tx, pending))
+            .spawn(move || rx_thread(RxSource::Ctl(bulk_in), 0, q, wake_tx, pending))
             .expect("axged: failed to spawn rx thread");
+    }
+    {
+        let (scheme, q, pending, up) = (scheme.clone(), rx_queue.clone(), wake_pending.clone(), link_up.clone());
+        let wake = wake_tx_wd;
+        let bulk_in_num = eps.bulk_in;
+        thread::Builder::new()
+            .name("axged-rxwd".into())
+            .spawn(move || rx_watchdog(scheme, port, bulk_in_num, q, wake, pending, up))
+            .expect("axged: failed to spawn rx watchdog");
     }
     {
         let up = link_up.clone();
