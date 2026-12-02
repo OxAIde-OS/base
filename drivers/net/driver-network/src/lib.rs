@@ -172,6 +172,7 @@ resource_scheme! {
     enum NetworkResource {
         SchemeRoot(SchemeRoot<T>),
         Data(Data<T>),
+        Batch(Batch<T>),
         Mac(Mac<T>),
         Link(Link<T>),
     }
@@ -216,6 +217,12 @@ impl<T: NetworkAdapter> ResourceSync for SchemeRoot<T> {
                 NetworkResource::Data(Data(PhantomData)),
                 NewFdFlags::empty(),
             ),
+            // Same frames as "", but a read returns every queued frame that fits ([u16 le length][frame]...) and a write
+            // takes the same framing: one scheme round trip per batch instead of per frame.
+            "batch" => (
+                NetworkResource::Batch(Batch(PhantomData)),
+                NewFdFlags::empty(),
+            ),
             "mac" => (
                 NetworkResource::Mac(Mac(PhantomData)),
                 NewFdFlags::POSITIONED,
@@ -231,6 +238,88 @@ impl<T: NetworkAdapter> ResourceSync for SchemeRoot<T> {
     }
 
     fn fpath(&mut self, _scheme_data: &mut Self::SchemeData, _w: &mut FpathWriter) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Batch<T>(PhantomData<T>);
+
+impl<T> std::fmt::Debug for Batch<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Batch").finish()
+    }
+}
+
+/// Largest frame carried in a batch (an Ethernet frame plus slack for VLAN/driver padding).
+const BATCH_MAX_FRAME: usize = 2048;
+
+impl<T: NetworkAdapter> ResourceSync for Batch<T> {
+    type SchemeData = NetworkSchemeData<T>;
+    type ResourceEnum = NetworkResource<T>;
+
+    fn read(
+        &mut self,
+        scheme_data: &mut Self::SchemeData,
+        buf: &mut [u8],
+        _offset: u64,
+        fcntl_flags: u32,
+    ) -> Result<usize> {
+        let mut pos = 0;
+        while buf.len() - pos >= 2 + BATCH_MAX_FRAME {
+            let (head, rest) = buf[pos..].split_at_mut(2);
+            match scheme_data.adapter.read_packet(&mut rest[..BATCH_MAX_FRAME])? {
+                Some(count) => {
+                    lat::frame("d_rd", &rest[..count]);
+                    head.copy_from_slice(&(count as u16).to_le_bytes());
+                    pos += 2 + count;
+                }
+                None => break,
+            }
+        }
+        if pos > 0 {
+            Ok(pos)
+        } else if fcntl_flags & O_NONBLOCK as u32 != 0 {
+            Err(Error::new(EAGAIN))
+        } else {
+            Err(Error::new(EWOULDBLOCK))
+        }
+    }
+
+    fn write(
+        &mut self,
+        scheme_data: &mut Self::SchemeData,
+        buf: &[u8],
+        _offset: u64,
+        _fcntl_flags: u32,
+    ) -> Result<usize> {
+        let mut pos = 0;
+        while pos + 2 <= buf.len() {
+            let len = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+            let Some(frame) = buf.get(pos + 2..pos + 2 + len) else {
+                return Err(Error::new(EINVAL));
+            };
+            lat::frame("d_wr", frame);
+            scheme_data.adapter.write_packet(frame)?;
+            lat::frame("d_sub", frame);
+            pos += 2 + len;
+        }
+        Ok(buf.len())
+    }
+
+    fn fevent(
+        &mut self,
+        _scheme_data: &mut Self::SchemeData,
+        _flags: EventFlags,
+    ) -> Result<EventFlags> {
+        Ok(EventFlags::empty())
+    }
+
+    fn fpath(&mut self, _scheme_data: &mut Self::SchemeData, _w: &mut FpathWriter) -> Result<()> {
+        Ok(())
+    }
+
+    fn fstat(&mut self, _scheme_data: &mut Self::SchemeData, stat: &mut Stat) -> Result<()> {
+        stat.st_mode = MODE_FILE | 0o700;
         Ok(())
     }
 }

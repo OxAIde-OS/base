@@ -45,6 +45,13 @@ pub struct EthernetLink {
     ip_address: Option<Ipv4Cidr>,
     /// Consecutive read/write errors other than "would block".
     errors: u32,
+    /// The driver offers the "batch" scheme path: reads return several frames ([u16 le len][frame]...) and writes
+    /// take the same framing, so the scheme round trip is paid per batch, not per frame.
+    batch: bool,
+    rx_batch: Vec<u8>,
+    rx_len: usize,
+    rx_pos: usize,
+    tx_batch: Vec<u8>,
 }
 
 impl EthernetLink {
@@ -83,6 +90,48 @@ impl EthernetLink {
             arp_state: Default::default(),
             neighbor_cache: Default::default(),
             errors: 0,
+            batch: false,
+            rx_batch: Vec::new(),
+            rx_len: 0,
+            rx_pos: 0,
+            tx_batch: Vec::new(),
+        }
+    }
+
+    /// Switch to the driver's batch framing (the file must be the driver's "batch" path).
+    pub fn set_batch(&mut self) {
+        self.batch = true;
+        self.rx_batch = vec![0u8; Self::BATCH_BUF];
+        self.tx_batch = Vec::with_capacity(Self::BATCH_BUF);
+    }
+
+    const BATCH_BUF: usize = 64 * 1024;
+
+    /// Read one frame into `buf` (Err(WouldBlock) when the driver has none).
+    fn read_frame(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        if !self.batch {
+            return self.network_file.read(buf).map(|_| ());
+        }
+        loop {
+            if self.rx_pos + 2 <= self.rx_len {
+                let len = u16::from_le_bytes([self.rx_batch[self.rx_pos], self.rx_batch[self.rx_pos + 1]]) as usize;
+                let start = self.rx_pos + 2;
+                if start + len > self.rx_len {
+                    // Truncated batch: drop the rest.
+                    self.rx_pos = self.rx_len;
+                    continue;
+                }
+                self.rx_pos = start + len;
+                let n = len.min(buf.len());
+                buf[..n].copy_from_slice(&self.rx_batch[start..start + n]);
+                return Ok(());
+            }
+            let n = self.network_file.read(&mut self.rx_batch)?;
+            self.rx_len = n;
+            self.rx_pos = 0;
+            if n == 0 {
+                return Err(std::io::Error::from(ErrorKind::WouldBlock));
+            }
         }
     }
 
@@ -108,12 +157,34 @@ impl EthernetLink {
         f(frame.payload_mut());
 
         crate::lat::frame("n_tx", &self.output_buffer);
+        if self.batch {
+            self.tx_batch.extend_from_slice(&(self.output_buffer.len() as u16).to_le_bytes());
+            self.tx_batch.extend_from_slice(&self.output_buffer);
+            if self.tx_batch.len() >= Self::BATCH_BUF - 4096 {
+                self.flush_tx();
+            }
+            return;
+        }
         match self.network_file.write_all(&self.output_buffer) {
             Ok(()) => self.errors = 0,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => self.io_error("write", e),
         }
         crate::lat::frame("n_txd", &self.output_buffer);
+    }
+
+    fn flush_tx(&mut self) {
+        if self.tx_batch.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.tx_batch);
+        match self.network_file.write_all(&batch) {
+            Ok(()) => self.errors = 0,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => self.io_error("write", e),
+        }
+        self.tx_batch = batch;
+        self.tx_batch.clear();
     }
 
     fn process_arp(&mut self, packet: &[u8], now: Instant) {
@@ -361,7 +432,7 @@ impl LinkDevice for EthernetLink {
 
         let mut input_buffer = std::mem::take(&mut self.input_buffer);
         loop {
-            if let Err(e) = self.network_file.read(&mut input_buffer) {
+            if let Err(e) = self.read_frame(&mut input_buffer) {
                 if e.kind() != ErrorKind::WouldBlock {
                     self.io_error("read", e);
                 } else {
@@ -408,8 +479,12 @@ impl LinkDevice for EthernetLink {
     }
 
     fn can_recv(&self) -> bool {
-        // We don't buffer any packets so we can't receive immediatly
-        false
+        // Frames of a batch already read from the driver.
+        self.batch && self.rx_pos + 2 <= self.rx_len
+    }
+
+    fn flush(&mut self) {
+        self.flush_tx();
     }
 
     fn mac_address(&self) -> Option<EthernetAddress> {

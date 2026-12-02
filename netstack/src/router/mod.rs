@@ -90,6 +90,10 @@ impl Router {
                     .copy_from_slice(buf);
             }
         }
+        // ARP replies and the like produced while reading.
+        for dev in self.devices.borrow_mut().iter_mut() {
+            dev.flush();
+        }
         // Keep the request if the router RX buffer was full: the device still holds packets.
         if !self.rx_buffer.is_full() {
             self.pending.clear();
@@ -159,6 +163,9 @@ impl Router {
                     dev.send(next_hop, packet.into_inner(), now);
                 }
             }
+        }
+        for dev in self.devices.borrow_mut().iter_mut() {
+            dev.flush();
         }
     }
 }

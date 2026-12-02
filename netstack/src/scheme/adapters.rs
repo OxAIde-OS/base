@@ -175,8 +175,14 @@ impl Smolnetd {
             .get(..6)
             .and_then(|m| m.try_into().ok())
             .ok_or_else(|| "short mac".to_string())?;
-        let fd = Fd::open(&format!("/scheme/{scheme}"), O_RDWR | O_NONBLOCK, 0)
-            .map_err(|e| format!("open: {e}"))?;
+        // "batch": several frames per scheme read/write (drivers built on driver-network); plain path otherwise.
+        let (fd, batch) = match Fd::open(&format!("/scheme/{scheme}/batch"), O_RDWR | O_NONBLOCK, 0) {
+            Ok(fd) => (fd, true),
+            Err(_) => (
+                Fd::open(&format!("/scheme/{scheme}"), O_RDWR | O_NONBLOCK, 0).map_err(|e| format!("open: {e}"))?,
+                false,
+            ),
+        };
         let raw = fd.into_raw();
         let file = unsafe { File::from_raw_fd(raw as RawFd) };
         if let Err(e) = self
@@ -190,6 +196,9 @@ impl Smolnetd {
         let wireless = scheme.starts_with("network.wlan");
         let name = self.adapters.name_for(mac, wireless);
         let mut dev = EthernetLink::new(&name, file);
+        if batch {
+            dev.set_batch();
+        }
         dev.set_mac_address(EthernetAddress(mac));
         self.devices.borrow_mut().push(dev);
         info!(

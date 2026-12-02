@@ -24,6 +24,9 @@ pub trait LinkDevice {
     /// Returns wether this device have packets pending
     fn can_recv(&self) -> bool;
 
+    /// Hand any packets queued by `send` to the device (end of a poll round).
+    fn flush(&mut self) {}
+
     /// True for links whose packets come from a driver process over a scheme: every `recv()` is then a
     /// scheme round trip, so the router only reads them when an event says there is something (or on a
     /// periodic sweep). In-memory devices (loopback) are always read.
