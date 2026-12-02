@@ -9,6 +9,9 @@ license = "MIT"
 
 [target.'cfg(target_os = "redox")'.dependencies]
 libredox.workspace = true
+redox-scheme.workspace = true
+redox_syscall.workspace = true
+scheme-utils = { path = "../scheme-utils" }
 
 [lints]
 workspace = true

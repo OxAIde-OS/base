@@ -817,6 +817,167 @@ fn do_scmfd(mode: &str) -> std::io::Result<()> {
 #[cfg(not(target_os = "redox"))]
 fn do_scmfd(_mode: &str) -> std::io::Result<()> { eprintln!("netbench: scmfd is Redox-only"); Ok(()) }
 
+
+/// `schemert [-n N] [-b BYTES]`: cost of a bare scheme round trip on this machine. A server thread hosts a trivial scheme
+/// (read returns BYTES, write accepts), the main thread does N blocking read()/write() calls on it. Modes: both threads
+/// on one CPU, on two different CPUs (0 and 1), unpinned; plus a read of a kernel scheme as the "syscall only" reference.
+/// Prints min/p50/avg/p90/p99/max in ns per call. Context-switch cost shows in the same-CPU number.
+#[cfg(target_os = "redox")]
+mod schemert {
+    use redox_scheme::scheme::SchemeSync;
+    use redox_scheme::{CallerCtx, OpenResult, Socket};
+    use scheme_utils::Blocking;
+    use syscall::error::*;
+    use syscall::schemev2::NewFdFlags;
+
+    struct Bench(usize);
+    impl SchemeSync for Bench {
+        fn scheme_root(&mut self) -> Result<usize> {
+            Ok(1)
+        }
+        fn openat(&mut self, _dirfd: usize, _path: &str, _flags: usize, _fcntl_flags: u32, _ctx: &CallerCtx) -> Result<OpenResult> {
+            Ok(OpenResult::ThisScheme { number: 0, flags: NewFdFlags::empty() })
+        }
+        fn read(&mut self, _id: usize, buf: &mut [u8], _offset: u64, _flags: u32, _ctx: &CallerCtx) -> Result<usize> {
+            let n = self.0.min(buf.len());
+            buf[..n].fill(0x5a);
+            Ok(n)
+        }
+        fn write(&mut self, _id: usize, buf: &[u8], _offset: u64, _flags: u32, _ctx: &CallerCtx) -> Result<usize> {
+            Ok(buf.len())
+        }
+    }
+
+    extern "C" {
+        fn pthread_self() -> usize;
+        // relibc: sets the scheduler affinity of a thread; the mask is syscall::CpuSet (CPU_SET_WORDS = 2 usize on 64 bit).
+        fn redox_sched_set_affinity_v0(thread: usize, cpuset: *const u8, len: usize) -> isize;
+    }
+
+    fn pin(cpu: Option<usize>) {
+        if let Some(c) = cpu {
+            let mut words = [0usize; 2];
+            words[c / 64] |= 1usize << (c % 64);
+            let r = unsafe { redox_sched_set_affinity_v0(pthread_self(), words.as_ptr().cast(), std::mem::size_of_val(&words)) };
+            if r < 0 {
+                eprintln!("schemert: pin to cpu {c} failed: {r}");
+            }
+        }
+    }
+
+    fn now_ns() -> u64 {
+        let (t, f): (u64, u64);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) t);
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = &f;
+            t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+            f = 1_000_000_000;
+        }
+        (t as u128 * 1_000_000_000 / f as u128) as u64
+    }
+
+    fn stats(label: &str, mut v: Vec<u64>) {
+        v.sort_unstable();
+        let n = v.len();
+        let avg = v.iter().sum::<u64>() / n as u64;
+        println!(
+            "SCHEMERT {label}: n={n} min={} p50={} avg={avg} p90={} p99={} max={} ns",
+            v[0], v[n / 2], v[n * 9 / 10], v[(n * 99 / 100).min(n - 1)], v[n - 1]
+        );
+    }
+
+    fn run_mode(label: &str, server_cpu: Option<usize>, client_cpu: Option<usize>, n: usize, bytes: usize, id: usize) {
+        let name = format!("rtbench{}x{}", std::process::id(), id);
+        let name2 = name.clone();
+        std::thread::spawn(move || {
+            pin(server_cpu);
+            let socket = Socket::create().expect("schemert: create scheme socket");
+            let mut scheme = Bench(bytes);
+            let handler = Blocking::new(Box::new(socket), 16);
+            redox_scheme::scheme::register_sync_scheme(handler.socket(), &name2, &mut scheme).expect("schemert: register");
+            let _ = handler.process_requests_blocking(scheme);
+        });
+        pin(client_cpu);
+        let path = format!("/scheme/{name}/x");
+        let mut fd = None;
+        for _ in 0..200 {
+            if let Ok(f) = libredox::Fd::open(&path, libredox::flag::O_RDWR, 0) {
+                fd = Some(f);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let Some(fd) = fd else {
+            println!("SCHEMERT {label}: could not open {path}");
+            return;
+        };
+        let mut buf = vec![0u8; bytes.max(1)];
+        for _ in 0..200 {
+            let _ = fd.read(&mut buf); // warm up
+        }
+        let mut rd = Vec::with_capacity(n);
+        for _ in 0..n {
+            let t = now_ns();
+            let _ = fd.read(&mut buf);
+            rd.push(now_ns() - t);
+        }
+        stats(&format!("{label} read({bytes}B)"), rd);
+        let mut wr = Vec::with_capacity(n);
+        for _ in 0..n {
+            let t = now_ns();
+            let _ = fd.write(&buf);
+            wr.push(now_ns() - t);
+        }
+        stats(&format!("{label} write({bytes}B)"), wr);
+    }
+
+    pub fn run(args: &[String]) {
+        let mut n = 5000usize;
+        let mut bytes = 64usize;
+        let mut cpus_arg: Option<usize> = None;
+        let mut mode = String::new();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "-n" => n = it.next().and_then(|v| v.parse().ok()).unwrap_or(5000),
+                "-b" => bytes = it.next().and_then(|v| v.parse().ok()).unwrap_or(64),
+                "-m" => mode = it.next().cloned().unwrap_or_default(),
+                "-C" => cpus_arg = it.next().and_then(|v| v.parse().ok()),
+                _ => {}
+            }
+        }
+        // available_parallelism() reports 1 on Redox; pass -C <cpus> on a multi-CPU machine.
+        let cpus = cpus_arg.unwrap_or_else(|| std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1));
+        println!("SCHEMERT cpus={cpus} n={n} bytes={bytes}");
+        // reference: a kernel scheme read (time of day): one syscall, no daemon involved
+        if let Ok(fd) = libredox::Fd::open("/scheme/time/1", libredox::flag::O_RDWR, 0) {
+            let mut b = [0u8; 16];
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                let t = now_ns();
+                let _ = fd.read(&mut b);
+                v.push(now_ns() - t);
+            }
+            stats("kernel scheme read (syscall only)", v);
+        }
+        let want = |m: &str| mode.is_empty() || mode == m;
+        if want("free") {
+            run_mode("unpinned", None, None, n, bytes, 2);
+        }
+        if want("same") {
+            run_mode("same cpu 0", Some(0), Some(0), n, bytes, 0);
+        }
+        if want("cross") && cpus > 1 {
+            run_mode("cross cpu 1->0", Some(1), Some(0), n, bytes, 1);
+        }
+    }
+}
+
 fn main() {
     #[cfg(unix)]
     {
@@ -888,6 +1049,13 @@ fn main() {
             do_acceptloop(port, max, mode)
         }
         "noop" => Ok(()),
+        "schemert" => {
+            #[cfg(target_os = "redox")]
+            schemert::run(rest);
+            #[cfg(not(target_os = "redox"))]
+            eprintln!("schemert is Redox-only");
+            Ok(())
+        }
         "scmfd" => do_scmfd(rest.first().map(|s| s.as_str()).unwrap_or("one")),
         "forkcow" => {
             let (r, m, mode) = match rest {

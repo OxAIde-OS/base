@@ -2088,6 +2088,9 @@ name = "netbench"
 version = "0.1.0"
 dependencies = [
  "libredox 0.2.0",
+ "redox-scheme",
+ "redox_syscall 0.9.5",
+ "scheme-utils",
 ]
 
 [[package]]
