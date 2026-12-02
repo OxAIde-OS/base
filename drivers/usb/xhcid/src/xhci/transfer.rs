@@ -324,8 +324,14 @@ impl<const N: usize> Xhci<N> {
             ),
         };
 
+        // Index of the first TRB of this TD. A TD of several TRBs (a buffer crossing a 64 KiB
+        // boundary) ends early with a Short Packet event on an EARLIER TRB (ISP is set on all of
+        // them); the waiter must match the whole TD, not just the last TRB, or such a read hangs
+        // forever (SP3 #16: axged bulk-in stalled, endpoint never completed).
+        let mut first_index: Option<usize> = None;
         let future = loop {
             let last_index = ring.next_index();
+            first_index.get_or_insert(last_index);
             let (trb, cycle) = (&mut ring.trbs[last_index], ring.cycle);
 
             match d(trb, cycle) {
@@ -337,8 +343,7 @@ impl<const N: usize> Xhci<N> {
                             stream_id,
                         },
                         ring,
-                        //TODO: find first TRB
-                        &ring.trbs[last_index],
+                        &ring.trbs[first_index.unwrap_or(last_index)],
                         &ring.trbs[last_index],
                         EventDoorbell::new(
                             self,
