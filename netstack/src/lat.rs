@@ -91,7 +91,9 @@ fn push(stage: &'static str, key: u64, t: u64) {
     if r.next == 0 {
         r.wrapped = true;
     }
-    r.last_t = t;
+    if key != 0 {
+        r.last_t = t; // only packet records count as traffic: unkeyed marks (timer wake-ups) never stop on a live board
+    }
     if !r.started {
         r.started = true;
         drop(r);
@@ -106,7 +108,7 @@ fn dump_thread() {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let batch = {
             let Ok(mut r) = RING_BUF.lock() else { continue };
-            if r.recs.is_empty() || now_ns().saturating_sub(r.last_t) < QUIET_SECS * 1_000_000_000 {
+            if r.recs.is_empty() || r.last_t == 0 || now_ns().saturating_sub(r.last_t) < QUIET_SECS * 1_000_000_000 {
                 continue;
             }
             let (start, n) = if r.wrapped { (r.next, RING) } else { (0, r.next) };
