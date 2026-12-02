@@ -502,29 +502,38 @@ fn rx_watchdog(
 ) {
     let (mut last_tx, mut last_rx) = (TX_CALLS.load(Ordering::Relaxed), RX_XFERS.load(Ordering::Relaxed));
     let mut quiet = 0u32;
+    // 0: armed, 1: endpoint reset done, 2: rx thread replaced (wait until RX moves again)
     let mut stage = 0u32;
     loop {
         thread::sleep(Duration::from_secs(1));
         let (tx, rx) = (TX_CALLS.load(Ordering::Relaxed), RX_XFERS.load(Ordering::Relaxed));
-        let starving = link_up.load(Ordering::Relaxed) && rx == last_rx && tx.wrapping_sub(last_tx) >= 50;
+        // The stall seen on the SP3 (#16) left TX nearly idle (no data to ACK any more, only the
+        // netlog), so any TX activity with zero RX completions counts as starved.
+        let starving = link_up.load(Ordering::Relaxed) && rx == last_rx && tx != last_tx;
+        let idle = rx == last_rx && tx == last_tx;
         let moved = rx != last_rx;
         (last_tx, last_rx) = (tx, rx);
-        if !starving {
+        if moved {
             quiet = 0;
-            if moved {
-                stage = 0;
+            stage = 0;
+            continue;
+        }
+        if !starving {
+            if !idle {
+                quiet = 0;
             }
             continue;
         }
         quiet += 1;
-        if quiet < 3 {
+        let wait = if stage == 0 { 5 } else { 10 };
+        if quiet < wait || stage >= 2 {
             continue;
         }
         quiet = 0;
         RX_STALLS.fetch_add(1, Ordering::Relaxed);
         log::error!(
-            "rx starved: no bulk-in transfer completed for 3 s while tx calls rose to {} (rx xfers {}, frames {}); recovery stage {}",
-            tx, rx, RX_FRAMES.load(Ordering::Relaxed), stage
+            "rx starved: no bulk-in transfer completed for {} s while tx calls rose to {} (rx xfers {}, frames {}); recovery stage {}",
+            wait, tx, rx, RX_FRAMES.load(Ordering::Relaxed), stage
         );
         let handle = match XhciClientHandle::new(scheme.clone(), port) {
             Ok(h) => h,
@@ -533,6 +542,7 @@ fn rx_watchdog(
                 continue;
             }
         };
+        log::warn!("rx recovery: stage {} starting", stage);
         if stage == 0 {
             match handle.open_endpoint(bulk_in) {
                 Ok(mut ep) => {
@@ -540,8 +550,11 @@ fn rx_watchdog(
                         Ok(st) => log::warn!("rx recovery: bulk-in endpoint state {:?}", st),
                         Err(err) => log::warn!("rx recovery: endpoint status failed: {}", err),
                     }
+                    log::warn!("rx recovery: resetting the bulk-in endpoint");
                     if let Err(err) = ep.reset(false) {
                         log::warn!("rx recovery: endpoint reset failed: {}", err);
+                    } else {
+                        log::warn!("rx recovery: endpoint reset done");
                     }
                 }
                 Err(err) => log::warn!("rx recovery: cannot open the endpoint control: {}", err),
@@ -574,7 +587,7 @@ fn rx_watchdog(
             .spawn(move || rx_thread(RxSource::Xfer(file, Vec::new()), generation, q, w, pending))
             .expect("axged: failed to spawn rx thread");
         log::warn!("rx recovery: restarted RX on a fresh xfer handle (generation {})", generation);
-        stage = 1;
+        stage = 2;
     }
 }
 
