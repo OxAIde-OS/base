@@ -1,7 +1,7 @@
 //! Opt-in CPU-time profile of the packet path (task 10): where does a batch of frames spend its time?
 //! Compiled in only when PROF_ON is true (tools-local/build-prof-images.sh flips it for the profile images); a no-op
 //! otherwise. Spans accumulate cycles of the aarch64 virtual counter (a register read, no syscall) per stage; the
-//! totals are printed once, 3 s after the last activity: `PROF <proc> wall_ms=.. stage=count,total_us;...`.
+//! totals are printed every 4 s window that carried traffic: `PROF <proc> wall_ms=.. stage=count,total_us;...`.
 //! Shared with driver-network via #[path], like lat.rs.
 #![allow(dead_code)]
 
@@ -110,18 +110,19 @@ fn touch(t: u64) {
 }
 
 fn dump_thread() {
+    // Windows of WINDOW_SECS: print a summary for every window that carried traffic (>= 100 frames), then reset. A quiet
+    // trigger does not work on a live LAN (broadcasts never stop) and per-window lines also show ramp-up and steady state.
+    const WINDOW_SECS: u64 = 4;
     let name = std::env::args().next().unwrap_or_default();
     let name = name.rsplit('/').next().unwrap_or("?").to_string();
     let f = freq();
+    let mut t0 = now();
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let last = LAST.load(Ordering::Relaxed);
-        if last == 0 || now().saturating_sub(last) < 3 * f {
-            continue;
-        }
-        let first = FIRST.swap(0, Ordering::Relaxed);
-        LAST.store(0, Ordering::Relaxed);
-        let wall_us = last.saturating_sub(first) * 1_000_000 / f;
+        std::thread::sleep(std::time::Duration::from_secs(WINDOW_SECS));
+        let t1 = now();
+        let wall_us = t1.saturating_sub(t0) * 1_000_000 / f;
+        t0 = t1;
+        let frames = CNT[S::XRxFrames as usize].load(Ordering::Relaxed) + CNT[S::XTxFrames as usize].load(Ordering::Relaxed);
         let mut line = String::new();
         for i in 0..S::N as usize {
             let c = CNT[i].swap(0, Ordering::Relaxed);
@@ -136,7 +137,7 @@ fn dump_thread() {
                 let _ = write!(line, "{}={},{};", NAMES[i], c, v * 1_000_000 / f);
             }
         }
-        if !line.is_empty() {
+        if frames >= 100 && !line.is_empty() {
             log::info!("PROF {name} wall_us={wall_us} {line}");
         }
     }
