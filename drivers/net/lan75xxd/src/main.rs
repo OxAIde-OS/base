@@ -59,6 +59,10 @@ mod regs;
 
 use device::Lan75xx;
 
+/// Transfers kept in flight (the LAN75XX_*_INFLIGHT environment variables override; the daemon has no environment on a board).
+const DEFAULT_TX_INFLIGHT: usize = 1;
+const DEFAULT_RX_INFLIGHT: usize = 1;
+
 /// Bulk-in buffer: larger than the burst cap at high speed (37 x 512 bytes)
 /// plus a maximum frame.
 const RX_BUF_SIZE: usize = 32 * 1024;
@@ -169,6 +173,57 @@ fn tx_thread(mut bulk_out: XhciEndpHandle, out_max_packet: usize, tx: Arc<TxQueu
                 TX_ERRORS.fetch_add(count, Ordering::Relaxed);
                 log::warn!("tx of {count} frames failed: {err}");
                 if let Err(err) = bulk_out.reset(false) {
+                    log::warn!("tx endpoint reset failed: {err}");
+                }
+            }
+        }
+    }
+}
+
+/// Pipelined transmit: several of these run at once, each with its own stateless xhcid `xfer` handle, so the next
+/// bulk-out transfer is queued while the previous one is still on the wire (a single blocking transfer_write cost ~1 ms
+/// per call on the u96, 56% of the wall time while sending). They share the frame queue; each takes whatever is
+/// queued when it is free. Frames of two concurrently built transfers may swap places on the ring if a worker is
+/// preempted between taking its batch and submitting it; TCP copes with that rarely-seen reordering.
+fn tx_worker_xfer(mut xfer: File, ctl: Arc<Mutex<XhciEndpHandle>>, tx: Arc<TxQueue>) {
+    let mut transfer = Vec::with_capacity(TX_BATCH_BYTES + 2048);
+    loop {
+        transfer.clear();
+        let mut count = 0u64;
+        {
+            let mut frames = tx.frames.lock().unwrap();
+            while frames.is_empty() {
+                frames = tx.ready.wait(frames).unwrap();
+            }
+            while let Some(frame) = frames.front() {
+                if count > 0 && transfer.len() + 8 + frame.len() > TX_BATCH_BYTES {
+                    break;
+                }
+                let frame = frames.pop_front().unwrap();
+                driver_network::lat::frame("d_txs", &frame);
+                framing::append_tx(&frame, &mut transfer);
+                count += 1;
+            }
+            // More queued than this transfer took: let a sibling worker start on the rest.
+            if !frames.is_empty() {
+                tx.ready.notify_one();
+            }
+        }
+        let _pu = driver_network::prof::span(driver_network::prof::S::DrvUsbTx);
+        let res = xfer.write(&transfer);
+        drop(_pu);
+        match res {
+            Ok(_) => {
+                if transfer.len() > 8 {
+                    driver_network::lat::frame("d_txd", &transfer[8..]);
+                }
+                TX_FRAMES.fetch_add(count, Ordering::Relaxed);
+                TX_TRANSFERS.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                TX_ERRORS.fetch_add(count, Ordering::Relaxed);
+                log::warn!("tx of {count} frames failed: {err}");
+                if let Err(err) = ctl.lock().unwrap().reset(false) {
                     log::warn!("tx endpoint reset failed: {err}");
                 }
             }
@@ -544,7 +599,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let rx_inflight: usize = env::var("LAN75XX_RX_INFLIGHT")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(1usize)
+        .unwrap_or(DEFAULT_RX_INFLIGHT)
         .clamp(1, 8);
     let mut rx_xfers: Vec<File> = Vec::new();
     if rx_inflight > 1 {
@@ -559,6 +614,26 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             }
         }
     }
+    // Pipelined transmit (see tx_worker_xfer). LAN75XX_TX_INFLIGHT=1 keeps the single blocking transfer_write.
+    let tx_inflight: usize = env::var("LAN75XX_TX_INFLIGHT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_TX_INFLIGHT)
+        .clamp(1, 8);
+    let mut tx_xfers: Vec<File> = Vec::new();
+    if tx_inflight > 1 {
+        for _ in 0..tx_inflight {
+            match handle.open_endpoint_xfer(eps.bulk_out) {
+                Ok(f) => tx_xfers.push(f),
+                Err(err) => {
+                    log::warn!("cannot open tx xfer handle ({err}); tx not pipelined");
+                    tx_xfers.clear();
+                    break;
+                }
+            }
+        }
+    }
+    log::info!("tx in flight: {}", if tx_xfers.is_empty() { 1 } else { tx_xfers.len() });
     log::info!(
         "rx in flight: {}",
         if rx_xfers.is_empty() { 1 } else { rx_xfers.len() }
@@ -661,10 +736,21 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     {
         let tx = tx.clone();
         let out_max_packet = eps.out_max_packet;
-        thread::Builder::new()
-            .name("lan75xxd-tx".into())
-            .spawn(move || tx_thread(bulk_out, out_max_packet, tx))
-            .expect("lan75xxd: failed to spawn tx thread");
+        if tx_xfers.is_empty() {
+            thread::Builder::new()
+                .name("lan75xxd-tx".into())
+                .spawn(move || tx_thread(bulk_out, out_max_packet, tx))
+                .expect("lan75xxd: failed to spawn tx thread");
+        } else {
+            let ctl = Arc::new(Mutex::new(bulk_out));
+            for (i, xfer) in tx_xfers.into_iter().enumerate() {
+                let (ctl, tx) = (ctl.clone(), tx.clone());
+                thread::Builder::new()
+                    .name(format!("lan75xxd-tx{i}"))
+                    .spawn(move || tx_worker_xfer(xfer, ctl, tx))
+                    .expect("lan75xxd: failed to spawn tx thread");
+            }
+        }
     }
 
     let adapter = UsbEthernet { mac, tx, rx_queue, link_up };
