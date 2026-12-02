@@ -877,10 +877,9 @@ mod schemert {
 
     #[cfg(not(target_arch = "aarch64"))]
     fn now_ns() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
+        // monotonic (SystemTime went backwards by ~4 ms across CPUs on the SP3, #18)
+        static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
     }
 
     fn stats(label: &str, mut v: Vec<u64>) {
