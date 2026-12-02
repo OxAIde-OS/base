@@ -865,20 +865,22 @@ mod schemert {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn now_ns() -> u64 {
         let (t, f): (u64, u64);
-        #[cfg(target_arch = "aarch64")]
         unsafe {
             core::arch::asm!("mrs {}, cntvct_el0", out(reg) t);
             core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f);
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let _ = &f;
-            t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-            f = 1_000_000_000;
-        }
         (t as u128 * 1_000_000_000 / f as u128) as u64
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    fn now_ns() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
     }
 
     fn stats(label: &str, mut v: Vec<u64>) {
