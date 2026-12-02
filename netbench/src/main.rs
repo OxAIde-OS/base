@@ -941,12 +941,14 @@ mod schemert {
         let mut bytes = 64usize;
         let mut cpus_arg: Option<usize> = None;
         let mut mode = String::new();
+        let mut hogs = 0usize;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "-n" => n = it.next().and_then(|v| v.parse().ok()).unwrap_or(5000),
                 "-b" => bytes = it.next().and_then(|v| v.parse().ok()).unwrap_or(64),
                 "-m" => mode = it.next().cloned().unwrap_or_default(),
+                "-H" => hogs = it.next().and_then(|v| v.parse().ok()).unwrap_or(1),
                 "-C" => cpus_arg = it.next().and_then(|v| v.parse().ok()),
                 _ => {}
             }
@@ -965,6 +967,19 @@ mod schemert {
             }
             stats("kernel scheme read (syscall only)", v);
         }
+        // CPU hogs next to the ping-pong (starvation / livelock test): each counts its loop iterations; the totals are
+        // printed per second of the run so a scheduler change that starves either side shows up on both.
+        let hog_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        for _ in 0..hogs {
+            let c = hog_count.clone();
+            std::thread::spawn(move || loop {
+                for _ in 0..10_000 {
+                    std::hint::black_box(0u64);
+                }
+                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        let hog_t0 = std::time::Instant::now();
         let want = |m: &str| mode.is_empty() || mode == m;
         if want("free") {
             run_mode("unpinned", None, None, n, bytes, 2);
@@ -974,6 +989,13 @@ mod schemert {
         }
         if want("cross") && cpus > 1 {
             run_mode("cross cpu 1->0", Some(1), Some(0), n, bytes, 1);
+        }
+        if hogs > 0 {
+            let secs = hog_t0.elapsed().as_secs_f64();
+            println!(
+                "SCHEMERT hogs={hogs}: {:.0} hog loop units/s per hog over {secs:.1} s (compare between kernels; 0 = starved)",
+                hog_count.load(std::sync::atomic::Ordering::Relaxed) as f64 / secs / hogs as f64
+            );
         }
     }
 }
