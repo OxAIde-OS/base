@@ -578,6 +578,20 @@ impl<const N: usize> Xhci<N> {
         Self::xfer_status(completion_code)?;
         Ok(bytes as usize)
     }
+    /// Back to `Init` after a failed data phase (see the callers).
+    fn reset_endp_if_state(&self, port_num: PortId, endp_num: EndpNum) {
+        if let Some(mut port_state) = self.port_states.get_mut(&port_num) {
+            if let Some(ep) = port_state.endpoint_states.get_mut(&endp_num) {
+                log::warn!(
+                    "port {port_num} endpoint {endp_num:?}: data phase failed in {:?}, resetting the transfer state",
+                    ep.driver_if_state
+                );
+                ep.driver_if_state = EndpIfState::Init;
+                ep.flush_pending = true;
+            }
+        }
+    }
+
     pub async fn on_write_endp_data(
         &self,
         port_num: PortId,
@@ -606,7 +620,17 @@ impl<const N: usize> Xhci<N> {
                 }
                 drop(port_state);
                 let (completion_code, some_bytes_transferred) =
-                    self.transfer_write(port_num, endp_num, buf).await?;
+                    match self.transfer_write(port_num, endp_num, buf).await {
+                        Ok(v) => v,
+                        Err(err) => {
+                            // A failed data phase must not leave the endpoint's transfer state
+                            // machine half-way (WaitingForDataPipe): every later ctl request
+                            // would fail with EBADF and the device (the SD root) would be dead
+                            // for good. Start over; the client sees the error.
+                            self.reset_endp_if_state(port_num, endp_num);
+                            return Err(err);
+                        }
+                    };
                 let result = Self::transfer_result(completion_code, some_bytes_transferred);
 
                 // To avoid having to read from the Ctl interface file, the client should stop
@@ -734,7 +758,17 @@ impl<const N: usize> Xhci<N> {
 
                 drop(port_state);
                 let (completion_code, some_bytes_transferred) =
-                    self.transfer_read(port_num, endp_num, buf).await?;
+                    match self.transfer_read(port_num, endp_num, buf).await {
+                        Ok(v) => v,
+                        Err(err) => {
+                            // A failed data phase must not leave the endpoint's transfer state
+                            // machine half-way (WaitingForDataPipe): every later ctl request
+                            // would fail with EBADF and the device (the SD root) would be dead
+                            // for good. Start over; the client sees the error.
+                            self.reset_endp_if_state(port_num, endp_num);
+                            return Err(err);
+                        }
+                    };
 
                 // Just as with on_write_endp_data, a client issuing multiple reads must always
                 // stop reading if one read returns fewer bytes than expected.
