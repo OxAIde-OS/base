@@ -107,11 +107,15 @@ impl EthernetLink {
 
     const BATCH_BUF: usize = 64 * 1024;
 
-    /// Read one frame into `buf` (Err(WouldBlock) when the driver has none).
+    /// Read one frame into `buf` (Err(WouldBlock) when the driver has none). Non-batch only.
     fn read_frame(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        if !self.batch {
-            return self.network_file.read(buf).map(|_| ());
-        }
+        self.network_file.read(buf).map(|_| ())
+    }
+
+    /// The next frame of the driver's batch as a range of `rx_batch`, reading a new batch when the current one
+    /// is used up (Err(WouldBlock) when the driver has none). Frames are processed in place: no copy out of the
+    /// batch (the driver and the netstack share the [u16 le len][frame]... layout).
+    fn next_batch_frame(&mut self) -> std::io::Result<(usize, usize)> {
         loop {
             if self.rx_pos + 2 <= self.rx_len {
                 let len = u16::from_le_bytes([self.rx_batch[self.rx_pos], self.rx_batch[self.rx_pos + 1]]) as usize;
@@ -123,9 +127,7 @@ impl EthernetLink {
                 }
                 self.rx_pos = start + len;
                 crate::prof::add(crate::prof::S::XRxFrames, 1);
-                let n = len.min(buf.len());
-                buf[..n].copy_from_slice(&self.rx_batch[start..start + n]);
-                return Ok(());
+                return Ok((start, len.min(Self::MTU)));
             }
             crate::prof::ev(crate::prof::E::NReadStart);
             let res = {
@@ -158,6 +160,23 @@ impl EthernetLink {
             ethertype: proto,
         };
 
+        if self.batch {
+            // Emit the frame straight into the batch (after its length prefix): no intermediate frame buffer.
+            let total = repr.buffer_len() + size;
+            let start = self.tx_batch.len();
+            self.tx_batch.extend_from_slice(&(total as u16).to_le_bytes());
+            self.tx_batch.resize(start + 2 + total, 0);
+            let mut frame = EthernetFrame::new_unchecked(&mut self.tx_batch[start + 2..]);
+            repr.emit(&mut frame);
+            f(frame.payload_mut());
+            crate::lat::frame("n_tx", &self.tx_batch[start + 2..]);
+            crate::prof::add(crate::prof::S::XTxFrames, 1);
+            if self.tx_batch.len() >= Self::BATCH_BUF - 4096 {
+                self.flush_tx();
+            }
+            return;
+        }
+
         self.output_buffer.clear();
         self.output_buffer.resize(repr.buffer_len() + size, 0);
         let mut frame = EthernetFrame::new_unchecked(&mut self.output_buffer);
@@ -166,15 +185,6 @@ impl EthernetLink {
         f(frame.payload_mut());
 
         crate::lat::frame("n_tx", &self.output_buffer);
-        if self.batch {
-            crate::prof::add(crate::prof::S::XTxFrames, 1);
-            self.tx_batch.extend_from_slice(&(self.output_buffer.len() as u16).to_le_bytes());
-            self.tx_batch.extend_from_slice(&self.output_buffer);
-            if self.tx_batch.len() >= Self::BATCH_BUF - 4096 {
-                self.flush_tx();
-            }
-            return;
-        }
         match self.network_file.write_all(&self.output_buffer) {
             Ok(()) => self.errors = 0,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -445,6 +455,51 @@ impl LinkDevice for EthernetLink {
 
     fn recv(&mut self, now: Instant) -> Option<&[u8]> {
         let hardware_address = self.hardware_address?;
+
+        if self.batch {
+            loop {
+                let (start, len) = match self.next_batch_frame() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if e.kind() != ErrorKind::WouldBlock {
+                            self.io_error("read", e);
+                        } else {
+                            self.send_arp(now);
+                        }
+                        return None;
+                    }
+                };
+                self.errors = 0;
+                // Frames stay in rx_batch: take it out so process_arp(&mut self) can run, put it back to return.
+                let rx = std::mem::take(&mut self.rx_batch);
+                let frame = &rx[start..start + len];
+                crate::lat::frame("n_rd", frame);
+                let packet = EthernetFrame::new_unchecked(frame);
+                let Ok(repr) = EthernetRepr::parse(&packet) else {
+                    debug!("Dropped incomming frame on {} (Malformed)", self.name);
+                    self.rx_batch = rx;
+                    continue;
+                };
+                if !repr.dst_addr.is_broadcast()
+                    && repr.dst_addr != EMPTY_MAC
+                    && repr.dst_addr != hardware_address
+                {
+                    self.rx_batch = rx;
+                    continue;
+                }
+                match repr.ethertype {
+                    EthernetProtocol::Ipv4 => {
+                        self.rx_batch = rx;
+                        return Some(EthernetFrame::new_unchecked(&self.rx_batch[start..start + len]).payload());
+                    }
+                    EthernetProtocol::Arp => {
+                        self.process_arp(packet.payload(), now);
+                        self.rx_batch = rx;
+                    }
+                    _ => self.rx_batch = rx,
+                }
+            }
+        }
 
         let mut input_buffer = std::mem::take(&mut self.input_buffer);
         loop {
