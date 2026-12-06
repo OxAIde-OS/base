@@ -92,7 +92,9 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
                 )?;
             }
         }
-
+        // Process blocked scheme requests.
+        self.handler.poll_all_requests(&mut self.scheme)?;
+        self.handler.write_responses()?;
         Ok(())
     }
 
