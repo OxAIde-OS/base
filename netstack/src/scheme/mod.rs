@@ -424,6 +424,10 @@ where
             wait_queue: Vec::new(),
         })
     }
+    pub fn reap_lingering(&mut self) {
+        self.scheme.reap_lingering();
+    }
+
     pub fn on_scheme_event(&mut self) -> Result<Option<()>> {
         let result = loop {
             let request = match self

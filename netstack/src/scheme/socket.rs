@@ -312,6 +312,22 @@ impl<SocketT> SocketScheme<SocketT>
 where
     SocketT: SchemeSocket + AnySocket<'static>,
 {
+    /// Remove sockets whose close handshake has finished (old-tracker#22).
+    pub fn reap_lingering(&mut self) {
+        if self.lingering.is_empty() {
+            return;
+        }
+        let mut socket_set = self.socket_set.borrow_mut();
+        self.lingering.retain(|&h| {
+            if socket_set.get::<SocketT>(h).is_closed() {
+                socket_set.remove(h);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub fn new(
         name: &str,
         iface: Interface,
@@ -665,22 +681,6 @@ where
         ctx: &CallerCtx,
     ) -> SyscallResult<usize> {
         self.call_inner(id, payload, metadata, ctx)
-    }
-
-    /// Remove sockets whose close handshake has finished (old-tracker#22).
-    pub fn reap_lingering(&mut self) {
-        if self.lingering.is_empty() {
-            return;
-        }
-        let mut socket_set = self.socket_set.borrow_mut();
-        self.lingering.retain(|&h| {
-            if socket_set.get::<SocketT>(h).is_closed() {
-                socket_set.remove(h);
-                false
-            } else {
-                true
-            }
-        });
     }
 
     fn on_close(&mut self, fd: usize) {
