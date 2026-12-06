@@ -26,6 +26,15 @@ const RX_QUEUE_MAX: usize = 1024;
 const MIN_FRAME: usize = 60;
 const Q: usize = DMA_DEFAULT_QUEUE;
 const COUNT: u32 = DMA_DESC_COUNT as u32;
+/// Frames that may stay in the DMA buffers waiting for netstack to read them (the rest is copied out so
+/// the hardware keeps free buffers when netstack is slow).
+const RX_HOLD_MAX: usize = (DMA_DESC_COUNT as usize) / 2;
+
+/// A received frame: still in its DMA buffer (read in place into the batch), or copied out.
+enum RxItem {
+    Dma { idx: usize, len: usize },
+    Copy(Vec<u8>),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhyMode {
@@ -119,10 +128,17 @@ pub struct Genet {
     mode: PhyMode,
     rx_dma: Dma<[u8]>,
     tx_dma: Dma<[u8]>,
+    /// Next rx descriptor to examine.
     rx_cons: u32,
+    /// Next rx descriptor to hand back to the hardware (trails rx_cons while frames are still read in place).
+    rx_ret: u32,
+    /// Per descriptor: its buffer is no longer needed (copied out, dropped or consumed).
+    rx_done: Vec<bool>,
+    /// Frames in rx_queue that still point into the DMA buffers.
+    rx_held: usize,
     tx_prod: u32,
     tx_cons: u32,
-    rx_queue: VecDeque<Vec<u8>>,
+    rx_queue: VecDeque<RxItem>,
     link: Option<Link>,
     pub stats: Stats,
 }
@@ -147,6 +163,9 @@ impl Genet {
             rx_dma,
             tx_dma,
             rx_cons: 0,
+            rx_ret: 0,
+            rx_done: vec![false; COUNT as usize],
+            rx_held: 0,
             tx_prod: 0,
             tx_cons: 0,
             rx_queue: VecDeque::new(),
@@ -283,6 +302,10 @@ impl Genet {
 
     fn init_rxring(&mut self) {
         self.rx_cons = 0;
+        self.rx_ret = 0;
+        self.rx_held = 0;
+        self.rx_queue.clear();
+        self.rx_done.iter_mut().for_each(|d| *d = false);
         self.wr(RX_SCB_BURST_SIZE, 0x08);
 
         self.wr(rx_dma_write_ptr_lo(Q), 0);
@@ -567,6 +590,7 @@ impl Genet {
     /// Handle everything pending: called after an interrupt and from the
     /// slow tick. Returns true if frames are waiting for netstack.
     pub fn service(&mut self) -> bool {
+        self.rx_return();
         self.rx_drain();
         self.tx_reclaim();
         !self.rx_queue.is_empty()
@@ -590,20 +614,45 @@ impl Genet {
             let want = RX_DESC_STATUS_SOP | RX_DESC_STATUS_EOP;
             if status & (want | RX_DESC_STATUS_RX_ERROR) != want || len <= RX_PAD || len > BUF_SIZE {
                 self.stats.rx_errors += 1;
+                self.rx_done[idx] = true;
             } else if self.rx_queue.len() >= RX_QUEUE_MAX {
                 self.stats.rx_queue_drops += 1;
+                self.rx_done[idx] = true;
             } else {
                 let src = unsafe { (self.rx_dma.virt() as *const u8).add(idx * BUF_SIZE + RX_PAD) };
-                let frame = unsafe { std::slice::from_raw_parts(src, len - RX_PAD) }.to_vec();
+                let flen = len - RX_PAD;
                 self.stats.rx_frames += 1;
-                self.stats.rx_bytes += frame.len() as u64;
-                driver_network::lat::frame("d_rx", &frame);
-                self.rx_queue.push_back(frame);
+                self.stats.rx_bytes += flen as u64;
+                driver_network::lat::frame("d_rx", unsafe { std::slice::from_raw_parts(src, flen) });
+                if self.rx_held < RX_HOLD_MAX {
+                    // Leave the frame in its DMA buffer: read_packet packs it straight into the batch.
+                    self.rx_held += 1;
+                    self.rx_queue.push_back(RxItem::Dma { idx, len: flen });
+                } else {
+                    let frame = unsafe { std::slice::from_raw_parts(src, flen) }.to_vec();
+                    self.rx_done[idx] = true;
+                    self.rx_queue.push_back(RxItem::Copy(frame));
+                }
             }
             self.rx_cons = (self.rx_cons + 1) & DMA_PROD_CONS_MASK;
         }
-        // Give the buffers back.
-        self.wr(rx_dma_cons_index(Q), self.rx_cons);
+        self.rx_return();
+    }
+
+    /// Hand every finished rx buffer, in ring order, back to the hardware.
+    fn rx_return(&mut self) {
+        let before = self.rx_ret;
+        while self.rx_ret != self.rx_cons {
+            let i = (self.rx_ret & (COUNT - 1)) as usize;
+            if !self.rx_done[i] {
+                break;
+            }
+            self.rx_done[i] = false;
+            self.rx_ret = (self.rx_ret + 1) & DMA_PROD_CONS_MASK;
+        }
+        if self.rx_ret != before {
+            self.wr(rx_dma_cons_index(Q), self.rx_ret);
+        }
     }
 
     fn tx_reclaim(&mut self) {
@@ -636,12 +685,26 @@ impl NetworkAdapter for Genet {
     }
 
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
-        let Some(frame) = self.rx_queue.pop_front() else {
-            return Ok(None);
-        };
-        let n = frame.len().min(buf.len());
-        buf[..n].copy_from_slice(&frame[..n]);
-        Ok(Some(n))
+        match self.rx_queue.pop_front() {
+            None => Ok(None),
+            Some(RxItem::Copy(frame)) => {
+                let n = frame.len().min(buf.len());
+                buf[..n].copy_from_slice(&frame[..n]);
+                Ok(Some(n))
+            }
+            Some(RxItem::Dma { idx, len }) => {
+                let n = len.min(buf.len());
+                let src = unsafe { (self.rx_dma.virt() as *const u8).add(idx * BUF_SIZE + RX_PAD) };
+                buf[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(src, n) });
+                self.rx_held -= 1;
+                self.rx_done[idx] = true;
+                Ok(Some(n))
+            }
+        }
+    }
+
+    fn read_done(&mut self) {
+        self.rx_return();
     }
 
     fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
