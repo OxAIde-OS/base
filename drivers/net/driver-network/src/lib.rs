@@ -36,10 +36,6 @@ pub trait NetworkAdapter {
     /// Returns `Ok(None)` when there is no pending network packet.
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>>;
 
-    /// Called after a read (one frame, or one batch) finished with the frames it took, so a driver that
-    /// lends out its receive buffers can hand them back to the hardware.
-    fn read_done(&mut self) {}
-
     /// Write a single network packet.
     // FIXME support back pressure on writes by returning EWOULDBLOCK or not
     // returning from the write syscall until there is room.
@@ -297,7 +293,6 @@ impl<T: NetworkAdapter> ResourceSync for Batch<T> {
                 None => break,
             }
         }
-        scheme_data.adapter.read_done();
         if pos > 0 {
             Ok(pos)
         } else if fcntl_flags & O_NONBLOCK as u32 != 0 {
@@ -371,7 +366,6 @@ impl<T: NetworkAdapter> ResourceSync for Data<T> {
     ) -> Result<usize> {
         match scheme_data.adapter.read_packet(buf)? {
             Some(count) => {
-                scheme_data.adapter.read_done();
                 lat::frame("d_rd", &buf[..count]);
                 Ok(count)
             }
