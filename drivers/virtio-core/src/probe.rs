@@ -24,7 +24,9 @@ impl Device {
     /// Later allocs reuse vector 0 if the MSI-X table is exhausted.
     pub fn setup_queue(&self) -> Result<Arc<Queue>, Error> {
         let irq = self.alloc_irq();
-        self.transport.setup_queue(irq)
+        let queue = self.transport.setup_queue(&irq)?;
+        self.transport.setup_default_irq_handler(irq, queue.clone());
+        Ok(queue)
     }
 
     /// Next MSI-X vector without a virtqueue.

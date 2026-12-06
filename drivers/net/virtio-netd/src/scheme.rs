@@ -99,7 +99,7 @@ impl NetworkAdapter for VirtioNet {
             .chain(Buffer::new(payload))
             .build();
 
-        futures::executor::block_on(self.tx.send(chain));
+        self.tx.post(chain);
         Ok(buffer.len())
     }
 }
