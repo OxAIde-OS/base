@@ -78,26 +78,10 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
         &mut self.scheme.scheme_data_mut().adapter
     }
 
-    /// Process pending and new requests.
+    /// Notify readers about incoming events.
     ///
-    /// This needs to be called each time there is a new event on the scheme
-    /// file and each time a new network packet has been received by the
-    /// driver.
-    // FIXME maybe split into one method for events on the scheme fd and one
-    // to call when an irq is received to indicate that blocked requests can
-    // be processed.
-    pub fn tick(&mut self) -> io::Result<()> {
-        self.handler
-            .read_and_process_requests(&mut self.scheme)
-            .expect("driver-network: failed to read from socket");
-        self.handler
-            .poll_all_requests(&mut self.scheme)
-            .expect("driver-network: failed to poll requests");
-        self.handler
-            .write_responses()
-            .expect("driver-network: failed to write to socket");
-
-        // Notify readers about incoming events
+    /// This needs to be called each time a new network packet has been received by the driver.
+    pub fn notify_readers(&mut self) -> io::Result<()> {
         let available_for_read = self.scheme.scheme_data_mut().adapter.available_for_read();
         if available_for_read > 0 {
             for &handle_id in self.scheme.handle_ids() {
@@ -107,9 +91,20 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
                     syscall::flag::EVENT_READ.bits(),
                 )?;
             }
-            return Ok(());
         }
+        // Process blocked scheme requests.
+        self.handler.poll_all_requests(&mut self.scheme)?;
+        self.handler.write_responses()?;
+        Ok(())
+    }
 
+    /// Process pending and new requests.
+    ///
+    /// This needs to be called each time there is a new event on the scheme file.
+    pub fn tick(&mut self) -> io::Result<()> {
+        self.handler.read_and_process_requests(&mut self.scheme)?;
+        self.handler.poll_all_requests(&mut self.scheme)?;
+        self.handler.write_responses()?;
         Ok(())
     }
 }

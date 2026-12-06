@@ -1,9 +1,9 @@
 mod scheme;
 
-use std::fs::File;
-use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 
 use driver_network::NetworkScheme;
+use event::{EventFlags, EventQueue};
 use pcid_interface::PciFunctionHandle;
 
 use crate::scheme::VirtioNet;
@@ -99,15 +99,18 @@ fn daemon(
     // > packets, and outgoing packets are enqueued into another
     // > for transmission in that order.
     //
-    let rx_queue = device.setup_queue()?;
-    let tx_queue = device.setup_queue()?;
+    let rx_irq = device.alloc_irq();
+    let tx_irq = device.alloc_irq();
+
+    let rx_queue = device.transport.setup_queue(&rx_irq).unwrap();
+    let tx_queue = device.transport.setup_queue(&tx_irq).unwrap();
 
     device.transport.run_device();
 
     let mut name = pci_config.func.name();
     name.push_str("_virtio_net");
 
-    let device = VirtioNet::new(mac_address, rx_queue, tx_queue);
+    let device = VirtioNet::new(mac_address, rx_queue.clone(), tx_queue.clone());
     let mut scheme = NetworkScheme::new(
         move || {
             //TODO: do device init in this function to prevent hangs
@@ -117,19 +120,56 @@ fn daemon(
         format!("network.{name}"),
     );
 
-    let mut event_queue = File::open("/scheme/event")?;
-    event_queue.write(&syscall::Event {
-        id: scheme.event_handle().raw(),
-        flags: syscall::EVENT_READ,
-        data: 0,
-    })?;
+    event::user_data! {
+        enum EventSource {
+            Rx,
+            Tx,
+            Scheme
+        }
+    }
+
+    let event_queue = EventQueue::<EventSource>::new().unwrap();
+
+    event_queue
+        .subscribe(
+            scheme.event_handle().raw(),
+            EventSource::Scheme,
+            EventFlags::READ,
+        )
+        .unwrap();
+
+    event_queue
+        .subscribe(
+            rx_irq.irq_handle().as_raw_fd() as usize,
+            EventSource::Rx,
+            EventFlags::READ,
+        )
+        .unwrap();
+
+    event_queue
+        .subscribe(
+            tx_irq.irq_handle().as_raw_fd() as usize,
+            EventSource::Tx,
+            EventFlags::READ,
+        )
+        .unwrap();
 
     libredox::call::setrens(0, 0).expect("virtio-netd: failed to enter null namespace");
 
     scheme.tick()?;
 
-    loop {
-        event_queue.read(&mut [0; size_of::<syscall::Event>()])?; // Wait for event
-        scheme.tick()?;
+    for event in event_queue.iter() {
+        let event = event.unwrap();
+        match event.user_data {
+            EventSource::Scheme => scheme.tick()?,
+            // These are MSI-X interrupts so unmasking them by writing to the IRQ scheme is not
+            // required.
+            EventSource::Rx => {
+                scheme.notify_readers().unwrap();
+            }
+            EventSource::Tx => while let Some(_) = tx_queue.pop_completed() {},
+        }
     }
+
+    unreachable!()
 }
