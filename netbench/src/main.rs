@@ -921,10 +921,23 @@ mod schemert {
             let _ = fd.read(&mut buf); // warm up
         }
         let mut rd = Vec::with_capacity(n);
+        let mut dumped = false;
         for _ in 0..n {
             let t = now_ns();
             let _ = fd.read(&mut buf);
-            rd.push(now_ns() - t);
+            let d = now_ns() - t;
+            rd.push(d);
+            if d > 300_000_000 && !dumped {
+                // A request took >300 ms: grab the kernel's scheduler trace (feature sched_trace) right away.
+                dumped = true;
+                match std::fs::read("/scheme/sys/schedtrace") {
+                    Ok(v) => {
+                        let _ = std::fs::write("/tmp/sched.dump", &v);
+                        println!("SCHEMERT STALL {} ms: request started at {t} ns, trace of {} bytes saved to /tmp/sched.dump", d / 1_000_000, v.len());
+                    }
+                    Err(e) => println!("SCHEMERT STALL {} ms (no schedtrace: {e})", d / 1_000_000),
+                }
+            }
         }
         stats(&format!("{label} read({bytes}B)"), rd);
         let mut wr = Vec::with_capacity(n);
@@ -1071,6 +1084,13 @@ fn main() {
             do_acceptloop(port, max, mode)
         }
         "noop" => Ok(()),
+        "mapxfer" => {
+            #[cfg(target_os = "redox")]
+            do_mapxfer(rest.first().and_then(|s| s.parse().ok()).unwrap_or(2000));
+            #[cfg(not(target_os = "redox"))]
+            eprintln!("mapxfer is Redox-only");
+            Ok(())
+        }
         "schemert" => {
             #[cfg(target_os = "redox")]
             schemert::run(rest);
@@ -1100,5 +1120,108 @@ fn main() {
     if let Err(e) = res {
         eprintln!("netbench: error: {e}");
         std::process::exit(1);
+    }
+}
+
+/// `mapxfer [N]`: cost of handing a 32 KiB buffer group from one owner to another by mapping (copy plan step 3,
+/// old-tracker#8): per hand-off, mmap of a scheme-backed file (shm: a scheme round trip for mmap_prep), touching
+/// each of its 8 pages (page faults), and munmap (TLB shootdown). Compared with an anonymous mapping, and followed by
+/// the stale-pointer test: a write through a pointer after munmap must fault (the child dies by a signal).
+#[cfg(target_os = "redox")]
+fn do_mapxfer(n: usize) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+        fn fork() -> i32;
+        fn _exit(code: i32) -> !;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    }
+    const LEN: usize = 32768;
+    const RW: i32 = 6; // PROT_READ | PROT_WRITE on Redox
+    let now = || {
+        let mut ts = [0i64; 2];
+        extern "C" {
+            fn clock_gettime(id: i32, ts: *mut i64) -> i32;
+        }
+        unsafe { clock_gettime(1, ts.as_mut_ptr()) };
+        ts[0] as u64 * 1_000_000_000 + ts[1] as u64
+    };
+    let file = match std::fs::OpenOptions::new().read(true).write(true).create(true).open("/scheme/shm/mapxfer") {
+        Ok(f) => f,
+        Err(e) => {
+            println!("mapxfer: cannot open /scheme/shm/mapxfer: {e}");
+            return;
+        }
+    };
+    if let Err(e) = file.set_len(LEN as u64) {
+        println!("mapxfer: set_len: {e}");
+        return;
+    }
+    let fd = file.as_raw_fd();
+    let med = |v: &mut Vec<u64>| {
+        v.sort();
+        (v[v.len() / 2], v[v.len() * 9 / 10])
+    };
+    for (label, flags, mfd) in [("shm (scheme-backed, MAP_SHARED)", 1, fd), ("anonymous", 0x22, -1)] {
+        let (mut tm, mut tt, mut tu) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..n {
+            let t0 = now();
+            let p = unsafe { mmap(std::ptr::null_mut(), LEN, RW, flags, mfd, 0) };
+            let t1 = now();
+            if (p as isize) == -1 || p.is_null() {
+                println!("mapxfer: mmap failed for {label}");
+                break;
+            }
+            for page in 0..LEN / 4096 {
+                unsafe { std::ptr::write_volatile(p.add(page * 4096), 1) };
+            }
+            let t2 = now();
+            unsafe { munmap(p, LEN) };
+            let t3 = now();
+            tm.push(t1 - t0);
+            tt.push(t2 - t1);
+            tu.push(t3 - t2);
+        }
+        if tm.is_empty() {
+            continue;
+        }
+        let (m50, m90) = med(&mut tm);
+        let (t50, t90) = med(&mut tt);
+        let (u50, u90) = med(&mut tu);
+        println!(
+            "mapxfer {label}: 32 KiB, {n} hand-offs: mmap p50={m50} p90={m90} ns | touch 8 pages p50={t50} p90={t90} ns | munmap p50={u50} p90={u90} ns | total p50={} ns",
+            m50 + t50 + u50
+        );
+    }
+    // Stale pointer: after munmap, a write must fault. A control child writes through a pointer that was never
+    // mapped; the stale-pointer child must end exactly like the control (and not like a clean exit).
+    let run_child = |stale: bool| -> i32 {
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            if stale {
+                let p = unsafe { mmap(std::ptr::null_mut(), LEN, RW, 1, fd, 0) };
+                if (p as isize) == -1 || p.is_null() {
+                    unsafe { _exit(3) };
+                }
+                unsafe { std::ptr::write_volatile(p, 1) };
+                unsafe { munmap(p, LEN) };
+                unsafe { std::ptr::write_volatile(p, 2) }; // must fault
+            } else {
+                unsafe { std::ptr::write_volatile(0x5000_0000_0000usize as *mut u8, 2) }; // never mapped: faults
+            }
+            unsafe { _exit(0) } // only if the write succeeded
+        }
+        let mut status = 0i32;
+        unsafe { waitpid(pid, &mut status, 0) };
+        status
+    };
+    let control = run_child(false);
+    let stale = run_child(true);
+    println!("mapxfer stale-pointer test: control (write to unmapped address) status={control:#x}, stale write status={stale:#x}");
+    if stale != 0 && stale == control {
+        println!("mapxfer stale-pointer test: write after munmap FAULTED like the control: PASS");
+    } else {
+        println!("mapxfer stale-pointer test: write after munmap did NOT fault like the control: FAIL");
     }
 }
