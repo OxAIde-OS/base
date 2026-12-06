@@ -164,6 +164,16 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         Ok(())
     }
 
+    fn close_graceful(&mut self) -> bool {
+        // FIN after any queued data; the socket stays until the handshake (and TIME-WAIT) is over.
+        self.close();
+        !matches!(self.state(), TcpState::Closed | TcpState::Listen | TcpState::SynSent)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state() == TcpState::Closed
+    }
+
     fn write_buf(
         &mut self,
         file: &mut SocketFile<Self::DataT>,

@@ -202,6 +202,7 @@ impl Smolnetd {
             let _p = crate::prof::span(crate::prof::S::App);
             self.tcp_scheme.on_scheme_event()?;
         }
+        self.tcp_scheme.reap_lingering();
         let _ = self.poll()?;
         Ok(())
     }
@@ -221,6 +222,7 @@ impl Smolnetd {
             self.last_sweep = ::std::time::Instant::now();
             self.router_device.get_mut().sweep = true;
         }
+        self.tcp_scheme.reap_lingering();
         self.poll()?;
         Ok(())
     }
