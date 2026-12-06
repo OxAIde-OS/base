@@ -122,6 +122,9 @@ fn log_stats(g: &Genet) {
 }
 
 /// Drain the hardware rings, then let netstack's pending reads/writes run.
+/// Tick period when the interrupt works: bounds the stall after a lost interrupt event (old-tracker#22).
+const IRQ_SAFETY_TICK: Duration = Duration::from_millis(20);
+
 fn service_and_tick(scheme: &mut NetworkScheme<Genet>) {
     scheme.adapter_mut().service();
     scheme.tick().expect("genetd: scheme tick failed");
@@ -191,7 +194,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     // Slow tick through a pipe so the single event loop owns the hardware.
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("genetd: failed to create pipe");
-    let period = if irq.is_some() { LINK_POLL } else { Duration::from_millis(2) };
+    // With a working interrupt the tick is only a safety net for an interrupt event that never arrives
+    // (irq_recovered counts them: ~50/h on the Pi 4). A lost event stalls rx until the next tick, so keep it short.
+    let period = if irq.is_some() { IRQ_SAFETY_TICK } else { Duration::from_millis(2) };
     thread::Builder::new()
         .name("genetd-tick".into())
         .spawn(move || loop {
