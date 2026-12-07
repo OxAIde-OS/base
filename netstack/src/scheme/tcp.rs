@@ -41,6 +41,26 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         smoltcp::socket::tcp::Socket::can_recv(self)
     }
 
+    fn close_graceful(&mut self) -> bool {
+        use smoltcp::socket::tcp::State;
+        match smoltcp::socket::tcp::Socket::state(self) {
+            State::Closed | State::TimeWait => false,
+            _ => {
+                // send our FIN so the peer sees EOF instead of waiting forever
+                smoltcp::socket::tcp::Socket::close(self);
+                true
+            }
+        }
+    }
+
+    fn is_dead(&self) -> bool {
+        use smoltcp::socket::tcp::State;
+        matches!(
+            smoltcp::socket::tcp::Socket::state(self),
+            State::Closed | State::TimeWait
+        )
+    }
+
     fn may_recv(&self) -> bool {
         self.may_recv()
     }

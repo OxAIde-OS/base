@@ -189,6 +189,19 @@ where
     /// Whether the handle should be reported readable because nothing
     /// more can arrive (end of stream). Listening sockets never are: for
     /// them readable means a connection to accept (`can_recv`).
+    /// Called when the last reference to the socket is closed. Return true if the socket
+    /// must stay in the set (lingering) until `is_dead`, e.g. a TCP socket that has to
+    /// transmit its FIN: removing it at once drops it silently and the peer never sees
+    /// EOF (an aborted pre-auth ssh connection then leaves sshd-auth waiting forever, #18).
+    fn close_graceful(&mut self) -> bool {
+        false
+    }
+
+    /// A lingering socket can be removed once this is true.
+    fn is_dead(&self) -> bool {
+        true
+    }
+
     fn at_eof(&self, _data: &Self::DataT) -> bool {
         !self.may_recv()
     }
@@ -292,6 +305,8 @@ where
     pub socket_set: Rc<RefCell<SocketSet>>,
     pub scheme_file: Socket,
     scheme_data: SocketT::SchemeDataT,
+    /// Closed handles whose socket still has to finish its close handshake.
+    lingering: Vec<(SocketHandle, std::time::Instant)>,
     _phantom_socket: PhantomData<SocketT>,
 }
 
@@ -311,6 +326,7 @@ where
             ref_counts: BTreeMap::new(),
             socket_set,
             scheme_data: SocketT::new_scheme_data(),
+            lingering: Vec::new(),
             scheme_file,
             _phantom_socket: PhantomData,
             context: Context { iface, route_table },
@@ -318,6 +334,23 @@ where
         let cap_id = scheme.scheme_root()?;
         register_scheme_inner(&scheme.scheme_file, name, cap_id)?;
         Ok(scheme)
+    }
+
+    /// Remove closed sockets that finished their close handshake (or took over 30 s).
+    pub fn reap_lingering(&mut self) {
+        if self.lingering.is_empty() {
+            return;
+        }
+        let mut socket_set = self.socket_set.borrow_mut();
+        self.lingering.retain(|&(handle, since)| {
+            let socket = socket_set.get_mut::<SocketT>(handle);
+            if socket.is_dead() || since.elapsed() > std::time::Duration::from_secs(30) {
+                socket_set.remove(handle);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub fn handle_block(&mut self, op: &Op) -> SyscallResult<Option<TimeSpec>> {
@@ -699,7 +732,11 @@ where
                 };
 
                 if remove {
-                    socket_set.remove(socket_handle);
+                    if socket_set.get_mut::<SocketT>(socket_handle).close_graceful() {
+                        self.lingering.push((socket_handle, std::time::Instant::now()));
+                    } else {
+                        socket_set.remove(socket_handle);
+                    }
                 }
             }
         }

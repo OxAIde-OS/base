@@ -508,6 +508,7 @@ where
 
     #[expect(clippy::useless_conversion, reason = "cur_time.tv_nsec is i32 on i586")]
     pub fn notify_sockets(&mut self) -> Result<()> {
+        self.reap_lingering();
         let cur_time = libredox::call::clock_gettime(flag::CLOCK_MONOTONIC)
             .map_err(|e| Error::from_syscall_error(e.into(), "Can't get time"))?;
 
