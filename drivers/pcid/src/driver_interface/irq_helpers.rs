@@ -128,7 +128,7 @@ fn allocate_aligned_interrupt_vectors(
     let mut index = 0;
     let mut first = None;
 
-    while let Some(number) = available_irq_numbers.next() {
+    for number in available_irq_numbers {
         let number = number?;
 
         // Skip until a suitable alignment is found.

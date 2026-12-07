@@ -13,7 +13,7 @@ pub(crate) fn report_len(
 ) -> usize {
     match endp_int_in_opt {
         Some((_endp_num, endp_desc)) => endp_desc.max_packet_size as usize,
-        None => handler.total_byte_length as usize,
+        None => handler.total_byte_length,
     }
 }
 

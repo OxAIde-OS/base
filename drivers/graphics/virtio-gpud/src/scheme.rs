@@ -272,7 +272,7 @@ impl<'a> VirtGpuAdapter<'a> {
         let sgl = sgl::Sgl::new(fb_size)?;
 
         unsafe {
-            core::ptr::write_bytes(sgl.as_ptr() as *mut u8, 255, fb_size);
+            core::ptr::write_bytes(sgl.as_ptr(), 255, fb_size);
         }
 
         // Create a host resource using `VIRTIO_GPU_CMD_RESOURCE_CREATE_2D`.
@@ -345,11 +345,7 @@ impl<'a> VirtGpuAdapter<'a> {
             let (width, height) = (64, 64);
             let (cursor, stride) = self.create_dumb_buffer_inner(width, height).await.unwrap();
             unsafe {
-                core::ptr::write_bytes(
-                    cursor.sgl.as_ptr() as *mut u8,
-                    0,
-                    (stride * height) as usize,
-                );
+                core::ptr::write_bytes(cursor.sgl.as_ptr(), 0, (stride * height) as usize);
             }
             self.hidden_cursor = Some(Arc::new(cursor));
         }
@@ -450,9 +446,7 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
         buffer.sgl.as_ptr()
     }
 
-    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {
-        ()
-    }
+    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {}
 
     fn set_crtc(
         &mut self,
@@ -489,7 +483,7 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
 
                 if plane.driver_data.is_cursor {
                     if let Some(new_fb) = &new_plane_state.fb {
-                        if damage.map_or(true, |damage| damage.width != 0 && damage.height != 0)
+                        if damage.is_none_or(|damage| damage.width != 0 && damage.height != 0)
                             || plane.state.lock().unwrap().fb.as_ref() != Some(new_fb)
                         {
                             self.update_cursor(

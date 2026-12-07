@@ -88,6 +88,6 @@ impl HidDescriptor {
                 _ => (),
             }
         }
-        return Err(anyhow!("No Report descriptor found"));
+        Err(anyhow!("No Report descriptor found"))
     }
 }

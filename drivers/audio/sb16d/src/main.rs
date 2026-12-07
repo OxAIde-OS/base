@@ -1,4 +1,4 @@
-use std::{env, usize};
+use std::env;
 
 use event::{user_data, EventQueue};
 use libredox::{flag, Fd};

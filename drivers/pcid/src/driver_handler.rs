@@ -242,9 +242,9 @@ impl<'a> DriverHandler<'a> {
                         }
                         PcidClientResponse::SetFeatureInfo(PciFeature::Msi)
                     } else {
-                        return PcidClientResponse::Error(
-                            PcidServerResponseError::NonexistentFeature(PciFeature::Msi),
-                        );
+                        PcidClientResponse::Error(PcidServerResponseError::NonexistentFeature(
+                            PciFeature::Msi,
+                        ))
                     }
                 }
                 SetFeatureInfo::MsiX { function_mask } => {
@@ -261,22 +261,22 @@ impl<'a> DriverHandler<'a> {
                         }
                         PcidClientResponse::SetFeatureInfo(PciFeature::MsiX)
                     } else {
-                        return PcidClientResponse::Error(
-                            PcidServerResponseError::NonexistentFeature(PciFeature::MsiX),
-                        );
+                        PcidClientResponse::Error(PcidServerResponseError::NonexistentFeature(
+                            PciFeature::MsiX,
+                        ))
                     }
                 }
                 _ => unreachable!(),
             },
             PcidClientRequest::ReadConfig(offset) => {
                 let value = unsafe { self.pcie.read(self.func.addr, offset) };
-                return PcidClientResponse::ReadConfig(value);
+                PcidClientResponse::ReadConfig(value)
             }
             PcidClientRequest::WriteConfig(offset, value) => {
                 unsafe {
                     self.pcie.write(self.func.addr, offset, value);
                 }
-                return PcidClientResponse::WriteConfig;
+                PcidClientResponse::WriteConfig
             }
             _ => unreachable!(),
         }

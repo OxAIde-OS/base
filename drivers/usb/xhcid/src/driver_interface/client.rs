@@ -170,7 +170,7 @@ impl XhciClientHandle {
                 }
             }
             DeviceReqData::Out(buf) => {
-                let bytes_read = file.write(&buf)?;
+                let bytes_read = file.write(buf)?;
 
                 if bytes_read != buf.len() {
                     return Err(XhciClientHandleError::InvalidResponse(Invalid(
@@ -238,7 +238,7 @@ impl XhciEndpHandle {
         let mut ctl_buffer = [0u8; 256];
         let ctl_bytes_read = self.ctl.read(&mut ctl_buffer)?;
 
-        let ctl_res = serde_json::from_slice(&ctl_buffer[..ctl_bytes_read as usize])?;
+        let ctl_res = serde_json::from_slice(&ctl_buffer[..ctl_bytes_read])?;
         Ok(ctl_res)
     }
     pub fn reset(&mut self, no_clear_feature: bool) -> result::Result<(), XhciClientHandleError> {
