@@ -213,10 +213,7 @@ impl IntelHDA {
     pub fn init(&mut self) -> Result<()> {
         self.reset_controller()?;
 
-        let use_immediate_command_interface = match self.vend_prod {
-            0x8086_2668 => false,
-            _ => true,
-        };
+        let use_immediate_command_interface = !matches!(self.vend_prod, 0x8086_2668);
 
         self.cmd.init(use_immediate_command_interface)?;
         self.init_interrupts();
@@ -638,8 +635,8 @@ impl IntelHDA {
     pub fn dump_codec(&self, codec: u8) -> String {
         let mut string = String::new();
 
-        for (_, widget) in self.widget_map.iter() {
-            let _ = writeln!(string, "{}", widget);
+        for widget in self.widget_map.values() {
+            let _ = writeln!(string, "{widget}");
         }
 
         string
@@ -984,10 +981,7 @@ impl IntelHDA {
             }
         };
 
-        let chunk = match consumer.pop() {
-            Ok(chunk) => chunk,
-            Err(_) => [(0, 0); HW_BUFFER_SIZE],
-        };
+        let chunk = consumer.pop().unwrap_or([(0, 0); HW_BUFFER_SIZE]);
 
         let buf_ptr = chunk.as_ptr() as *const u8;
         let buf_len = size_of_val(&chunk);

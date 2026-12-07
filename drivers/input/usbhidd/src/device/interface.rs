@@ -23,8 +23,8 @@ pub(crate) fn open(scheme: String, port: PortId) -> Result<(XhciClientHandle, De
 
     log::info!(
         "USB HID driver: {:?} serial {:?}",
-        desc.product_str.as_ref().map(|s| s.as_str()).unwrap_or(""),
-        desc.serial_str.as_ref().map(|s| s.as_str()).unwrap_or(""),
+        desc.product_str.as_deref().unwrap_or(""),
+        desc.serial_str.as_deref().unwrap_or(""),
     );
 
     log::debug!("{:X?}", desc);
@@ -53,7 +53,7 @@ pub(crate) fn select(desc: &DevDesc, interface_num: u8) -> Result<(ConfDesc, Sel
                                     endp_desc.ty(),
                                     endp_desc.direction()
                                 );
-                                endp_int_in_opt = Some((endp_count, endp_desc.clone()));
+                                endp_int_in_opt = Some((endp_count, *endp_desc));
                             }
                             (EndpointTy::Interrupt, EndpDirection::Out)
                                 if endp_int_out_opt.is_none() =>
@@ -64,7 +64,7 @@ pub(crate) fn select(desc: &DevDesc, interface_num: u8) -> Result<(ConfDesc, Sel
                                     endp_desc.ty(),
                                     endp_desc.direction()
                                 );
-                                endp_int_out_opt = Some((endp_count, endp_desc.clone()));
+                                endp_int_out_opt = Some((endp_count, *endp_desc));
                             }
                             _ => {
                                 log::warn!(

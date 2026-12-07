@@ -100,7 +100,7 @@ impl<'a> Iterator for BosDevDescIter<'a> {
     type Item = (BosDevDescriptorBase, &'a [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(desc) = plain::from_bytes::<BosDevDescriptorBase>(self.bytes).ok() {
+        if let Ok(desc) = plain::from_bytes::<BosDevDescriptorBase>(self.bytes) {
             if desc.len as usize > self.bytes.len() {
                 return None;
             };
@@ -108,7 +108,7 @@ impl<'a> Iterator for BosDevDescIter<'a> {
             self.bytes = &self.bytes[desc.len as usize..];
             Some((*desc, bytes_ret))
         } else {
-            return None;
+            None
         }
     }
 }
@@ -123,16 +123,10 @@ pub enum BosAnyDevDesc {
 
 impl BosAnyDevDesc {
     pub fn is_superspeed(&self) -> bool {
-        match self {
-            Self::SuperSpeed(_) => true,
-            _ => false,
-        }
+        matches!(self, Self::SuperSpeed(_))
     }
     pub fn is_superspeedplus(&self) -> bool {
-        match self {
-            Self::SuperSpeedPlus(_) => true,
-            _ => false,
-        }
+        matches!(self, Self::SuperSpeedPlus(_))
     }
 }
 
@@ -165,7 +159,7 @@ impl<'a> Iterator for BosAnyDevDescIter<'a> {
             ))
         } else if base.cap_ty == 0 {
             // TODO
-            return None;
+            None
         } else {
             log::warn!("unknown USB device capability of type: {:#x}", base.cap_ty);
             Some(BosAnyDevDesc::Unknown)

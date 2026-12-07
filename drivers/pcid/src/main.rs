@@ -212,15 +212,13 @@ fn enable_function(
             .interrupt_map
             .iter()
             .find(|x| x.addr == addr[0..3] && x.interrupt == addr[3]);
-        let phandled = if let Some(mapping) = mapping {
-            Some((
+        let phandled = mapping.map(|mapping| {
+            (
                 mapping.parent_phandle,
                 mapping.parent_interrupt,
                 mapping.parent_interrupt_cells,
-            ))
-        } else {
-            None
-        };
+            )
+        });
         if mapping.is_some() {
             debug!("found mapping: addr={:?} => {:?}", addr, phandled);
         }

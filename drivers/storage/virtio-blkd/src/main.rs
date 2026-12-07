@@ -49,7 +49,7 @@ pub struct BlockDeviceConfig(Weak<dyn Transport>);
 impl BlockDeviceConfig {
     #[inline]
     fn new(tranport: &Arc<dyn Transport>) -> Self {
-        Self(Arc::downgrade(&tranport))
+        Self(Arc::downgrade(tranport))
     }
 
     pub fn load_config<T>(&self, ty: DeviceConfigTy) -> T
