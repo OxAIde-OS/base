@@ -32,6 +32,11 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
     }
 
     fn can_recv(&mut self, data: &Self::DataT) -> bool {
+        if let Some(endpoint) = *data {
+            // A listening handle whose smoltcp socket fell back to Closed (a connection aborted before it
+            // was accepted can leave it there) would refuse every new SYN: listen again.
+            relisten_if_closed(self, endpoint);
+        }
         if data.is_some() {
             // A listening handle: readable once a connection is waiting
             // to be accepted. (Reporting it readable all the time made
@@ -244,6 +249,10 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
                         return Err(SyscallError::new(syscall::EINVAL));
                     };
 
+                    {
+                        let mut socket = socket_set.get_mut::<TcpSocket>(socket_handle);
+                        relisten_if_closed(&mut *socket, listen_enpoint);
+                    }
                     if !is_active {
                         // Socket listening but no connection received
                         if tcp_handle.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
@@ -466,4 +475,12 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
 /// (`is_active()`), and a read that follows at once (fast CPU/NIC) used to see `!may_recv()` and return 0.
 fn handshaking(socket: &TcpSocket) -> bool {
     matches!(socket.state(), TcpState::SynReceived | TcpState::SynSent)
+}
+
+/// Put a listener's socket back into LISTEN if it was closed under it (aborted connection), see `can_recv`.
+fn relisten_if_closed(socket: &mut TcpSocket<'_>, endpoint: IpListenEndpoint) {
+    if socket.state() == TcpState::Closed {
+        log::warn!("tcp: listener on {} was closed, listening again", endpoint);
+        let _ = socket.listen(endpoint);
+    }
 }
