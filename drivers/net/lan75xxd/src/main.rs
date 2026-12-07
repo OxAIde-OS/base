@@ -52,6 +52,17 @@ static GATE_WAITING: AtomicU64 = AtomicU64::new(0);
 static GATE_NEXT: AtomicU64 = AtomicU64::new(0);
 static GATE_MAX_SEQ: AtomicU64 = AtomicU64::new(0);
 static GATE_FORCED: AtomicU64 = AtomicU64::new(0);
+/// Queue depth gauges for the stats line (old-tracker#27): current rx/tx queue lengths (updated when frames
+/// are queued), their peaks per 30 s, the gate's ready-set size (peak), and the time rx workers spent waiting
+/// at the order gate (sum / count / max, microseconds).
+static RXQ_LEN: AtomicU64 = AtomicU64::new(0);
+static RXQ_PEAK: AtomicU64 = AtomicU64::new(0);
+static TXQ_LEN: AtomicU64 = AtomicU64::new(0);
+static TXQ_PEAK: AtomicU64 = AtomicU64::new(0);
+static GATE_READY_PEAK: AtomicU64 = AtomicU64::new(0);
+static GATE_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static GATE_WAIT_N: AtomicU64 = AtomicU64::new(0);
+static GATE_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
 
 mod device;
 mod framing;
@@ -105,7 +116,12 @@ impl NetworkAdapter for UsbEthernet {
     }
 
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
-        let Some(frame) = self.rx_queue.lock().unwrap().pop_front() else {
+        let (popped, left) = {
+            let mut q = self.rx_queue.lock().unwrap();
+            (q.pop_front(), q.len() as u64)
+        };
+        RXQ_LEN.store(left, Ordering::Relaxed);
+        let Some(frame) = popped else {
             return Ok(None);
         };
         RX_DELIVERED.fetch_add(1, Ordering::Relaxed);
@@ -127,6 +143,8 @@ impl NetworkAdapter for UsbEthernet {
             return Ok(buf.len());
         }
         frames.push_back(buf.to_vec());
+        TXQ_LEN.store(frames.len() as u64, Ordering::Relaxed);
+        TXQ_PEAK.fetch_max(frames.len() as u64, Ordering::Relaxed);
         drop(frames);
         self.tx.ready.notify_one();
         Ok(buf.len())
@@ -349,6 +367,8 @@ fn rx_deliver(
                 driver_network::lat::frame("d_rx", frame);
                 q.push_back(frame.to_vec());
                 new_frames += 1;
+                RXQ_LEN.store(q.len() as u64, Ordering::Relaxed);
+                RXQ_PEAK.fetch_max(q.len() as u64, Ordering::Relaxed);
             }
         });
         RX_FRAMES.fetch_add(stats.frames as u64, Ordering::Relaxed);
@@ -444,6 +464,8 @@ fn rx_pipeline_worker(
         let mut st = order.state.lock().unwrap();
         st.ready.insert(seq);
         GATE_MAX_SEQ.fetch_max(seq, Ordering::Relaxed);
+        GATE_READY_PEAK.fetch_max(st.ready.len() as u64, Ordering::Relaxed);
+        let gate_t0 = std::time::Instant::now();
         let mut waited = Duration::ZERO;
         loop {
             let lowest = st.ready.first() == Some(&seq);
@@ -472,6 +494,12 @@ fn rx_pipeline_worker(
             }
             GATE_WAITING.fetch_sub(1, Ordering::Relaxed);
         }
+        {
+            let us = gate_t0.elapsed().as_micros() as u64;
+            GATE_WAIT_US.fetch_add(us, Ordering::Relaxed);
+            GATE_WAIT_N.fetch_add(1, Ordering::Relaxed);
+            GATE_WAIT_MAX_US.fetch_max(us, Ordering::Relaxed);
+        }
         // Deliver while holding the order lock so the next one can't pass us.
         rx_deliver(&buf[8..8 + len], &queue, &mut wake, &wake_pending);
         st.ready.remove(&seq);
@@ -491,7 +519,7 @@ fn link_thread(dev: Lan75xx, link_up: Arc<AtomicBool>, initial: Option<device::L
         ticks += 1;
         if ticks % 30 == 0 {
             log::info!(
-                "stats: rx xfers {} bytes {} frames {} malformed {} bad-fcs {} errors {} delivered {}; tx calls {} dropped {} frames {} in {} transfers, errors {}; main events {} (rx pipe {}) link {}; rx gate: waiting {} next {} max seq {} forced {}",
+                "stats: rx xfers {} bytes {} frames {} malformed {} bad-fcs {} errors {} delivered {}; tx calls {} dropped {} frames {} in {} transfers, errors {}; main events {} (rx pipe {}) link {}; rx gate: waiting {} next {} max seq {} forced {}; queues: rx {} (peak {}) tx {} (peak {}); gate ready peak {}, wait avg {} us max {} us over {} transfers",
                 RX_XFERS.load(Ordering::Relaxed),
                 RX_BYTES.load(Ordering::Relaxed),
                 RX_FRAMES.load(Ordering::Relaxed),
@@ -511,6 +539,17 @@ fn link_thread(dev: Lan75xx, link_up: Arc<AtomicBool>, initial: Option<device::L
                 GATE_NEXT.load(Ordering::Relaxed),
                 GATE_MAX_SEQ.load(Ordering::Relaxed),
                 GATE_FORCED.load(Ordering::Relaxed),
+                RXQ_LEN.load(Ordering::Relaxed),
+                RXQ_PEAK.swap(0, Ordering::Relaxed),
+                TXQ_LEN.load(Ordering::Relaxed),
+                TXQ_PEAK.swap(0, Ordering::Relaxed),
+                GATE_READY_PEAK.swap(0, Ordering::Relaxed),
+                {
+                    let (s, n) = (GATE_WAIT_US.swap(0, Ordering::Relaxed), GATE_WAIT_N.swap(0, Ordering::Relaxed));
+                    if n == 0 { 0 } else { s / n }
+                },
+                GATE_WAIT_MAX_US.swap(0, Ordering::Relaxed),
+                GATE_WAIT_N.load(Ordering::Relaxed),
             );
         }
         match dev.poll_link() {

@@ -256,6 +256,7 @@ impl<const N: usize> IrqReactor<N> {
         let (mut wakeups, mut irqs, mut last_report) = (0u64, 0u64, std::time::Instant::now());
         loop {
             let event = event_queue.next_event().unwrap();
+            let loop_t0 = crate::stats::now_ns();
             self.dump_if_requested(event_trb_index);
             if event.fd == timer_fd {
                 crate::stats::inc(&crate::stats::WAKE_TIMER);
@@ -301,10 +302,16 @@ impl<const N: usize> IrqReactor<N> {
             {
                 let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
                 loop {
+                    let ev_t0 = crate::stats::now_ns();
                     match self.process_one_event(&mut event_ring, &mut event_trb_index) {
                         EventProcessResult::NoEvent => break,
                         EventProcessResult::EventRingFull => break,
-                        EventProcessResult::RegularEvent => {}
+                        EventProcessResult::RegularEvent => {
+                            let dt = crate::stats::now_ns() - ev_t0;
+                            crate::stats::add(&crate::stats::EV_NS_SUM, dt);
+                            crate::stats::inc(&crate::stats::EV_N);
+                            crate::stats::max(&crate::stats::EV_NS_MAX, dt);
+                        }
                     }
                 }
             }
@@ -333,8 +340,10 @@ impl<const N: usize> IrqReactor<N> {
             if pending {
                 irqs += 1;
             }
+            self.note_gauges(loop_t0);
             if last_report.elapsed() >= std::time::Duration::from_secs(30) {
                 info!("IRQ reactor: {wakeups} wakeups, {irqs} interrupts in 30 s");
+                self.log_state_kinds();
                 crate::stats::report();
                 wakeups = 0;
                 irqs = 0;
@@ -345,6 +354,51 @@ impl<const N: usize> IrqReactor<N> {
                 let _ = self.irq_file.as_mut().unwrap().irq_handle().write(&count);
             }
         }
+    }
+
+    /// Per-wake-up gauges for the stats line (old-tracker#27).
+    fn note_gauges(&self, loop_t0: u64) {
+        use crate::stats::*;
+        let (sl, el) = (self.states.len() as u64, self.early_events.len() as u64);
+        STATES_LEN.store(sl, std::sync::atomic::Ordering::Relaxed);
+        EARLY_LEN.store(el, std::sync::atomic::Ordering::Relaxed);
+        max(&STATES_MAX, sl);
+        max(&EARLY_MAX, el);
+        let dt = now_ns() - loop_t0;
+        add(&LOOP_NS_SUM, dt);
+        inc(&LOOP_N);
+        max(&LOOP_NS_MAX, dt);
+    }
+
+    /// Once per stats interval: states by kind and the age of the oldest waiter (doorbell rung -> now).
+    fn log_state_kinds(&self) {
+        let (mut cmd, mut xfer, mut other) = (0usize, 0usize, 0usize);
+        let mut oldest = 0u64;
+        let now = crate::stats::now_ns();
+        let mut rings: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for s in &self.states {
+            match s.kind {
+                StateKind::CommandCompletion { .. } => cmd += 1,
+                StateKind::Transfer { ring_id, .. } => {
+                    xfer += 1;
+                    *rings
+                        .entry(format!("p{:?}e{:?}s{}", ring_id.port, ring_id.endpoint_num, ring_id.stream_id))
+                        .or_insert(0) += 1;
+                }
+                StateKind::Other(_) => other += 1,
+            }
+            let rung = s.timing.rung.load(std::sync::atomic::Ordering::Relaxed);
+            if rung != 0 && now > rung {
+                oldest = oldest.max((now - rung) / 1_000_000);
+            }
+        }
+        crate::stats::OLDEST_WAITER_MS.store(oldest, std::sync::atomic::Ordering::Relaxed);
+        info!(
+            "IRQ reactor gauges: states {} (command {cmd}, transfer {xfer}, other {other}), early events {}, oldest waiter {oldest} ms; transfer states per ring: {:?}",
+            self.states.len(),
+            self.early_events.len(),
+            rings
+        );
     }
 
     fn process_one_event(
@@ -734,6 +788,12 @@ impl<const N: usize> IrqReactor<N> {
 
         trace!("ACK TRB {:X?}", trb);
 
+        {
+            let n0 = self.states.len() as u64;
+            crate::stats::add(&crate::stats::SCAN_SUM, n0);
+            crate::stats::inc(&crate::stats::SCAN_N);
+            crate::stats::max(&crate::stats::SCAN_MAX, n0);
+        }
         let mut index = 0;
         while index < self.states.len() {
             trace!("ACK STATE {}: {:X?}", index, self.states[index].kind);

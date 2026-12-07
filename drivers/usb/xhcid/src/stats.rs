@@ -24,7 +24,19 @@ counters!(
     UNMATCHED_TRANSFER_EVENTS, EARLY_DROPPED,
     // Completions that finished before the doorbell time was recorded.
     TIMING_SKIPPED,
+    // Reactor gauges (old-tracker#27): current lengths of `states` / `early_events` (not reset), their maxima,
+    // the ack scan length (= states.len() at each `acknowledge`), per-event processing time and busy time per
+    // reactor wake-up. Max/sum/n counters are reset at each report.
+    STATES_LEN, EARLY_LEN, STATES_MAX, EARLY_MAX,
+    SCAN_SUM, SCAN_N, SCAN_MAX,
+    EV_NS_SUM, EV_N, EV_NS_MAX,
+    LOOP_NS_SUM, LOOP_N, LOOP_NS_MAX,
+    OLDEST_WAITER_MS,
 );
+
+pub fn max(c: &AtomicU64, v: u64) {
+    c.fetch_max(v, Relaxed);
+}
 
 /// Transfer timing buckets: bulk/interrupt IN, OUT, and other (control).
 pub const DIR_IN: usize = 0;
@@ -155,8 +167,20 @@ pub fn report() {
             );
         }
     }
+    let (sn, sm) = (t(&SCAN_N), t(&SCAN_MAX));
+    let ss = t(&SCAN_SUM);
+    let (en, es, em) = (t(&EV_N), t(&EV_NS_SUM), t(&EV_NS_MAX));
+    let (ln, ls, lm) = (t(&LOOP_N), t(&LOOP_NS_SUM), t(&LOOP_NS_MAX));
+    let gauges = format!(
+        "; reactor gauges: states {} (max {}) early {} (max {}) oldest waiter {} ms; ack scan avg {} max {} over {} events; per-event avg {} us max {} us over {}; loop busy {} ms total, avg {} us max {} us over {} wakes",
+        STATES_LEN.load(Relaxed), t(&STATES_MAX), EARLY_LEN.load(Relaxed), t(&EARLY_MAX),
+        OLDEST_WAITER_MS.load(Relaxed),
+        if sn == 0 { 0 } else { ss / sn }, sm, sn,
+        avg(es, en), em / 1000, en,
+        ls / 1_000_000, avg(ls, ln), lm / 1000, ln,
+    );
     log::info!(
-        "stats: requests xfer-in {} xfer-out {} nodata {} other-ctl {}; data reads {} ({} B) writes {} ({} B); json de {} ser {}; reactor wakes irq {} timer {}, events {} (transfer {}: matched waiting {}, buffered early {}, claimed early {}; unmatched {}, early dropped {}){} (timing skipped {})",
+        "stats: requests xfer-in {} xfer-out {} nodata {} other-ctl {}; data reads {} ({} B) writes {} ({} B); json de {} ser {}; reactor wakes irq {} timer {}, events {} (transfer {}: matched waiting {}, buffered early {}, claimed early {}; unmatched {}, early dropped {}){} (timing skipped {}){}",
         t(&REQ_XFER_IN), t(&REQ_XFER_OUT), t(&REQ_XFER_NODATA), t(&REQ_CTL_OTHER),
         t(&DATA_READS), t(&BYTES_IN), t(&DATA_WRITES), t(&BYTES_OUT),
         t(&JSON_DE), t(&JSON_SER),
@@ -165,5 +189,6 @@ pub fn report() {
         t(&UNMATCHED_TRANSFER_EVENTS), t(&EARLY_DROPPED),
         timing,
         t(&TIMING_SKIPPED),
+        gauges,
     );
 }
