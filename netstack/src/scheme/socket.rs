@@ -882,10 +882,10 @@ where
                         .and_modify(|e| *e = e.saturating_sub(1))
                         .or_insert(0);
 
-                    *self
-                        .ref_counts
-                        .entry(new_handle.socket_handle())
-                        .or_insert(0) += 1;
+                    // The listener file now points at the NEW listening socket: count the reference there. (It was
+                    // counted on the accepted socket, which then kept a count of 2 for one file and was never
+                    // freed: stale CLOSE-WAIT sockets matched later connections from a reused client port. ARM 8597a4fb)
+                    *self.ref_counts.entry(socket_handle).or_insert(0) += 1;
 
                     file.socket_handle = socket_handle;
                     file.data = data;
