@@ -398,7 +398,7 @@ impl<const N: usize> Xhci<N> {
     fn port_state_mut(
         &self,
         port: PortId,
-    ) -> Result<chashmap::WriteGuard<'_, PortId, super::PortState<N>>> {
+    ) -> Result<crate::chmap::WriteGuard<'_, PortId, super::PortState<N>>> {
         self.port_states.get_mut(&port).ok_or(Error::new(EBADF))
     }
 

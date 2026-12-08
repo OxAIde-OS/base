@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use chashmap::CHashMap;
+use crate::chmap::CHashMap;
 use common::dma::Dma;
 use common::io::Io;
 use crossbeam_channel::{Receiver, Sender};

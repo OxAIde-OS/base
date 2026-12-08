@@ -44,6 +44,7 @@ use crate::xhci::{InterruptMethod, Xhci};
 pub mod driver_interface;
 
 mod executor;
+mod chmap;
 mod req_track;
 mod spawner;
 mod stats;

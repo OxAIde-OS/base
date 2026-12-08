@@ -115,7 +115,7 @@ impl<const N: usize> Xhci<N> {
         }
     }
 
-    fn port_state(&self, port: PortId) -> Result<chashmap::ReadGuard<'_, PortId, PortState<N>>> {
+    fn port_state(&self, port: PortId) -> Result<crate::chmap::ReadGuard<'_, PortId, PortState<N>>> {
         self.port_states.get(&port).ok_or(Error::new(EBADF))
     }
     async fn configure_endpoints_once(
