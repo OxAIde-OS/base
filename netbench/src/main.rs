@@ -546,6 +546,55 @@ fn do_acceptloop(_port: u16, _max: u64, _mode: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `rstread [PORT=2223] [N=0] [SECS=130]`: blocked readers and RST. Accepts connections; for each, a thread sends a
+/// banner and blocks in a plain read() (no timeout). Prints `rstread: #k read returned <result> after <t> s`.
+/// The client (tools-local/rst-read-client.py) resets or FINs the connection; read() must return at once (ECONNRESET /
+/// 0), not when the login grace of sshd (120 s) ends. A read still blocked after SECS prints `STUCK`.
+fn do_rstread(port: u16, max: u64, secs: u64, mode: &str) -> std::io::Result<()> {
+    let listener = TcpListener::bind(("0.0.0.0", port))?;
+    println!("rstread: listening on port {port}");
+    let mut n = 0u64;
+    let mut hs = Vec::new();
+    while max == 0 || n < max {
+        let (mut conn, peer) = listener.accept()?;
+        n += 1;
+        let k = n;
+        let mode = mode.to_string();
+        hs.push(std::thread::spawn(move || {
+            let _ = conn.write_all(b"SSH-2.0-netbench\r\n");
+            let t0 = Instant::now();
+            // a reader blocked in read(): a helper timer reports STUCK but cannot interrupt it
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let d2 = done.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(secs));
+                if !d2.load(std::sync::atomic::Ordering::SeqCst) {
+                    println!("rstread: #{k} STUCK: read() still blocked after {secs} s");
+                }
+            });
+            let mut b = [0u8; 64];
+            #[cfg(target_os = "redox")]
+            if mode == "poll" {
+                use std::os::fd::AsRawFd;
+                #[repr(C)]
+                struct PollFd { fd: i32, events: i16, revents: i16 }
+                extern "C" { fn poll(fds: *mut PollFd, n: u64, timeout_ms: i32) -> i32; }
+                let mut pfd = PollFd { fd: conn.as_raw_fd(), events: 1, revents: 0 };
+                let pr = unsafe { poll(&mut pfd, 1, -1) };
+                println!("rstread: #{k} poll returned {pr} revents {:#x} after {:.3} s", pfd.revents, t0.elapsed().as_secs_f64());
+            }
+            let r = conn.read(&mut b);
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            match r {
+                Ok(m) => println!("rstread: #{k} {peer} read returned {m} bytes after {:.3} s", t0.elapsed().as_secs_f64()),
+                Err(e) => println!("rstread: #{k} {peer} read returned error {e} after {:.3} s", t0.elapsed().as_secs_f64()),
+            }
+        }));
+    }
+    for h in hs { let _ = h.join(); }
+    Ok(())
+}
+
 /// `forkcow [ROUNDS=200] [MIB=8] [MODE=write|exit|exec]`: copy-on-write check for fork(). The parent fills a heap buffer (and many small
 /// allocations) with a pattern; each round it forks, the child overwrites everything with another pattern after a
 /// short random delay (so it may run on another CPU) and `_exit`s; the parent keeps touching its memory while the
@@ -1145,6 +1194,11 @@ fn main() {
                 _ => usage(),
             };
             do_acceptloop(port, max, mode)
+        }
+        "rstread" => {
+            let a: Vec<u64> = rest.iter().filter_map(|x| x.parse().ok()).collect();
+            let mode = rest.iter().find(|x| x.parse::<u64>().is_err()).map(|x| x.as_str()).unwrap_or("");
+            do_rstread(a.first().copied().unwrap_or(2223) as u16, a.get(1).copied().unwrap_or(0), a.get(2).copied().unwrap_or(130), mode)
         }
         "noop" => Ok(()),
         // `pipes N [SECS]`: create N pipes and keep both ends open for SECS seconds (default: forever); a stand-in
