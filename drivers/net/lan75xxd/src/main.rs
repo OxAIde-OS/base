@@ -72,7 +72,7 @@ use device::Lan75xx;
 
 /// Transfers kept in flight (the LAN75XX_*_INFLIGHT environment variables override; the daemon has no environment on a board).
 const DEFAULT_TX_INFLIGHT: usize = 4;
-const DEFAULT_RX_INFLIGHT: usize = 4;
+const DEFAULT_RX_INFLIGHT: usize = 2;
 
 /// Bulk-in buffer: larger than the burst cap at high speed (37 x 512 bytes)
 /// plus a maximum frame.
