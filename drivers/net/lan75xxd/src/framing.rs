@@ -32,14 +32,54 @@ fn le32(buf: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
 }
 
+/// Slicing-by-8 tables for the IEEE 802.3 CRC-32 (reflected, poly 0xEDB88320), built at compile time: the
+/// bit-at-a-time loop this replaces cost ~50 us per 1.5 KB frame on the Cortex-A53 (more than all the rest of
+/// the receive path), the tables ~1 us.
+const CRC_TABLES: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut n = 0;
+    while n < 256 {
+        let mut s = 1;
+        while s < 8 {
+            let prev = t[s - 1][n];
+            t[s][n] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            s += 1;
+        }
+        n += 1;
+    }
+    t
+};
+
 /// IEEE 802.3 CRC-32 (reflected, poly 0xEDB88320).
 fn crc32(data: &[u8]) -> u32 {
+    let t = &CRC_TABLES;
     let mut crc = !0u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = t[7][(lo & 0xff) as usize]
+            ^ t[6][((lo >> 8) & 0xff) as usize]
+            ^ t[5][((lo >> 16) & 0xff) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][(hi & 0xff) as usize]
+            ^ t[2][((hi >> 8) & 0xff) as usize]
+            ^ t[1][((hi >> 16) & 0xff) as usize]
+            ^ t[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ t[0][((crc ^ u32::from(b)) & 0xff) as usize];
     }
     !crc
 }
@@ -104,6 +144,24 @@ mod tests {
     #[test]
     fn crc_known_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn crc_matches_bitwise() {
+        fn slow(data: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            !crc
+        }
+        let data: Vec<u8> = (0..1600u32).map(|i| (i * 7 + i / 5) as u8).collect();
+        for n in [0, 1, 7, 8, 9, 15, 16, 17, 60, 64, 1514, 1518, 1600] {
+            assert_eq!(crc32(&data[..n]), slow(&data[..n]), "len {n}");
+        }
     }
 
     #[test]
