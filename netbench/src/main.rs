@@ -35,6 +35,45 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
+// App-side syscall accounting for the #23 split measurement: calls and cycles spent inside read()/write() on the data
+// socket (aarch64 virtual counter, no syscall). Printed as an `APP` line by report().
+static SYS_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SYS_CYC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SYS_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[inline(always)]
+fn cyc() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let t: u64;
+        unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack)) };
+        t
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        0
+    }
+}
+fn cfreq() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let f: u64;
+        unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack)) };
+        f.max(1)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        1
+    }
+}
+fn sys_account(t0: u64, asked: usize, got: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SYS_CALLS.fetch_add(1, Relaxed);
+    SYS_CYC.fetch_add(cyc().wrapping_sub(t0), Relaxed);
+    if got < asked {
+        SYS_SHORT.fetch_add(1, Relaxed);
+    }
+}
+
 struct Opts {
     chunk: usize,
     verbose: bool,
@@ -53,6 +92,19 @@ fn parse_size(s: &str) -> Option<u64> {
 
 fn report(test: &str, bytes: u64, dur: Duration, ttfb: Option<Duration>) {
     let secs = dur.as_secs_f64().max(1e-9);
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let c = SYS_CALLS.swap(0, Relaxed);
+        let y = SYS_CYC.swap(0, Relaxed);
+        let sh = SYS_SHORT.swap(0, Relaxed);
+        if c > 0 {
+            let us = y as f64 * 1e6 / cfreq() as f64;
+            println!(
+                "APP test={test} calls={c} short={sh} bytes_per_call={} sys_ms={:.1} us_per_call={:.1} sys_pct_wall={:.1}",
+                bytes / c, us / 1000.0, us / c as f64, us / 1e6 / secs * 100.0
+            );
+        }
+    }
     let mib = bytes as f64 / (1024.0 * 1024.0) / secs;
     let mbit = bytes as f64 * 8.0 / 1e6 / secs;
     match ttfb {
@@ -81,7 +133,9 @@ fn read_all(s: &mut TcpStream, want: Option<u64>, o: &Opts, start: Instant) -> s
             Some(w) => ((w - total) as usize).min(buf.len()),
             None => buf.len(),
         };
+        let t0 = cyc();
         let n = s.read(&mut buf[..max])?;
+        sys_account(t0, max, n);
         if n == 0 {
             break;
         }
@@ -107,7 +161,16 @@ fn write_all_n(s: &mut TcpStream, bytes: u64, o: &Opts) -> std::io::Result<u64> 
     let mut sent = 0u64;
     while left > 0 {
         let n = (left as usize).min(pattern.len());
-        s.write_all(&pattern[..n])?;
+        let mut off = 0;
+        while off < n {
+            let t0 = cyc();
+            let w = s.write(&pattern[off..n])?;
+            sys_account(t0, n - off, w);
+            if w == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            off += w;
+        }
         left -= n as u64;
         sent += n as u64;
         if o.verbose && last_report.elapsed() >= Duration::from_secs(1) {

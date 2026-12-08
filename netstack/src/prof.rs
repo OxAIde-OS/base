@@ -14,7 +14,7 @@ pub const PROF_ON: bool = false;
 pub enum S {
     Event, EvNet, EvTime, EvTcp, EvOther,
     RouterRx, Smoltcp, Dispatch, Notify, Arm, App,
-    ReadSys, WriteSys,
+    ReadSys, WriteSys, ReadEmpty,
     DrvRead, DrvWrite, DrvTick, DrvRxDrain, DrvRxDeliver, DrvUsbTx,
     // extra counters (value-valued: the "total" is a sum of quantities, not time)
     XRxFrames, XRxBatches, XRxBytes, XTxFrames, XTxBatches, XTxBytes,
@@ -23,7 +23,7 @@ pub enum S {
 const NAMES: [&str; S::N as usize] = [
     "event", "ev_net", "ev_time", "ev_tcp", "ev_other",
     "router_rx", "smoltcp", "dispatch", "notify", "arm_timer", "app_sched",
-    "read_sys", "write_sys",
+    "read_sys", "write_sys", "read_empty",
     "drv_read", "drv_write", "drv_tick", "drv_rx_drain", "drv_rx_deliver", "drv_usb_tx",
     "rx_frames", "rx_batches", "rx_bytes", "tx_frames", "tx_batches", "tx_bytes",
 ];
@@ -88,6 +88,16 @@ pub fn ev(e: E) {
 }
 
 pub struct Span(usize, u64);
+
+impl Span {
+    /// Account this span to another stage (e.g. a read that turned out empty).
+    #[inline(always)]
+    pub fn retag(&mut self, s: S) {
+        if self.0 != usize::MAX {
+            self.0 = s as usize;
+        }
+    }
+}
 
 #[inline(always)]
 pub fn span(s: S) -> Span {

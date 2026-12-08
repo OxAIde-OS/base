@@ -131,8 +131,12 @@ impl EthernetLink {
             }
             crate::prof::ev(crate::prof::E::NReadStart);
             let res = {
-                let _p = crate::prof::span(crate::prof::S::ReadSys);
-                self.network_file.read(&mut self.rx_batch)
+                let mut _p = crate::prof::span(crate::prof::S::ReadSys);
+                let r = self.network_file.read(&mut self.rx_batch);
+                if !matches!(r, Ok(n) if n > 0) {
+                    _p.retag(crate::prof::S::ReadEmpty);
+                }
+                r
             };
             crate::prof::ev(crate::prof::E::NReadEnd);
             let n = res?;
