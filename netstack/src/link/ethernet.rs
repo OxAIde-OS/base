@@ -51,6 +51,10 @@ pub struct EthernetLink {
     rx_batch: Vec<u8>,
     rx_len: usize,
     rx_pos: usize,
+    /// The last batch read left room in the buffer, so the driver had no more frames at that moment. Until an event
+    /// or a sweep re-arms the link (`rearm`), `recv()` does not read again: the driver posts a scheme event for
+    /// every frame that arrives after its read was served (its tick checks the queue after serving requests).
+    rx_drained: bool,
     tx_batch: Vec<u8>,
 }
 
@@ -94,6 +98,7 @@ impl EthernetLink {
             rx_batch: Vec::new(),
             rx_len: 0,
             rx_pos: 0,
+            rx_drained: false,
             tx_batch: Vec::new(),
         }
     }
@@ -129,6 +134,9 @@ impl EthernetLink {
                 crate::prof::add(crate::prof::S::XRxFrames, 1);
                 return Ok((start, len.min(Self::MTU)));
             }
+            if self.rx_drained {
+                return Err(std::io::Error::from(ErrorKind::WouldBlock));
+            }
             crate::prof::ev(crate::prof::E::NReadStart);
             let res = {
                 let mut _p = crate::prof::span(crate::prof::S::ReadSys);
@@ -139,11 +147,17 @@ impl EthernetLink {
                 r
             };
             crate::prof::ev(crate::prof::E::NReadEnd);
+            if matches!(&res, Err(e) if e.kind() == ErrorKind::WouldBlock) {
+                self.rx_drained = true;
+            }
             let n = res?;
             crate::prof::add(crate::prof::S::XRxBatches, 1);
             crate::prof::add(crate::prof::S::XRxBytes, n as u64);
             self.rx_len = n;
             self.rx_pos = 0;
+            // The driver stops filling when fewer than a max frame (2 + 2048) bytes remain: more room than that
+            // means it ran out of frames.
+            self.rx_drained = n + 2 + 2048 <= Self::BATCH_BUF;
             if n == 0 {
                 return Err(std::io::Error::from(ErrorKind::WouldBlock));
             }
@@ -551,6 +565,10 @@ impl LinkDevice for EthernetLink {
 
     fn is_remote(&self) -> bool {
         true
+    }
+
+    fn rearm(&mut self) {
+        self.rx_drained = false;
     }
 
     fn can_recv(&self) -> bool {

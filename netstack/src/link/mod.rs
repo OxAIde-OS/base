@@ -34,6 +34,10 @@ pub trait LinkDevice {
         false
     }
 
+    /// A network event (or the periodic sweep) named this device: the driver may hold frames again, so the next
+    /// `recv()` has to ask it even if the last read left it drained.
+    fn rearm(&mut self) {}
+
     fn mac_address(&self) -> Option<EthernetAddress>;
     fn set_mac_address(&mut self, addr: EthernetAddress);
 

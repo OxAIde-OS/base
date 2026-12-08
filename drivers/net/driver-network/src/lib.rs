@@ -156,12 +156,24 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
         // Notify readers about incoming events
         let available_for_read = self.scheme.scheme_data_mut().adapter.available_for_read();
         if available_for_read > 0 {
-            for &handle_id in self.scheme.handle_ids() {
-                post_fevent(
-                    self.handler.socket(),
-                    handle_id,
-                    syscall::flag::EVENT_READ.bits(),
-                )?;
+            // One event per "unread data" period: while the reader has not read since the last event, another
+            // event would only make it do an empty read. A read clears `notified` (so frames that arrive after
+            // it, or that did not fit in its buffer, post a new event); a notification older than RENOTIFY is
+            // posted again in case the reader lost it.
+            let data = self.scheme.scheme_data_mut();
+            let due = match data.notified {
+                None => true,
+                Some(at) => at.elapsed() >= RENOTIFY,
+            };
+            if due {
+                data.notified = Some(std::time::Instant::now());
+                for &handle_id in self.scheme.handle_ids() {
+                    post_fevent(
+                        self.handler.socket(),
+                        handle_id,
+                        syscall::flag::EVENT_READ.bits(),
+                    )?;
+                }
             }
             return Ok(());
         }
@@ -183,13 +195,18 @@ resource_scheme! {
     }
 }
 
+/// A "readable" event older than this is posted again if the data is still unread.
+const RENOTIFY: std::time::Duration = std::time::Duration::from_millis(50);
+
 struct NetworkSchemeData<T: NetworkAdapter> {
     adapter: T,
+    /// When the last "readable" event was posted and no read has happened since.
+    notified: Option<std::time::Instant>,
 }
 
 impl<T: NetworkAdapter> NetworkSchemeData<T> {
     pub fn new(adapter: T) -> Self {
-        Self { adapter }
+        Self { adapter, notified: None }
     }
 }
 
@@ -280,6 +297,7 @@ impl<T: NetworkAdapter> ResourceSync for Batch<T> {
         let _p = prof::span(prof::S::DrvRead);
         prof::ev(prof::E::DReadEnter);
         let _x = ExitEv(prof::E::DReadExit);
+        scheme_data.notified = None;
         let mut pos = 0;
         while buf.len() - pos >= 2 + BATCH_MAX_FRAME {
             let (head, rest) = buf[pos..].split_at_mut(2);
@@ -364,6 +382,7 @@ impl<T: NetworkAdapter> ResourceSync for Data<T> {
         _offset: u64,
         fcntl_flags: u32,
     ) -> Result<usize> {
+        scheme_data.notified = None;
         match scheme_data.adapter.read_packet(buf)? {
             Some(count) => {
                 lat::frame("d_rd", &buf[..count]);

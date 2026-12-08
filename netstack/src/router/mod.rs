@@ -59,6 +59,12 @@ impl Router {
         can_recv
     }
 
+    /// A network event (or the sweep) asked for a read that did not happen or did not finish (the RX buffer was
+    /// full): the driver still holds frames and will not post another event for them.
+    pub fn read_wanted(&self) -> bool {
+        self.sweep || !self.pending.is_empty()
+    }
+
     pub fn poll(&mut self, now: Instant) {
         for dev in self.devices.borrow_mut().iter_mut() {
             if self.rx_buffer.is_full() {
@@ -70,6 +76,8 @@ impl Router {
             if dev.is_remote() && !self.sweep && !self.pending.iter().any(|n| n == dev.name()) {
                 continue;
             }
+            // The event is the "driver has frames" signal: let recv() read it again.
+            dev.rearm();
 
             loop {
                 if self.rx_buffer.is_full() {
