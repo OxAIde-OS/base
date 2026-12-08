@@ -23,6 +23,9 @@ pub struct Router {
     tx_buffer: PacketBuffer,
     devices: Rc<RefCell<DeviceList>>,
     route_table: Rc<RefCell<RouteTable>>,
+    /// Remote devices to read in the next `poll` (set from network events); `sweep` reads all of them.
+    pub pending: Vec<std::rc::Rc<str>>,
+    pub sweep: bool,
 }
 
 impl Router {
@@ -41,6 +44,8 @@ impl Router {
             tx_buffer,
             devices,
             route_table,
+            pending: Vec::new(),
+            sweep: false,
         }
     }
 
@@ -58,6 +63,12 @@ impl Router {
         for dev in self.devices.borrow_mut().iter_mut() {
             if self.rx_buffer.is_full() {
                 break;
+            }
+
+            // A remote device costs a scheme round trip per read: only read it when a network event
+            // named it or on a sweep.
+            if dev.is_remote() && !self.sweep && !self.pending.iter().any(|n| n == dev.name()) {
+                continue;
             }
 
             loop {
@@ -78,6 +89,11 @@ impl Router {
                     .expect("We checked if it was full")
                     .copy_from_slice(buf);
             }
+        }
+        // Keep the request if the router RX buffer was full: the device still holds packets.
+        if !self.rx_buffer.is_full() {
+            self.pending.clear();
+            self.sweep = false;
         }
     }
 

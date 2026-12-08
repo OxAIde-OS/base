@@ -64,6 +64,7 @@ pub struct Smolnetd {
     time_file: File,
 
     socket_set: Rc<RefCell<SocketSet>>,
+    last_sweep: ::std::time::Instant,
     /// Absolute CLOCK_MONOTONIC ms of the earliest timer event registered with the time scheme (i64::MAX: none).
     next_wake_ms: i64,
 
@@ -134,6 +135,7 @@ impl Smolnetd {
             iface: Rc::clone(&iface),
             router_device: network_device,
             socket_set: Rc::clone(&socket_set),
+            last_sweep: ::std::time::Instant::now(),
             next_wake_ms: i64::MAX,
             time_file: unsafe { File::from_raw_fd(time_file.into_raw() as RawFd) },
             ip_scheme: IpScheme::new(
@@ -173,7 +175,12 @@ impl Smolnetd {
         })
     }
 
-    pub fn on_network_scheme_event(&mut self) -> Result<()> {
+    /// `fd` = the adapter whose scheme fired (None: unknown, read every adapter).
+    pub fn on_network_scheme_event(&mut self, fd: Option<usize>) -> Result<()> {
+        match fd.and_then(|fd| self.adapters.name_of_fd(fd)) {
+            Some(name) => self.router_device.get_mut().pending.push(name),
+            None => self.router_device.get_mut().sweep = true,
+        }
         self.poll()?;
         Ok(())
     }
@@ -206,9 +213,13 @@ impl Smolnetd {
         if self.adapters.scan_due() {
             self.scan_adapters();
         }
+        // Safety net for a missed network event: read every adapter every 250 ms.
+        if self.last_sweep.elapsed() >= ::std::time::Duration::from_millis(250) {
+            self.last_sweep = ::std::time::Instant::now();
+            self.router_device.get_mut().sweep = true;
+        }
         self.poll()?;
-        //TODO: Fix network scheme to ensure events are not missed
-        self.on_network_scheme_event()
+        Ok(())
     }
 
     pub fn on_netcfg_scheme_event(&mut self) -> Result<()> {
