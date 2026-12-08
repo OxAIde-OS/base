@@ -85,7 +85,10 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 /// Split one bulk-in transfer into frames (without FCS).
-pub fn parse_rx(buf: &[u8], mut emit: impl FnMut(&[u8])) -> RxStats {
+/// With `check_fcs` false the software CRC is skipped and the chip's own verdict is trusted: the MAC checks
+/// the FCS and flags a bad frame in RX_CMD_A (bit 22, `RX_CMD_A_RED`, counted in `errors` and dropped), and
+/// the USB transfer is CRC-protected. LAN75XX_RX_SWCRC=1 turns the software check back on for debugging.
+pub fn parse_rx(buf: &[u8], check_fcs: bool, mut emit: impl FnMut(&[u8])) -> RxStats {
     let mut stats = RxStats::default();
     let mut off = 0;
     while off + RX_HDR + RX_PAD <= buf.len() {
@@ -100,7 +103,7 @@ pub fn parse_rx(buf: &[u8], mut emit: impl FnMut(&[u8])) -> RxStats {
             stats.errors += 1;
         } else {
             let (data, fcs) = frame.split_at(frame.len() - FCS);
-            if crc32(data).to_le_bytes() == fcs {
+            if !check_fcs || crc32(data).to_le_bytes() == fcs {
                 emit(data);
                 stats.frames += 1;
             } else {
@@ -171,7 +174,7 @@ mod tests {
         let mut buf = record(&a);
         buf.extend(record(&b));
         let mut got = Vec::new();
-        let s = parse_rx(&buf, |f| got.push(f.to_vec()));
+        let s = parse_rx(&buf, true, |f| got.push(f.to_vec()));
         assert_eq!(s.frames, 2);
         assert_eq!(got, vec![a.to_vec(), b.to_vec()]);
     }
@@ -180,7 +183,7 @@ mod tests {
     fn bad_fcs_counted() {
         let mut buf = record(&[0x33u8; 60]);
         buf[20] ^= 1;
-        let s = parse_rx(&buf, |_| {});
+        let s = parse_rx(&buf, true, |_| {});
         assert_eq!((s.frames, s.bad_fcs), (0, 1));
     }
 

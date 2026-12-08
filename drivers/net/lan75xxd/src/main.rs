@@ -31,6 +31,8 @@ use xhcid_interface::{
 };
 
 /// Traffic counters, logged periodically by the link thread.
+/// Software FCS check of received frames (off: trust the chip's RX error bit); LAN75XX_RX_SWCRC=1 enables it.
+static RX_SW_CRC: AtomicBool = AtomicBool::new(false);
 static RX_XFERS: AtomicU64 = AtomicU64::new(0);
 static RX_BYTES: AtomicU64 = AtomicU64::new(0);
 static RX_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -382,7 +384,7 @@ fn rx_deliver(
     let mut new_frames = 0;
     {
         let mut q = queue.lock().unwrap();
-        let stats = framing::parse_rx(data, |frame| {
+        let stats = framing::parse_rx(data, RX_SW_CRC.load(Ordering::Relaxed), |frame| {
             if q.len() < RX_QUEUE_MAX {
                 driver_network::lat::frame("d_rx", frame);
                 q.push_back(frame.to_vec());
@@ -655,6 +657,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     // Pipelined receive: N bulk-in reads queued at once through xhcid's
     // stateless `xfer` handles (the ctl/data pair allows one transfer at a
     // time per endpoint). LAN75XX_RX_INFLIGHT=1 keeps the single ctl/data read.
+    if env::var("LAN75XX_RX_SWCRC").map(|v| v == "1").unwrap_or(false) {
+        RX_SW_CRC.store(true, Ordering::Relaxed);
+    }
     let rx_inflight: usize = env::var("LAN75XX_RX_INFLIGHT")
         .ok()
         .and_then(|v| v.trim().parse().ok())
