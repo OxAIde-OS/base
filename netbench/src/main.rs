@@ -1084,6 +1084,25 @@ fn main() {
             do_acceptloop(port, max, mode)
         }
         "noop" => Ok(()),
+        // `pipes N [SECS]`: create N pipes and keep both ends open for SECS seconds (default: forever); a stand-in
+        // for the pipes leaked by every ssh login (old-tracker#27), to see whether live pipes slow the system.
+        "pipes" => {
+            let n: usize = rest.first().and_then(|s| s.parse().ok()).unwrap_or(1000);
+            let secs: u64 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(u64::MAX / 4);
+            let mut held = Vec::with_capacity(n);
+            for _ in 0..n {
+                match std::io::pipe() {
+                    Ok(p) => held.push(p),
+                    Err(e) => {
+                        eprintln!("pipes: created {} then failed: {e}", held.len());
+                        break;
+                    }
+                }
+            }
+            println!("pipes: holding {} pipes", held.len());
+            std::thread::sleep(Duration::from_secs(secs));
+            Ok(())
+        }
         "mapxfer" => {
             #[cfg(target_os = "redox")]
             do_mapxfer(rest.first().and_then(|s| s.parse().ok()).unwrap_or(2000));
