@@ -400,6 +400,10 @@ impl LinkDevice for EthernetLink {
         &self.name
     }
 
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn can_recv(&self) -> bool {
         // We don't buffer any packets so we can't receive immediatly
         false

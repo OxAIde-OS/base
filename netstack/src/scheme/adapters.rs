@@ -49,6 +49,10 @@ impl Adapters {
         self.last_scan.map_or(true, |t| t.elapsed() >= SCAN_EVERY)
     }
 
+    pub fn name_of_fd(&self, fd: usize) -> Option<Rc<str>> {
+        self.list.iter().find(|a| a.fd == fd).map(|a| a.name.clone())
+    }
+
     fn name_for(&mut self, mac: [u8; 6], wireless: bool) -> Rc<str> {
         if let Some(name) = self.names.get(&mac) {
             if !self.list.iter().any(|a| &a.name == name) {

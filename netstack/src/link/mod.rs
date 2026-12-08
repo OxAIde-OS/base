@@ -24,6 +24,13 @@ pub trait LinkDevice {
     /// Returns wether this device have packets pending
     fn can_recv(&self) -> bool;
 
+    /// True for links whose packets come from a driver process over a scheme: every `recv()` is then a
+    /// scheme round trip, so the router only reads them when an event says there is something (or on a
+    /// periodic sweep). In-memory devices (loopback) are always read.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     fn mac_address(&self) -> Option<EthernetAddress>;
     fn set_mac_address(&mut self, addr: EthernetAddress);
 
