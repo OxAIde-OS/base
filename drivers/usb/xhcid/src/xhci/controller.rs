@@ -3,7 +3,7 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
-use chashmap::CHashMap;
+use crate::chmap::CHashMap;
 use common::io::{Io, Mmio};
 use common::timeout::Timeout;
 use log::{debug, info, warn};

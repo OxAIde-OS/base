@@ -45,6 +45,7 @@ pub mod driver_interface;
 
 mod dwc3;
 mod executor;
+mod chmap;
 mod req_track;
 mod spawner;
 mod stats;
