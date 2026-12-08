@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use std::{env, process, thread};
@@ -86,11 +86,18 @@ const RX_MAX_FAILURES: u32 = 50;
 /// new frames are dropped and TCP recovers.
 const TX_QUEUE_FRAMES: usize = 128;
 /// Bytes per bulk-out transfer (the LAN7500's TX FIFO is far larger).
-const TX_BATCH_BYTES: usize = 16 * 1024;
+const TX_BATCH_BYTES: usize = 24 * 1024;
+/// A bulk-out costs ~1.4 ms on the u96 whatever its size (xhcid round trip), so frames are collected: a worker starts
+/// a transfer at once only when none is in flight; otherwise it waits until TX_MIN_FRAMES are queued (and fewer than
+/// TX_MAX_INFLIGHT transfers run), or until a transfer completes (which wakes every worker).
+const TX_MIN_FRAMES: usize = 8;
+const TX_MAX_INFLIGHT: usize = 2;
 
 struct TxQueue {
     frames: Mutex<VecDeque<Vec<u8>>>,
     ready: Condvar,
+    /// Pipelined transfers submitted and not yet completed (changed with `frames` locked).
+    inflight: AtomicUsize,
 }
 
 struct UsbEthernet {
@@ -210,9 +217,16 @@ fn tx_worker_xfer(mut xfer: File, ctl: Arc<Mutex<XhciEndpHandle>>, tx: Arc<TxQue
         let mut count = 0u64;
         {
             let mut frames = tx.frames.lock().unwrap();
-            while frames.is_empty() {
+            loop {
+                let inflight = tx.inflight.load(Ordering::Relaxed);
+                if !frames.is_empty()
+                    && (inflight == 0 || (inflight < TX_MAX_INFLIGHT && frames.len() >= TX_MIN_FRAMES))
+                {
+                    break;
+                }
                 frames = tx.ready.wait(frames).unwrap();
             }
+            tx.inflight.fetch_add(1, Ordering::Relaxed);
             while let Some(frame) = frames.front() {
                 if count > 0 && transfer.len() + 8 + frame.len() > TX_BATCH_BYTES {
                     break;
@@ -230,6 +244,12 @@ fn tx_worker_xfer(mut xfer: File, ctl: Arc<Mutex<XhciEndpHandle>>, tx: Arc<TxQue
         let _pu = driver_network::prof::span(driver_network::prof::S::DrvUsbTx);
         let res = xfer.write(&transfer);
         drop(_pu);
+        {
+            // Completed: workers waiting for this slot (or for more frames) re-check.
+            let _frames = tx.frames.lock().unwrap();
+            tx.inflight.fetch_sub(1, Ordering::Relaxed);
+            tx.ready.notify_all();
+        }
         match res {
             Ok(_) => {
                 if transfer.len() > 8 {
@@ -771,7 +791,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             .expect("lan75xxd: failed to spawn link thread");
     }
 
-    let tx = Arc::new(TxQueue { frames: Mutex::new(VecDeque::new()), ready: Condvar::new() });
+    let tx = Arc::new(TxQueue { frames: Mutex::new(VecDeque::new()), ready: Condvar::new(), inflight: AtomicUsize::new(0) });
     {
         let tx = tx.clone();
         let out_max_packet = eps.out_max_packet;
