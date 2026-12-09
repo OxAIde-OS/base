@@ -604,10 +604,26 @@ pub fn spawn() {
         // Not process_requests_blocking: a signal (LinuxKPI wakes threads
         // with them) interrupts the read and that helper panics on EINTR.
         let mut blocking = scheme_utils::Blocking::new(&socket, 16);
+        // A read that returns EINTR/EAGAIN at once, over and over (a signal left pending on this
+        // thread), made this loop spin at 100% CPU with no client (slettela/redox#5). Count
+        // consecutive non-requests, log it, and back off.
+        let mut idle_streak: u64 = 0;
         loop {
-            if let Err(e) = blocking.process_requests_nonblocking(&mut scheme) {
-                log::error!("i915d: render scheme: {e}");
-                return;
+            match blocking.process_requests_nonblocking(&mut scheme) {
+                Err(e) => {
+                    log::error!("i915d: render scheme: {e}");
+                    return;
+                }
+                Ok(std::ops::ControlFlow::Continue(())) => idle_streak = 0,
+                Ok(std::ops::ControlFlow::Break(())) => {
+                    idle_streak += 1;
+                    if idle_streak == 1000 || idle_streak % 100_000 == 0 {
+                        log::warn!("i915d: render scheme read returned EINTR/EAGAIN {idle_streak} times in a row (tight loop); backing off");
+                    }
+                    if idle_streak > 100 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
             }
         }
     });
