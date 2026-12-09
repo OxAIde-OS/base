@@ -27,14 +27,10 @@ impl FullDeviceId {
             self.revision,
             device_type,
         );
-        match device_type {
-            DeviceType::UsbController => match UsbType::try_from(self.interface) {
-                Ok(usb_type) => {
-                    let _ = write!(string, " {:?}", usb_type);
-                }
-                Err(_) => {}
-            },
-            _ => (),
+        if let DeviceType::UsbController = device_type {
+            if let Ok(usb_type) = UsbType::try_from(self.interface) {
+                let _ = write!(string, " {:?}", usb_type);
+            }
         }
         string
     }

@@ -97,7 +97,7 @@ fn allocate_aligned_interrupt_vectors(
     }
 
     let available_irqs = fs::read_dir(format!("/scheme/irq/cpu-{:02x}", cpu_id))?;
-    let mut available_irq_numbers = available_irqs.filter_map(|entry| -> Option<io::Result<_>> {
+    let available_irq_numbers = available_irqs.filter_map(|entry| -> Option<io::Result<_>> {
         let entry = match entry {
             Ok(e) => e,
             Err(err) => return Some(Err(err)),
@@ -395,18 +395,17 @@ pub fn pci_try_allocate_interrupt_vector(
             },
             InterruptMethod::Msi,
         ))
-    } else if let Some(irq) = pcid_handle.config().func.legacy_interrupt_line {
-        // INTx# pin based interrupts.
-        Some((
-            InterruptVector {
-                irq_handle: irq.irq_handle(driver),
-                vector: 0,
-                kind: InterruptVectorKind::Legacy,
-            },
-            InterruptMethod::Intx,
-        ))
     } else {
-        None
+        pcid_handle.config().func.legacy_interrupt_line.map(|irq| {
+            (
+                InterruptVector {
+                    irq_handle: irq.irq_handle(driver),
+                    vector: 0,
+                    kind: InterruptVectorKind::Legacy,
+                },
+                InterruptMethod::Intx,
+            )
+        })
     }
 }
 
