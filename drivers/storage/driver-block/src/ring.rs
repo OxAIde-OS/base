@@ -1087,17 +1087,18 @@ impl<D: Disk> DiskWorker<D> {
         };
 
         loop {
-            // FIXME std sync MutexGuard should not be held across await point
-            match self.cq.lock().unwrap().try_push(cqe) {
-                Ok(_) => break,
-                Err(RingPushError::Full(entry)) => {
-                    yield_now().await;
-                    cqe = entry;
+            // This ensures the non-async aware MutexGuard is dropped before an await point
+            let entry = {
+                match self.cq.lock().unwrap().try_push(cqe.clone()) {
+                    Ok(_) => break,
+                    Err(RingPushError::Full(entry)) => entry.clone(),
+                    Err(RingPushError::Broken(_entry)) => {
+                        return Err("Failed to push response: broken".to_string());
+                    }
                 }
-                Err(RingPushError::Broken(_entry)) => {
-                    return Err("Failed to push response: broken".to_string());
-                }
-            }
+            };
+            yield_now().await;
+            cqe = entry;
         }
 
         Ok(())
