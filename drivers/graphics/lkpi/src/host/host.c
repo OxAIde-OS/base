@@ -241,6 +241,8 @@ lkpi_host_realtime_ns(void)
 	return clock_ns(CLOCK_REALTIME);
 }
 
+extern void lkpi_time_tick(void);
+
 void
 lkpi_host_sleep_ns(long long ns)
 {
@@ -286,8 +288,10 @@ lkpi_host_sleep_ns(long long ns)
 			}
 		}
 
-		while (lkpi_host_monotonic_ns() < end)
+		while (lkpi_host_monotonic_ns() < end) {
+			lkpi_time_tick();
 			sched_yield();
+		}
 		return;
 	}
 	ts.tv_sec = ns / 1000000000LL;

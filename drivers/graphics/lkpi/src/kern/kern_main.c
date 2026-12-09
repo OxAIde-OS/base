@@ -164,6 +164,19 @@ time_update(long long now)
 	time_second = (time_t)(lkpi_host_realtime_ns() / 1000000000LL);
 }
 
+/*
+ * Move jiffies to now. The hardclock thread does this every 4 ms, but if its nanosleep is ever
+ * lost (the A2 hang) jiffies freezes, and a Linux `do { usleep_range(); } while (time_before(
+ * jiffies, expires))` loop then never ends: i915d's connector probe (intel_digital_port_connected
+ * _locked) spun at 100% CPU for minutes (old-tracker#5). The short-sleep loops in the host
+ * backend call this, so jiffies advances whenever a thread polls.
+ */
+void
+lkpi_time_tick(void)
+{
+	time_update(lkpi_host_monotonic_ns());
+}
+
 int
 lkpi_ticks(void)
 {
