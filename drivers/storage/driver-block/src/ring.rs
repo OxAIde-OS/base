@@ -91,10 +91,8 @@ impl<T: Disk> RingDiskWrapper<T> {
 
         impl<'a, D: Disk, E: ExecutorTrait> Seek for Device<'a, D, E> {
             fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-                let size = i64::try_from(self.disk.size()).or(Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "Disk larger than 2^63 - 1 bytes",
-                )))?;
+                let size = i64::try_from(self.disk.size())
+                    .or(Err(io::Error::other("Disk larger than 2^63 - 1 bytes")))?;
 
                 self.offset = match from {
                     SeekFrom::Start(new_pos) => cmp::min(self.disk.size(), new_pos),
@@ -446,12 +444,8 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> RingDiskSchemeInner<T, Hw> {
             return;
         };
 
-        match handle {
-            Handle::Ring(RingState::Active { join_handle, .. }) => {
-                join_handle.abort();
-            }
-
-            _ => {}
+        if let Handle::Ring(RingState::Active { join_handle, .. }) = handle {
+            join_handle.abort();
         }
     }
 

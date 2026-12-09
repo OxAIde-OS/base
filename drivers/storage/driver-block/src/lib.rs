@@ -90,7 +90,7 @@ pub trait Disk {
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize>;
     async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize>;
 
-    #[allow(unused_variables)]
+    #[expect(unused_variables, reason = "not yet implemented")]
     async unsafe fn read_dma(
         &mut self,
         start_lba: u64,
@@ -100,7 +100,7 @@ pub trait Disk {
         Err(Error::new(EOPNOTSUPP))
     }
 
-    #[allow(unused_variables)]
+    #[expect(unused_variables, reason = "not yet implemented")]
     async unsafe fn write_dma(
         &mut self,
         start_lba: u64,
@@ -449,20 +449,16 @@ impl<T: Disk> DiskSchemeInner<T> {
                         return Err(Error::new(ENOLCK));
                     }
                 }
-                Handle::Partition(i, p) => {
-                    if disk_i == *i {
-                        match part_i_opt {
-                            Some(part_i) => {
-                                if part_i == *p {
-                                    return Err(Error::new(ENOLCK));
-                                }
-                            }
-                            None => {
-                                return Err(Error::new(ENOLCK));
-                            }
+                Handle::Partition(i, p) if disk_i == *i => match part_i_opt {
+                    Some(part_i) => {
+                        if part_i == *p {
+                            return Err(Error::new(ENOLCK));
                         }
                     }
-                }
+                    None => {
+                        return Err(Error::new(ENOLCK));
+                    }
+                },
                 _ => (),
             }
         }
