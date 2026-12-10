@@ -15,6 +15,7 @@ pub struct FullDeviceId {
 }
 
 impl FullDeviceId {
+    #[expect(clippy::single_match, reason = "more arms to be added")]
     pub fn display(&self) -> String {
         let device_type = DeviceType::from((self.class, self.subclass));
         let mut string = format!(
@@ -27,10 +28,13 @@ impl FullDeviceId {
             self.revision,
             device_type,
         );
-        if let DeviceType::UsbController = device_type {
-            if let Ok(usb_type) = UsbType::try_from(self.interface) {
-                let _ = write!(string, " {:?}", usb_type);
+        match device_type {
+            DeviceType::UsbController => {
+                if let Ok(usb_type) = UsbType::try_from(self.interface) {
+                    let _ = write!(string, " {:?}", usb_type);
+                }
             }
+            _ => (),
         }
         string
     }

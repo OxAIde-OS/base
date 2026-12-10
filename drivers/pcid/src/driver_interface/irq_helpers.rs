@@ -372,6 +372,7 @@ pub fn pci_allocate_interrupt_vector(
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[expect(clippy::manual_map, reason = "appliying lint is less readable")]
 pub fn pci_try_allocate_interrupt_vector(
     pcid_handle: &mut PciFunctionHandle,
     driver: &str,
@@ -395,17 +396,18 @@ pub fn pci_try_allocate_interrupt_vector(
             },
             InterruptMethod::Msi,
         ))
+    } else if let Some(irq) = pcid_handle.config().func.legacy_interrupt_line {
+        // INTx# pin based interrupts.
+        Some((
+            InterruptVector {
+                irq_handle: irq.irq_handle(driver),
+                vector: 0,
+                kind: InterruptVectorKind::Legacy,
+            },
+            InterruptMethod::Intx,
+        ))
     } else {
-        pcid_handle.config().func.legacy_interrupt_line.map(|irq| {
-            (
-                InterruptVector {
-                    irq_handle: irq.irq_handle(driver),
-                    vector: 0,
-                    kind: InterruptVectorKind::Legacy,
-                },
-                InterruptMethod::Intx,
-            )
-        })
+        None
     }
 }
 
