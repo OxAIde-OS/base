@@ -121,8 +121,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 Ok(count) => count,
                 Err(_) => break,
             };
-            for i in 0..count {
-                ps2d.handle(keyboard, data[i]);
+            for d in data.iter().take(count) {
+                ps2d.handle(keyboard, *d);
             }
         }
     }

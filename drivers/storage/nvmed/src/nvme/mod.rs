@@ -450,6 +450,7 @@ impl Nvme {
     ) -> Result<()> {
         let block_size = namespace.block_size;
 
+        // FIXME: RefCell reference should not be held across await point
         let prp = ctxt.buffer_prp.borrow_mut();
         let bytes = (u64::from(blocks_1) + 1) * block_size;
         let (ptr0, ptr1) = if bytes <= 4096 {

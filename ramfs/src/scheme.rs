@@ -322,7 +322,7 @@ impl<'a> Scheme<'a> {
             return Err(Error::new(EACCES));
         };
         let len = libredox::call::get_socket_token(socket.raw(), payload)?;
-        return Ok(len);
+        Ok(len)
     }
 
     fn fchown_inner(&mut self, fd: usize, uid: u32, gid: u32, caller_uid: u32) -> Result<()> {
@@ -455,6 +455,7 @@ impl<'a> Scheme<'a> {
         Ok(0)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     fn frename_internal(
         &mut self,
         old_dir_inode: usize,
@@ -1407,7 +1408,7 @@ impl SchemeSync for Scheme<'_> {
             .get_mut(&inode)
             .ok_or(Error::new(EBADFD))?;
 
-        let new_atime = *times.get(0).ok_or(Error::new(EINVAL))?;
+        let new_atime = *times.first().ok_or(Error::new(EINVAL))?;
         let new_mtime = *times.get(1).ok_or(Error::new(EINVAL))?;
 
         file.atime = new_atime;
@@ -1496,13 +1497,11 @@ impl SchemeSync for Scheme<'_> {
         check_permissions(O_WRONLY, current_perm(parent_file, uid, gid))?;
 
         let mut new_fd = usize::MAX;
-        if let Err(e) = sendfd_request.obtain_fd(
-            &self.socket,
+        sendfd_request.obtain_fd(
+            self.socket,
             FobtainFdFlags::empty(),
             std::slice::from_mut(&mut new_fd),
-        ) {
-            return Err(e);
-        }
+        )?;
         let other_scheme_fd = Fd::new(new_fd);
 
         let mut url_buf = [0u8; redox_path::PATH_MAX];
