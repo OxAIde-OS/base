@@ -107,7 +107,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
                 if unsafe { scheme.adapter_mut().irq() } {
                     irq_file.irq_handle().write(&mut irq).unwrap();
 
-                    scheme.tick().unwrap();
+                    scheme.notify_readers().unwrap();
                 }
             }
             Source::Scheme => {

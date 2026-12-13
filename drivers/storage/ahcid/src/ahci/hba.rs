@@ -1,6 +1,6 @@
 use std::ops::DerefMut;
+use std::ptr;
 use std::time::Duration;
-use std::{ptr, u32};
 
 use common::dma::Dma;
 use common::io::{Io, Mmio};
@@ -108,12 +108,7 @@ impl HbaPort {
 
     pub fn slot(&self) -> Option<u32> {
         let slots = self.sact.read() | self.ci.read();
-        for i in 0..32 {
-            if slots & 1 << i == 0 {
-                return Some(i);
-            }
-        }
-        None
+        (0..32).find(|&i| slots & 1 << i == 0)
     }
 
     pub fn init(

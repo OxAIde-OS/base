@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use common::MemoryType;
 use pcid_interface::irq_helpers::{InterruptVector, Msix};
 use pcid_interface::PciFunctionHandle;
+use plain::Plain;
 
 use crate::spec::*;
 use crate::transport::{Error, Queue, StandardTransport, Transport};
@@ -23,7 +24,9 @@ impl Device {
     /// Later allocs reuse vector 0 if the MSI-X table is exhausted.
     pub fn setup_queue(&self) -> Result<Arc<Queue>, Error> {
         let irq = self.alloc_irq();
-        self.transport.setup_queue(irq)
+        let queue = self.transport.setup_queue(&irq)?;
+        self.transport.setup_default_irq_handler(irq, queue.clone());
+        Ok(queue)
     }
 
     /// Next MSI-X vector without a virtqueue.
@@ -51,29 +54,35 @@ impl Device {
 /// This function panics if the device is not a virtio device.
 pub fn probe_device(pcid_handle: &mut PciFunctionHandle) -> Result<Device, Error> {
     let pci_config = pcid_handle.config();
+    let full_device_id = pci_config.func.full_device_id;
 
-    assert_eq!(
-        pci_config.func.full_device_id.vendor_id, 6900,
-        "virtio_core::probe_device: not a virtio device"
-    );
+    assert_eq!(full_device_id.vendor_id, 0x1af4, "not a virtio device");
 
     let mut common_addr = None;
     let mut notify_addr = None;
     let mut device_addr = None;
 
     for raw_capability in pcid_handle.get_vendor_capabilities() {
-        // SAFETY: We have verified that the length of the data is correct.
-        let capability = unsafe { &*(raw_capability.data.as_ptr() as *const PciCapability) };
+        let cap = VirtioPciCap::from_bytes(&raw_capability.data).expect(
+            "PCI vendor-specific capability layout should match that of `struct virtio_pci_cap`",
+        );
 
-        match capability.cfg_type {
-            CfgType::Common | CfgType::Notify | CfgType::Device => {}
-            _ => continue,
+        let Some(cfg_type) = CfgType::try_from_raw(cap.cfg_type) else {
+            log::warn!("unknown capability with cfg_type={}", cap.cfg_type);
+            continue;
+        };
+
+        if !matches!(
+            cfg_type,
+            CfgType::Common | CfgType::Notify | CfgType::Device
+        ) {
+            continue;
         }
 
-        let mapped_bar = unsafe { pcid_handle.map_bar(capability.bar, MemoryType::Uncacheable) };
-        let address = mapped_bar.ptr.expose_provenance().get() + capability.offset as usize;
+        let mapped_bar = unsafe { pcid_handle.map_bar(cap.bar, MemoryType::Uncacheable) };
+        let address = mapped_bar.ptr.expose_provenance().get() + cap.offset as usize;
 
-        match capability.cfg_type {
+        match cfg_type {
             CfgType::Common => {
                 debug_assert!(common_addr.is_none());
                 common_addr = Some(address);
@@ -82,14 +91,9 @@ pub fn probe_device(pcid_handle: &mut PciFunctionHandle) -> Result<Device, Error
             CfgType::Notify => {
                 debug_assert!(notify_addr.is_none());
 
-                // SAFETY: The capability type is `Notify`, so its safe to access
-                //         the `notify_multiplier` field.
-                let multiplier = unsafe {
-                    (&*(raw_capability.data.as_ptr() as *const PciCapability
-                        as *const PciCapabilityNotify))
-                        .notify_off_multiplier()
-                };
-                notify_addr = Some((address, multiplier));
+                let notify_cap = VirtioPciNotifyCap::from_bytes(&raw_capability.data)
+                    .expect("PCI vendor-specific capability layout should match that of `struct virtio_pci_notify_cap`");
+                notify_addr = Some((address, notify_cap.notify_off_multiplier()));
             }
 
             CfgType::Device => {
@@ -105,11 +109,9 @@ pub fn probe_device(pcid_handle: &mut PciFunctionHandle) -> Result<Device, Error
     let device_addr = device_addr.expect("virtio device capability missing");
     let (notify_addr, notify_multiplier) = notify_addr.expect("virtio notify capability missing");
 
-    // FIXME this is explicitly allowed by the virtio specification to happen
-    assert!(
-        notify_multiplier != 0,
-        "virtio-core::device_probe: device uses the same Queue Notify addresses for all queues"
-    );
+    if notify_multiplier == 0 {
+        log::info!("virtio device uses the same queue notify address for all queues");
+    }
 
     let common = unsafe { &mut *(common_addr as *mut CommonCfg) };
     let device_space = unsafe { &mut *(device_addr as *mut u8) };

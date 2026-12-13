@@ -1824,10 +1824,8 @@ impl<'a> ProcScheme<'a> {
                 let kv = (if matches!(target, WaitpidTarget::AnyChild) {
                     proc.waitpid.first_key_value()
                 } else {
-                    proc.waitpid.get_key_value(&WaitpidKey {
-                        pid: None,
-                        pgid: Some(proc.pgid),
-                    })
+                    let pgid = proc.pgid;
+                    proc.waitpid.iter().find(|(k, _)| k.pgid == Some(pgid))
                 })
                 .map(|(k, v)| (*k, *v));
                 if let Some((wid, (w_pid, status))) = kv {
@@ -1890,12 +1888,14 @@ impl<'a> ProcScheme<'a> {
                     return Ready(Err(Error::new(ECHILD)));
                 }
 
-                let key = WaitpidKey {
-                    pid: None,
-                    pgid: Some(pgid),
-                };
-                if let Some(&(w_pid, status)) = proc.waitpid.get(&key) {
-                    let _ = proc.waitpid.remove(&key);
+                let found = proc
+                    .waitpid
+                    .iter()
+                    .find(|(k, _)| k.pgid == Some(pgid))
+                    .map(|(k, v)| (*k, *v));
+
+                if let Some((wid, (w_pid, status))) = found {
+                    let _ = proc.waitpid.remove(&wid);
                     drop(proc_guard);
                     grim_reaper(w_pid, status, self).map(Ok)
                 } else if flags.contains(WaitFlags::WNOHANG) {

@@ -77,7 +77,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
                 if scheme.adapter().irq() {
                     irq_file.write(&mut irq).unwrap();
 
-                    scheme.tick().unwrap();
+                    scheme.notify_readers().unwrap();
                 }
             }
             Source::Scheme => {

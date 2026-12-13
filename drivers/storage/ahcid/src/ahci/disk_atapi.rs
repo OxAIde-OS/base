@@ -84,8 +84,8 @@ impl Disk for DiskATAPI {
         fn read10_cmd(block: u32, count: u16) -> [u8; 16] {
             let mut cmd = [0; 16];
             cmd[0] = SCSI_READ10;
-            BigEndian::write_u32(&mut cmd[2..6], block as u32);
-            BigEndian::write_u16(&mut cmd[7..9], count as u16);
+            BigEndian::write_u32(&mut cmd[2..6], block);
+            BigEndian::write_u16(&mut cmd[7..9], count);
             cmd
         }
 
