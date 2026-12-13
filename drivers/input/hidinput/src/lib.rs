@@ -12,8 +12,12 @@ use rehid::report_handler::{ReportEvent, ReportHandler};
 use rehid::usage_tables::{GenericDesktopUsage, UsagePage};
 
 pub mod digitizer;
+pub mod ktrace;
 
 fn send_key_event(display: &mut ProducerHandle, usage_page: u16, usage: u16, pressed: bool) {
+    if pressed {
+        ktrace::ktrace("hid", &format!("usage {usage_page:#x}:{usage:#x}"));
+    }
     let scancode = match usage_page {
         0x07 => match usage {
             0x04 => orbclient::K_A,
