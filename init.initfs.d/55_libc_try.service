@@ -1,0 +1,7 @@
+[unit]
+description = "Try-boot / roll back /usr/lib/libc.so (libc.so.try)"
+requires_weak = ["50_rootfs.service"]
+
+[service]
+cmd = "libc-try"
+type = "oneshot"
