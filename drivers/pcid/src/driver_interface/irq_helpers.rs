@@ -97,7 +97,7 @@ fn allocate_aligned_interrupt_vectors(
     }
 
     let available_irqs = fs::read_dir(format!("/scheme/irq/cpu-{:02x}", cpu_id))?;
-    let mut available_irq_numbers = available_irqs.filter_map(|entry| -> Option<io::Result<_>> {
+    let available_irq_numbers = available_irqs.filter_map(|entry| -> Option<io::Result<_>> {
         let entry = match entry {
             Ok(e) => e,
             Err(err) => return Some(Err(err)),
@@ -128,7 +128,7 @@ fn allocate_aligned_interrupt_vectors(
     let mut index = 0;
     let mut first = None;
 
-    while let Some(number) = available_irq_numbers.next() {
+    for number in available_irq_numbers {
         let number = number?;
 
         // Skip until a suitable alignment is found.
@@ -372,6 +372,7 @@ pub fn pci_allocate_interrupt_vector(
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[expect(clippy::manual_map, reason = "appliying lint is less readable")]
 pub fn pci_try_allocate_interrupt_vector(
     pcid_handle: &mut PciFunctionHandle,
     driver: &str,

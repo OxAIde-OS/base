@@ -121,9 +121,7 @@ impl GraphicsAdapter for Device {
         buffer.virt
     }
 
-    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {
-        ()
-    }
+    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {}
 
     fn set_crtc(
         &mut self,

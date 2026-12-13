@@ -8,6 +8,22 @@ pub struct MmioPtr<T> {
 impl<T> MmioPtr<T> {
     //TODO: reads and writes are unsafe, not new.
     /// Creates a `MmioPtr`.
+    ///
+    /// # Implementation
+    ///
+    /// Reading and writing is specifically implemented for:
+    /// - `u8` (`x86` and `x86_64`)
+    /// - `u16` (`x86` and `x86_64`)
+    /// - `u32` (`x86` and `x86_64`)
+    /// - `u64` (`x86_64` only)
+    ///
+    /// Architectures that are not `x86` or `x86_64` use a generic
+    /// implementation that requires aligned pointers.
+    ///
+    /// # Safety
+    ///
+    /// Reading from and writing to raw pointers on architectures other than
+    /// `x86` and `x86_64` requires the pointers to be appropriately aligned.
     pub unsafe fn new(ptr: *mut T) -> Self {
         Self { ptr }
     }

@@ -1,6 +1,5 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::usize;
 
 use common::io::Io;
 use common::MemoryType;
@@ -41,7 +40,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         .as_ptr()
         .expose_provenance();
     {
-        let (hba_mem, disks) = ahci::disks(address as usize, &name);
+        let (hba_mem, disks) = ahci::disks(address, &name);
 
         let scheme_name = format!("disk.{}", name);
         let mut scheme = DiskScheme::new(

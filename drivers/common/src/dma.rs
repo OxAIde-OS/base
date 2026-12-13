@@ -245,6 +245,7 @@ impl<T> Dma<[T]> {
     }
 }
 impl<T> Dma<[MaybeUninit<T>]> {
+    #[expect(clippy::missing_safety_doc, reason = "covered by link to item")]
     /// See [`Dma<MaybeUninit<T>>::assume_init`]
     pub unsafe fn assume_init(self) -> Dma<[T]> {
         let &Dma {

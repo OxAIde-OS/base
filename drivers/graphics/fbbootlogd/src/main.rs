@@ -220,7 +220,6 @@ impl Fbbootlog {
                 Ok(()) => {}
                 Err(err) => {
                     eprintln!("fbbootlogd: failed to create or map framebuffer: {}", err);
-                    return;
                 }
             }
         }

@@ -228,7 +228,7 @@ impl SdHostCtrl {
         wait_msec(10);
 
         {
-            if let Err(_) = self.set_clock(40_0000) {
+            if self.set_clock(40_0000).is_err() {
                 println!("ERROR: failed to set clock {}", 40_0000);
                 return;
             }
@@ -238,12 +238,12 @@ impl SdHostCtrl {
         regs.irpt_en.write(0xffff_ffff);
         regs.irpt_mask.write(0xffff_ffff);
 
-        if let Err(_) = self.sd_cmd(CMD_GO_IDLE, 0) {
+        if self.sd_cmd(CMD_GO_IDLE, 0).is_err() {
             println!("failed to go idle");
             return;
         }
 
-        if let Err(_) = self.sd_cmd(CMD_SEND_IF_COND, 0x0000_01aa) {
+        if self.sd_cmd(CMD_SEND_IF_COND, 0x0000_01aa).is_err() {
             println!("failed to send if cond");
             return;
         }
@@ -269,7 +269,7 @@ impl SdHostCtrl {
                 if (reg_val & ACMD41_CMD_CCS) != 0 {
                     print!("CCS ");
                 }
-                print!("\n");
+                println!();
             } else {
                 println!("ERROR: EMMC ACMD41 returned error");
                 return;
@@ -292,7 +292,7 @@ impl SdHostCtrl {
             0
         };
 
-        if let Err(_) = self.sd_cmd(CMD_ALL_SEND_CID, 0) {
+        if self.sd_cmd(CMD_ALL_SEND_CID, 0).is_err() {
             println!("CMD_ALL_SEND_CID ERROR, IGNORE!");
         }
 
@@ -300,7 +300,7 @@ impl SdHostCtrl {
         println!("CMD_SEND_REL_ADDR = 0x{:08x}", sd_rca);
         self.rca = sd_rca;
 
-        if let Err(_) = self.sd_cmd(CMD_SEND_CSD, sd_rca) {
+        if self.sd_cmd(CMD_SEND_CSD, sd_rca).is_err() {
             println!("failed to get csd");
             return;
         }
@@ -317,17 +317,17 @@ impl SdHostCtrl {
         self.size = ((csize + 1) << (cmult + 2)) * 512;
         println!("mmc size = 0x{:08x}", self.size);
 
-        if let Err(_) = self.set_clock(2500_0000) {
+        if self.set_clock(2500_0000).is_err() {
             println!("failed to set clock 2500_0000 Hz");
             return;
         }
 
-        if let Err(_) = self.sd_cmd(CMD_CARD_SELECT, sd_rca) {
+        if self.sd_cmd(CMD_CARD_SELECT, sd_rca).is_err() {
             println!("failed to CMD_CARD_SELECT 0x{:08x}", sd_rca);
             return;
         }
 
-        if let Err(_) = self.sd_status(SR_DAT_INHIBIT) {
+        if self.sd_status(SR_DAT_INHIBIT).is_err() {
             println!("SR_DAT_INHIBIT return");
             return;
         }
@@ -335,12 +335,12 @@ impl SdHostCtrl {
         let regs = self.regs.get_mut().unwrap();
         regs.blksizecnt.write(1 << 16 | 8);
 
-        if let Err(_) = self.sd_cmd(CMD_SEND_SCR, 0) {
+        if self.sd_cmd(CMD_SEND_SCR, 0).is_err() {
             println!("failed to CMD_SEND_SCR");
             return;
         }
 
-        if let Err(_) = self.sd_int(INT_READ_RDY) {
+        if self.sd_int(INT_READ_RDY).is_err() {
             println!("failed to INT_READ_RDY");
             return;
         }
@@ -365,7 +365,7 @@ impl SdHostCtrl {
         }
 
         if (self.scr[0] & SCR_SD_BUS_WIDTH_4) != 0 {
-            if let Err(_) = self.sd_cmd(CMD_SET_BUS_WIDTH, sd_rca | 2) {
+            if self.sd_cmd(CMD_SET_BUS_WIDTH, sd_rca | 2).is_err() {
                 println!("failed to set bus width, {}", sd_rca | 2);
                 return;
             }
@@ -383,7 +383,7 @@ impl SdHostCtrl {
             print!("CCS ");
         }
 
-        print!("\n");
+        println!();
 
         self.scr[0] &= !SCR_SUPP_CCS;
         self.scr[0] |= ccs;
@@ -437,9 +437,7 @@ impl SdHostCtrl {
                 x <<= 1;
                 s -= 1;
             }
-            if s > 0 {
-                s -= 1;
-            }
+            s = s.saturating_sub(1);
             if s > 7 {
                 s = 7;
             }
@@ -500,7 +498,7 @@ impl SdHostCtrl {
             }
         }
 
-        if let Err(_) = self.sd_status(SR_CMD_INHIBIT) {
+        if self.sd_status(SR_CMD_INHIBIT).is_err() {
             println!("ERROR: Emmc busy");
             return Err(Error::new(EINVAL));
         }
@@ -519,7 +517,7 @@ impl SdHostCtrl {
             wait_msec(200);
         }
 
-        if let Err(_) = self.sd_int(INT_CMD_DONE) {
+        if self.sd_int(INT_CMD_DONE).is_err() {
             println!("ERROR: failed to send EMMC command");
             return Err(Error::new(EINVAL));
         }
@@ -528,16 +526,16 @@ impl SdHostCtrl {
         reg_val = regs.resp0.read();
 
         if code == CMD_GO_IDLE || code == CMD_APP_CMD {
-            return Ok(0);
+            Ok(0)
         } else if code == (CMD_APP_CMD | CMD_RSPNS_48) {
-            return Ok(reg_val & SR_APP_CMD);
+            Ok(reg_val & SR_APP_CMD)
         } else if code == CMD_SEND_OP_COND {
-            return Ok(reg_val);
+            Ok(reg_val)
         } else if code == CMD_SEND_IF_COND {
             if reg_val == arg {
-                return Ok(0);
+                Ok(0)
             } else {
-                return Err(Error::new(EINVAL));
+                Err(Error::new(EINVAL))
             }
         } else if code == CMD_ALL_SEND_CID {
             self.cid[0] = reg_val;
@@ -546,7 +544,7 @@ impl SdHostCtrl {
             self.cid[3] = regs.resp3.read();
 
             //FIXME: wrong implement, see CMD_SEND_CSD for detail
-            return Ok(reg_val);
+            Ok(reg_val)
         } else if code == CMD_SEND_CSD {
             let tmp0 = reg_val;
             let tmp1 = regs.resp1.read();
@@ -559,7 +557,7 @@ impl SdHostCtrl {
             self.csd[3] = tmp0 << 8;
 
             //FIXME: support variable length of result.
-            return Ok(reg_val);
+            Ok(reg_val)
         } else if code == CMD_SEND_REL_ADDR {
             let mut err = reg_val & 0x1fff;
             err |= (reg_val & 0x2000) << 6;
@@ -568,12 +566,12 @@ impl SdHostCtrl {
             err &= CMD_ERRORS_MASK;
 
             if err != 0 {
-                return Err(Error::new(EINVAL));
+                Err(Error::new(EINVAL))
             } else {
-                return Ok(reg_val & CMD_RCA_MASK);
+                Ok(reg_val & CMD_RCA_MASK)
             }
         } else {
-            return Ok(reg_val & CMD_ERRORS_MASK);
+            Ok(reg_val & CMD_ERRORS_MASK)
         }
     }
 
@@ -593,9 +591,9 @@ impl SdHostCtrl {
         reg_val1 = regs.interrupt.read() & INT_ERROR_MASK;
 
         if cnt <= 0 || reg_val1 != 0 {
-            return Err(Error::new(EINVAL));
+            Err(Error::new(EINVAL))
         } else {
-            return Ok(());
+            Ok(())
         }
     }
     pub unsafe fn sd_int(&mut self, mask: u32) -> Result<()> {
@@ -615,10 +613,10 @@ impl SdHostCtrl {
 
         if cnt <= 0 || err != 0 {
             regs.interrupt.write(reg_val);
-            return Err(Error::new(EINVAL));
+            Err(Error::new(EINVAL))
         } else {
             regs.interrupt.write(mask);
-            return Ok(());
+            Ok(())
         }
     }
 
@@ -627,17 +625,18 @@ impl SdHostCtrl {
 
         //println!("sd_readblock lba 0x{:x}, num 0x{:x}", lba, num);
 
-        if let Err(_) = self.sd_status(SR_DAT_INHIBIT) {
+        if self.sd_status(SR_DAT_INHIBIT).is_err() {
             println!("SR_DAT_INHIBIT TIMEOUT");
             return Err(Error::new(EINVAL));
         }
 
         if (self.scr[0] & SCR_SUPP_CCS) != 0 {
-            if num > 1 && ((self.scr[0] & SCR_SUPP_SET_BLKCNT) != 0) {
-                if let Err(_) = self.sd_cmd(CMD_SET_BLOCKCNT, num) {
-                    println!("CMD_SET_BLOCKCNT ERROR");
-                    return Err(Error::new(EINVAL));
-                }
+            if num > 1
+                && ((self.scr[0] & SCR_SUPP_SET_BLKCNT) != 0)
+                && self.sd_cmd(CMD_SET_BLOCKCNT, num).is_err()
+            {
+                println!("CMD_SET_BLOCKCNT ERROR");
+                return Err(Error::new(EINVAL));
             }
             let regs = self.regs.get_mut().unwrap();
             regs.blksizecnt.write((num) << 16 | 512);
@@ -657,7 +656,7 @@ impl SdHostCtrl {
                 self.sd_cmd(CMD_READ_SINGLE, (lba + cnt) * 512).unwrap();
             }
 
-            if let Err(_) = self.sd_int(INT_READ_RDY) {
+            if self.sd_int(INT_READ_RDY).is_err() {
                 println!("ERROR: Timeout waiting for ready to read");
                 return Err(Error::new(EINVAL));
             }
@@ -682,17 +681,18 @@ impl SdHostCtrl {
 
         //println!("sd_writelock lba 0x{:x}, num 0x{:x}", lba, num);
 
-        if let Err(_) = self.sd_status(SR_DAT_INHIBIT | SR_WRITE_AVAILABLE) {
+        if self.sd_status(SR_DAT_INHIBIT | SR_WRITE_AVAILABLE).is_err() {
             println!("SR_DAT_INHIBIT TIMEOUT");
             return Err(Error::new(EINVAL));
         }
 
         if (self.scr[0] & SCR_SUPP_CCS) != 0 {
-            if num > 1 && ((self.scr[0] & SCR_SUPP_SET_BLKCNT) != 0) {
-                if let Err(_) = self.sd_cmd(CMD_SET_BLOCKCNT, num) {
-                    println!("CMD_SET_BLOCKCNT ERROR");
-                    return Err(Error::new(EINVAL));
-                }
+            if num > 1
+                && ((self.scr[0] & SCR_SUPP_SET_BLKCNT) != 0)
+                && self.sd_cmd(CMD_SET_BLOCKCNT, num).is_err()
+            {
+                println!("CMD_SET_BLOCKCNT ERROR");
+                return Err(Error::new(EINVAL));
             }
             let regs = self.regs.get_mut().unwrap();
             regs.blksizecnt.write((num) << 16 | 512);
@@ -712,7 +712,7 @@ impl SdHostCtrl {
                 self.sd_cmd(CMD_WRITE_SINGLE, (lba + cnt) * 512).unwrap();
             }
 
-            if let Err(_) = self.sd_int(INT_WRITE_RDY) {
+            if self.sd_int(INT_WRITE_RDY).is_err() {
                 println!("ERROR: Timeout waiting for ready to write");
                 return Err(Error::new(EINVAL));
             }
@@ -725,7 +725,7 @@ impl SdHostCtrl {
             cnt += 1;
         }
 
-        if let Err(_) = self.sd_int(INT_DATA_DONE) {
+        if self.sd_int(INT_DATA_DONE).is_err() {
             println!("ERROR: Timeout waiting for data done");
             return Err(Error::new(EINVAL));
         }
@@ -750,7 +750,7 @@ impl Disk for SdHostCtrl {
 
     // TODO: real async?
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
-        if (buffer.len() % 512) != 0 {
+        if !buffer.len().is_multiple_of(512) {
             println!("buffer.len {} should be aligned to {}", buffer.len(), 512);
             return Err(Error::new(EINVAL));
         }
@@ -769,7 +769,7 @@ impl Disk for SdHostCtrl {
 
     // TODO: real async?
     async fn write(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
-        if (buffer.len() % 512) != 0 {
+        if !buffer.len().is_multiple_of(512) {
             println!("buffer.len {} should be aligned to {}", buffer.len(), 512);
             return Err(Error::new(EINVAL));
         }
