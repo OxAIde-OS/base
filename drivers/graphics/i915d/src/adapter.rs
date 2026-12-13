@@ -169,6 +169,9 @@ pub struct DrmAdapter {
     desc: &'static [u8],
     unique: String,
     min_max: (u32, u32, u32, u32),
+    /// Last real probe per connector: GETCONNECTOR with count_modes == 0 re-probes (DPCD/AUX reads, tens of ms
+    /// each, spinning a CPU); clients poll it, so repeat probes within PROBE_MIN_INTERVAL reuse the cached state.
+    last_probe: std::collections::HashMap<u32, std::time::Instant>,
     want: HashMap<u32, CrtcWant>,
     hw: HashMap<u32, CrtcHw>,
 }
@@ -189,6 +192,7 @@ impl DrmAdapter {
             desc,
             unique,
             min_max: (0, 8192, 0, 8192),
+            last_probe: Default::default(),
             want: HashMap::new(),
             hw: HashMap::new(),
         })
@@ -415,6 +419,13 @@ impl GraphicsAdapter for DrmAdapter {
 
     fn probe_connector(&mut self, objects: &mut KmsObjects<Self>, id: KmsObjectId) -> syscall::Result<()> {
         let drm_id = objects.get_connector(id)?.lock().unwrap().driver_data.drm_id;
+        const PROBE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+        if let Some(t) = self.last_probe.get(&drm_id) {
+            if t.elapsed() < PROBE_MIN_INTERVAL {
+                return Ok(());
+            }
+        }
+        self.last_probe.insert(drm_id, std::time::Instant::now());
         let t0 = std::time::Instant::now();
         let (gc, modes, _) = self.connector(drm_id).map_err(err)?;
         log::info!(
