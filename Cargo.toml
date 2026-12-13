@@ -10,6 +10,7 @@ members = [
     "initfs",
     "initfs/tools",
     "ipcd",
+    "libc-try",
     "logd",
     "netlogd",
     "netbench",

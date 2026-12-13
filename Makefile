@@ -12,7 +12,7 @@ SYSROOT ?= $(shell pwd)/target/$(TARGET)/sysroot
 TARGET_DIR = $(BUILD_DIR)/$(TARGET)/$(BUILD_TYPE)
 BUILD_FLAGS +=  --target-dir $(BUILD_DIR)
 
-INITFS_BINS = ipcd init logd ramfs randd udsd zerod \
+INITFS_BINS = ipcd init libc-try logd ramfs randd udsd zerod \
 	acpid fbbootlogd hwd inputd lived \
 	pcid pcid-spawner rtcd vesad
 # xhcid + usbhubd + usbscsid: a USB disk (the SP3's SD card) can be the root.
