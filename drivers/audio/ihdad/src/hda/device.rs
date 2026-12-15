@@ -1075,9 +1075,8 @@ impl SchemeSync for IntelHDA {
                         | libredox::flag::O_EXCL,
                     0,
                 )
-                .map_err(|e| {
+                .inspect_err(|&e| {
                     log::error!("ihdad: failed to open 'audio_shm': {:?}", e);
-                    e
                 })?;
 
                 let fd = shm_fd.raw();

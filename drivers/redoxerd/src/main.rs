@@ -39,9 +39,9 @@ fn handle(
                     // Write data to stdout
                     libredox::call::write(1, &packet[1..count])?;
 
-                    for i in 1..count {
+                    for b in packet.iter().take(count).skip(1) {
                         // Write byte to QEMU debugcon (Bochs compatible)
-                        sys::debug_char(packet[i]);
+                        sys::debug_char(*b);
                     }
                 }
             }
@@ -50,7 +50,7 @@ fn handle(
                 libredox::call::read(timeout_fd as usize, &mut timespec)?;
 
                 timespec.tv_sec += 1;
-                libredox::call::write(timeout_fd as usize, &mut timespec)?;
+                libredox::call::write(timeout_fd as usize, &timespec)?;
 
                 Ok(true)
             }
@@ -60,10 +60,11 @@ fn handle(
     if handle_event(EventData::Pty)? && handle_event(EventData::Timer)? {
         'events: loop {
             match process.try_wait() {
-                Ok(status_opt) => match status_opt {
-                    Some(status) => return Ok(status),
-                    None => (),
-                },
+                Ok(status_opt) => {
+                    if let Some(status) = status_opt {
+                        return Ok(status);
+                    }
+                }
                 Err(err) => match err.kind() {
                     io::ErrorKind::WouldBlock => (),
                     _ => return Err(err),

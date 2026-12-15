@@ -102,7 +102,7 @@ impl Rtc {
         let mut secs: u64 = (year as u64 - 1970) * 31_536_000;
 
         let mut leap_days = (year as u64 - 1972) / 4 + 1;
-        if year % 4 == 0 && month <= 2 {
+        if year.is_multiple_of(4) && month <= 2 {
             leap_days -= 1;
         }
         secs += leap_days * 86_400;

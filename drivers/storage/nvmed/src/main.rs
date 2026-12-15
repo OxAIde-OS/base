@@ -177,6 +177,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     executor.block_on(async {
         loop {
             log::trace!("new event iteration");
+            // FIXME: RefCell reference should not be held across await point
             if let Err(err) = scheme.borrow_mut().tick().await {
                 log::error!("scheme error: {err}");
             }

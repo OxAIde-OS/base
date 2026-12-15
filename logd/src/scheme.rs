@@ -178,13 +178,11 @@ impl ResourceSync for AddSink {
         sendfd_request: &SendFdRequest,
     ) -> Result<usize> {
         let mut new_fd = usize::MAX;
-        if let Err(e) = sendfd_request.obtain_fd(
+        sendfd_request.obtain_fd(
             &scheme_data.socket,
             syscall::FobtainFdFlags::CLOEXEC,
             std::slice::from_mut(&mut new_fd),
-        ) {
-            return Err(e);
-        }
+        )?;
         scheme_data
             .output_tx
             .send(OutputCmd::AddSink(new_fd))
@@ -228,10 +226,7 @@ impl ResourceSync for Log {
         ctx_do_not_use: &CallerCtx,
     ) -> Result<usize> {
         // FIXME remove CallerCtx usage
-        let handle_buf = self
-            .bufs
-            .entry(ctx_do_not_use.pid)
-            .or_insert_with(|| Vec::new());
+        let handle_buf = self.bufs.entry(ctx_do_not_use.pid).or_default();
 
         LogSchemeData::write_logs(
             &scheme_data.output_tx,

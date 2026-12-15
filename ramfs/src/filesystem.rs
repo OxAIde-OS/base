@@ -84,7 +84,7 @@ pub enum FileData {
 impl FileData {
     pub fn size(&self) -> usize {
         match self {
-            &Self::File(ref data) => data.len(),
+            Self::File(data) => data.len(),
             &Self::Directory(_) | &Self::Socket(_) => 0,
         }
     }
@@ -163,15 +163,12 @@ impl Filesystem {
 
         let mut parts = parts.as_ref().split('/');
 
-        loop {
-            let Some(part) = parts.next() else {
-                break;
-            };
+        while let Some(part) = parts.next() {
             let dentries = match current_file.data {
                 FileData::Directory(ref dentries) => dentries,
                 FileData::File(_) | FileData::Socket(_) => return Err(Error::new(ENOENT)),
             };
-            let perm = current_perm(&current_file, uid, gid);
+            let perm = current_perm(current_file, uid, gid);
             if perm & 0o1 == 0 {
                 return Err(Error::new(EACCES));
             }
@@ -216,23 +213,17 @@ pub fn current_time() -> TimeSpec {
             let negative_duration = e.duration();
 
             return TimeSpec {
-                tv_sec: negative_duration
-                    .as_secs()
-                    .try_into()
-                    .unwrap_or(i64::min_value()),
+                tv_sec: negative_duration.as_secs().try_into().unwrap_or(i64::MIN),
                 tv_nsec: negative_duration
                     .subsec_nanos()
                     .try_into()
-                    .unwrap_or(i32::min_value()),
+                    .unwrap_or(i32::MIN),
             };
         }
     };
 
     TimeSpec {
-        tv_sec: duration.as_secs().try_into().unwrap_or(i64::max_value()),
-        tv_nsec: duration
-            .subsec_nanos()
-            .try_into()
-            .unwrap_or(i32::max_value()),
+        tv_sec: duration.as_secs().try_into().unwrap_or(i64::MAX),
+        tv_nsec: duration.subsec_nanos().try_into().unwrap_or(i32::MAX),
     }
 }

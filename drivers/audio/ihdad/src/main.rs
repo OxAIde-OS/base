@@ -104,7 +104,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
                     if !device.irq() {
                         continue;
                     }
-                    irq_file.irq_handle().write(&mut irq).unwrap();
+                    irq_file.irq_handle().write(&irq).unwrap();
 
                     device.process_audio_queue();
                     readiness_based
