@@ -2,11 +2,13 @@ use std::ffi::c_char;
 use std::fmt::Debug;
 use std::sync::Mutex;
 
+use display_types::cea861::dmt_to_mode;
 use drm_sys::{
     DRM_MODE_CONNECTOR_Unknown, DRM_MODE_DPMS_OFF, DRM_MODE_DPMS_ON, DRM_MODE_DPMS_STANDBY,
     DRM_MODE_DPMS_SUSPEND, DRM_MODE_TYPE_PREFERRED, drm_mode_modeinfo,
 };
-use piaf::{ExtensionLibrary, VideoMode, capabilities_from_edid, parse_edid};
+use log::Level;
+use piaf::{ExtensionLibrary, ScreenSize, VideoMode, capabilities_from_edid, parse_edid};
 use syscall::Result;
 
 use crate::GraphicsAdapter;
@@ -165,48 +167,194 @@ impl<T: GraphicsAdapter> KmsConnector<T> {
         self.modes = vec![modeinfo_for_size(width, height)];
     }
 
+    /// Clear the modes and physical size from the last successful EDID parse.
+    pub fn clear_modes(&mut self) {
+        self.modes = Vec::new();
+        self.mm_height = 0;
+        self.mm_width = 0;
+    }
+
+    /// No sink, then clear modes and drop the EDID.
+    pub fn clear_sink(&mut self) {
+        self.clear_modes();
+        self.edid = None;
+    }
+
+    /// Relatively safe modes for a connected sink that gave no usable mode:
+    /// every DMT mode <= 1024x768@61, none preferred
+    pub fn fallback_modes() -> Vec<drm_mode_modeinfo> {
+        /// Highest ID in the display-types DMT table (4096×2160@59.94)
+        const DMT_LAST_ID: u16 = 0x58;
+        const MAX_WIDTH: u16 = 1024;
+        const MAX_HEIGHT: u16 = 768;
+        const MAX_REFRESH_HZ: u32 = 61;
+
+        (1..=DMT_LAST_ID)
+            .filter_map(dmt_to_mode)
+            .filter_map(|mode| modeinfo_for_detailed_timing(&mode).ok())
+            .filter(|info| {
+                info.hdisplay <= MAX_WIDTH
+                    && info.vdisplay <= MAX_HEIGHT
+                    && info.vrefresh <= MAX_REFRESH_HZ
+            })
+            .collect()
+    }
+
     fn update_from_edid(&mut self, edid: &[u8]) {
+        self.clear_modes();
+
         let library = ExtensionLibrary::with_standard_handlers();
-        let parsed = parse_edid(edid, &library).unwrap(); // TODO: error handling
+        let parsed = match parse_edid(edid, &library) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                log::error!("Failed to parse EDID: {err}");
+                self.modes = Self::fallback_modes();
+                return;
+            }
+        };
         let caps = capabilities_from_edid(&parsed, &library);
 
-        if let Some(first_detailed_timing) = caps.preferred_timing {
-            self.mm_width = first_detailed_timing.width.into();
-            self.mm_height = first_detailed_timing.height.into();
+        if let Some(ScreenSize::Physical {
+            width_cm,
+            height_cm,
+        }) = caps.screen_size
+        {
+            self.mm_width = u32::from(width_cm) * 10;
+            self.mm_height = u32::from(height_cm) * 10;
+        } else if let Some((width_mm, height_mm)) = caps.preferred_image_size_mm {
+            self.mm_width = u32::from(width_mm);
+            self.mm_height = u32::from(height_mm);
         } else {
-            log::error!("No edid timing descriptor detected");
+            self.mm_width = 0;
+            self.mm_height = 0;
         }
 
         self.modes = caps
             .supported_modes
             .iter()
-            .filter_map(modeinfo_for_detailed_timing)
-            .collect::<Vec<_>>();
+            .filter_map(|mode| {
+                let is_preferred_mode = caps.preferred_timing.as_ref() == Some(mode);
+                match modeinfo_for_detailed_timing(mode) {
+                    Ok(mut mode_info) => {
+                        if is_preferred_mode {
+                            mode_info.type_ |= DRM_MODE_TYPE_PREFERRED;
+                        }
+                        Some(mode_info)
+                    }
+                    Err(reason) => {
+                        let log_level = if is_preferred_mode {
+                            Level::Warn
+                        } else {
+                            reason.log_level()
+                        };
+                        log::log!(
+                            log_level,
+                            "{reason}: {}x{}@{}{} - {:?}",
+                            mode.width,
+                            mode.height,
+                            match mode.refresh_rate {
+                                Some(rate) => rate.to_string(),
+                                None => String::from("unknown rate"),
+                            },
+                            if is_preferred_mode { "+" } else { "" },
+                            mode.source
+                        );
 
-        // First detailed timing descriptor indicates preferred mode.
-        for mode in self.modes.iter_mut().skip(1) {
-            mode.flags &= !DRM_MODE_TYPE_PREFERRED;
+                        None
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        if self.modes.is_empty() {
+            log::warn!("No usable mode in EDID, falling back to DMT modes <= 1024x768@61");
+            self.modes = Self::fallback_modes();
         }
     }
 }
 
-pub fn modeinfo_for_detailed_timing(timing: &VideoMode) -> Option<drm_mode_modeinfo> {
+#[derive(Debug, Clone, Copy)]
+pub enum ModeInfoRejectReason {
+    /// Not supported yet
+    Interlaced,
+    /// standard or established timings DMT doesn't list
+    NoTiming,
+    /// value doesn't fit DRM's modeinfo
+    Overflow(&'static str),
+    /// nonsense timing (a total of zero: no active area and no blanking)
+    ZeroTotal,
+}
+
+impl ModeInfoRejectReason {
+    fn log_level(&self) -> Level {
+        match self {
+            Self::Interlaced => Level::Debug,
+            Self::NoTiming => Level::Debug,
+            Self::Overflow(_) => Level::Warn,
+            Self::ZeroTotal => Level::Warn,
+        }
+    }
+}
+
+impl std::fmt::Display for ModeInfoRejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Interlaced => f.write_str("Interlaced modes are not supported yet"),
+            Self::NoTiming => f.write_str("No timing for this mode (only its size and rate)"),
+            Self::Overflow(field) => write!(f, "{field} does not fit DRM's mode fields"),
+            Self::ZeroTotal => f.write_str("Zero horizontal or vertical total"),
+        }
+    }
+}
+
+pub fn modeinfo_for_detailed_timing(
+    timing: &VideoMode,
+) -> Result<drm_mode_modeinfo, ModeInfoRejectReason> {
+    if timing.is_interlaced() {
+        // interlaced not supported yet;
+        // piaf's height is the frame's, the porches are the first field's
+        return Err(ModeInfoRejectReason::Interlaced);
+    }
     let hdisplay = timing.width;
     let Some(hblank) = timing.h_blank else {
-        return None; // TODO: or fallback default?
+        // piaf gives no timing for timings DMT does not list
+        // (some established and standard timings); dropped
+        return Err(ModeInfoRejectReason::NoTiming);
     };
-    let htotal = hdisplay + hblank;
-    let hsync_start = hdisplay + timing.h_front_porch;
-    let hsync_end = hsync_start + timing.h_sync_width;
+    let htotal =
+        u16::try_from(u32::from(hdisplay) + 2 * u32::from(timing.h_border) + u32::from(hblank))
+            .map_err(|_| ModeInfoRejectReason::Overflow("htotal"))?;
+    let hsync_start = u16::try_from(
+        u32::from(hdisplay) + u32::from(timing.h_border) + u32::from(timing.h_front_porch),
+    )
+    .map_err(|_| ModeInfoRejectReason::Overflow("hsync_start"))?;
+    let hsync_end = u16::try_from(u32::from(hsync_start) + u32::from(timing.h_sync_width))
+        .map_err(|_| ModeInfoRejectReason::Overflow("hsync_end"))?;
     let vdisplay = timing.height;
-    let vtotal = vdisplay + (u16::from(timing.v_border) + u16::from(timing.v_border));
-    let vsync_start = vdisplay + timing.v_front_porch;
-    let vsync_end = vsync_start + timing.v_sync_width;
+    let Some(total_lines) = timing.frame_total_lines() else {
+        return Err(ModeInfoRejectReason::NoTiming);
+    };
+    let vtotal =
+        u16::try_from(total_lines).map_err(|_| ModeInfoRejectReason::Overflow("vtotal"))?;
+    let vsync_start = u16::try_from(
+        u32::from(vdisplay) + u32::from(timing.v_border) + u32::from(timing.v_front_porch),
+    )
+    .map_err(|_| ModeInfoRejectReason::Overflow("vsync_start"))?;
+    let vsync_end = u16::try_from(u32::from(vsync_start) + u32::from(timing.v_sync_width))
+        .map_err(|_| ModeInfoRejectReason::Overflow("vsync_end"))?;
 
     let Some(clock) = timing.pixel_clock_khz else {
-        return None; // TODO: or fallback default?
+        // piaf gives no timing for timings DMT does not list
+        // (some established and standard timings); dropped
+        return Err(ModeInfoRejectReason::NoTiming);
     };
-    let vrefresh = (clock * 1000) / (u32::from(htotal) * u32::from(vtotal));
+    if vtotal == 0 || htotal == 0 {
+        return Err(ModeInfoRejectReason::ZeroTotal);
+    }
+    let vrefresh = u32::try_from(
+        ((u64::from(clock) * 1000) + (u64::from(htotal) * u64::from(vtotal)) / 2)
+            / (u64::from(htotal) * u64::from(vtotal)),
+    )
+    .map_err(|_| ModeInfoRejectReason::Overflow("vrefresh"))?;
 
     let mut flags = 0;
     match timing.sync {
@@ -241,7 +389,7 @@ pub fn modeinfo_for_detailed_timing(timing: &VideoMode) -> Option<drm_mode_modei
         vscan: 0,
         vrefresh,
 
-        type_: drm_sys::DRM_MODE_TYPE_DRIVER | drm_sys::DRM_MODE_TYPE_PREFERRED,
+        type_: drm_sys::DRM_MODE_TYPE_DRIVER,
         name: [0; 32],
 
         // These only matter when modesetting physical display adapters. For
@@ -259,7 +407,7 @@ pub fn modeinfo_for_detailed_timing(timing: &VideoMode) -> Option<drm_mode_modei
         *to = from as c_char;
     }
 
-    Some(modeinfo)
+    Ok(modeinfo)
 }
 
 pub fn modeinfo_for_size(width: u32, height: u32) -> drm_mode_modeinfo {
@@ -296,7 +444,7 @@ pub fn modeinfo_for_size(width: u32, height: u32) -> drm_mode_modeinfo {
     modeinfo
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(u32)]
 pub enum KmsConnectorStatus {
     Disconnected = 0,
