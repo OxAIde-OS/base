@@ -494,7 +494,7 @@ impl Nvme {
         let block_size = namespace.block_size as usize;
 
         for chunk in buf.chunks_mut(/* TODO: buf len */ 8192) {
-            let blocks = (chunk.len() + block_size - 1) / block_size;
+            let blocks = chunk.len().div_ceil(block_size);
 
             assert!(blocks > 0);
             assert!(blocks <= 0x1_0000);
@@ -522,7 +522,7 @@ impl Nvme {
         let block_size = namespace.block_size as usize;
 
         for chunk in buf.chunks(/* TODO: buf len */ 8192) {
-            let blocks = (chunk.len() + block_size - 1) / block_size;
+            let blocks = chunk.len().div_ceil(block_size);
 
             assert!(blocks > 0);
             assert!(blocks <= 0x1_0000);

@@ -233,8 +233,7 @@ impl IntelHDA {
 
     pub fn irq(&mut self) -> bool {
         self.int_counter += 1;
-        let active = self.handle_interrupts();
-        active
+        self.handle_interrupts()
     }
 
     pub fn int_count(&self) -> usize {
@@ -927,16 +926,16 @@ impl IntelHDA {
     }
 
     fn validate_path(&mut self, path: &Vec<&str>) -> bool {
-        log::debug!("Path: {:?}", path);
+        log::debug!("Path: {path:?}");
         let mut it = path.iter();
         match it.next() {
             Some(card_str) if (*card_str).starts_with("card") => {
-                match usize::from_str_radix(&(*card_str)[4..], 10) {
+                match (*card_str)[4..].parse::<usize>() {
                     Ok(card_num) => {
-                        log::debug!("Card# {}", card_num);
+                        log::debug!("Card# {card_num}");
                         match it.next() {
                             Some(codec_str) if (*codec_str).starts_with("codec#") => {
-                                match usize::from_str_radix(&(*codec_str)[6..], 10) {
+                                match (*codec_str)[6..].parse::<usize>() {
                                     Ok(_codec_num) => {
                                         //let id = self.next_id.fetch_add(1, Ordering::SeqCst);
                                         //self.handles.lock().insert(id, Handle::Disk(disk.clone(), 0));
@@ -946,18 +945,18 @@ impl IntelHDA {
                                 }
                             }
                             Some(pcmout_str) if (*pcmout_str).starts_with("pcmout") => {
-                                match usize::from_str_radix(&(*pcmout_str)[6..], 10) {
+                                match (*pcmout_str)[6..].parse::<usize>() {
                                     Ok(pcmout_num) => {
-                                        log::debug!("pcmout {}", pcmout_num);
+                                        log::debug!("pcmout {pcmout_num}");
                                         true
                                     }
                                     _ => false,
                                 }
                             }
                             Some(pcmin_str) if (*pcmin_str).starts_with("pcmin") => {
-                                match usize::from_str_radix(&(*pcmin_str)[6..], 10) {
+                                match (*pcmin_str)[6..].parse::<usize>() {
                                     Ok(pcmin_num) => {
-                                        log::debug!("pcmin {}", pcmin_num);
+                                        log::debug!("pcmin {pcmin_num}");
                                         true
                                     }
                                     _ => false,

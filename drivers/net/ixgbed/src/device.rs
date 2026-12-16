@@ -211,7 +211,7 @@ impl Intel8259x {
     /// Panics if `self.base` + `register` does not belong to the mapped memory of the PCIe device.
     fn read_reg(&self, register: u32) -> u32 {
         assert!(
-            register as usize <= self.size - 4 as usize,
+            register as usize <= self.size - 4_usize,
             "MMIO access out of bounds"
         );
 
@@ -225,7 +225,7 @@ impl Intel8259x {
     /// Panics if `self.base` + `register` does not belong to the mapped memory of the PCIe device.
     fn write_reg(&self, register: u32, data: u32) -> u32 {
         assert!(
-            register as usize <= self.size - 4 as usize,
+            register as usize <= self.size - 4_usize,
             "MMIO access out of bounds"
         );
 

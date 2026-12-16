@@ -251,16 +251,11 @@ impl<T: GraphicsAdapter> GraphicsScheme<T> {
     /// This needs to be called each time there is a new event on the scheme
     /// file.
     pub fn tick(&mut self) -> io::Result<()> {
-        loop {
-            match self
-                .handler
-                .process_requests_nonblocking(&mut self.inner)
-                .expect("driver-graphics: failed to process requests")
-            {
-                ControlFlow::Continue(()) => {}
-                ControlFlow::Break(()) => break,
-            }
-
+        while let ControlFlow::Continue(()) = self
+            .handler
+            .process_requests_nonblocking(&mut self.inner)
+            .expect("driver-graphics: failed to process requests")
+        {
             self.post_events();
         }
 

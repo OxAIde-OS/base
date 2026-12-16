@@ -307,8 +307,8 @@ impl SchemeSync for Ac97 {
         } else {
             // Fill next buffer
             lvi = (lvi + 1) % NUM_SUB_BUFFS;
-            for i in 0..SUB_BUFF_SIZE {
-                self.buf[lvi * SUB_BUFF_SIZE + i] = buf[i];
+            for (i, byte) in buf.iter().enumerate().take(SUB_BUFF_SIZE) {
+                self.buf[lvi * SUB_BUFF_SIZE + i] = *byte;
             }
             self.bus.po.lvi.write(lvi as u8);
 

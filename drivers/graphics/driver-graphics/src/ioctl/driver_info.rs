@@ -77,7 +77,7 @@ pub(super) fn get_cap<T: GraphicsAdapter>(
         DRM_CAP_DUMB_PREFER_SHADOW => u64::from(
             adapter
                 .dumb_buffer_config()
-                .map_or(false, |config| config.prefer_shadow),
+                .is_some_and(|config| config.prefer_shadow),
         ),
         DRM_CAP_PRIME => u64::from(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT),
         DRM_CAP_TIMESTAMP_MONOTONIC => 1,

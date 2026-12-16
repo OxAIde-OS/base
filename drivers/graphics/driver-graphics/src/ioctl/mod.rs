@@ -133,7 +133,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
             handle
                 .buffers
                 .insert(handle.next_buffer_id, Arc::new(buffer));
-            data.set_handle(handle.next_buffer_id as u32);
+            data.set_handle(handle.next_buffer_id);
             Ok(0)
         }),
         ipc::MODE_MAP_DUMB => ipc::DrmModeMapDumb::with(payload, |mut data| {
@@ -193,7 +193,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
             Ok(0)
         }),
 
-        _ => return Err(Error::new(EINVAL)),
+        _ => Err(Error::new(EINVAL)),
     }
 }
 
@@ -220,6 +220,6 @@ pub(crate) fn call_ioctl_handles<T: GraphicsAdapter>(
             Ok(handle.next_buffer_id as usize)
         }
 
-        _ => return Err(Error::new(EINVAL)),
+        _ => Err(Error::new(EINVAL)),
     }
 }

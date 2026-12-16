@@ -41,8 +41,7 @@ impl V2DisplayMap {
             .connectors()
             .iter()
             .map(|&connector| {
-                let force_probe =
-                    event.map_or(true, |event| u32::from(connector) == event.connector);
+                let force_probe = event.is_none_or(|event| u32::from(connector) == event.connector);
                 display_handle.get_connector(connector, force_probe)
             })
             .filter(|info| {
@@ -54,7 +53,7 @@ impl V2DisplayMap {
         for connector_info in active_connectors {
             let &preferred_mode = connector_info
                 .modes()
-                .get(0)
+                .first()
                 .ok_or_else(|| io::Error::other("Unable to get preferred mode"))?;
 
             let encoders = connector_info
@@ -220,7 +219,7 @@ impl ConsoleFont {
 
         let width = font.header.glyph_width as usize;
         let height = font.header.glyph_height as usize;
-        let bytes_per_row = (width + 7) / 8;
+        let bytes_per_row = width.div_ceil(8);
         let glyph_count = font.header.length as usize;
 
         let mut glyphs = vec![0u8; glyph_count * height * bytes_per_row];
