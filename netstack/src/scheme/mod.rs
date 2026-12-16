@@ -60,7 +60,6 @@ pub struct Smolnetd {
     time_file: File,
 
     socket_set: Rc<RefCell<SocketSet>>,
-    timer: ::std::time::Instant,
 
     ip_scheme: IpScheme,
     udp_scheme: UdpScheme,
@@ -132,7 +131,6 @@ impl Smolnetd {
             iface: Rc::clone(&iface),
             router_device: network_device,
             socket_set: Rc::clone(&socket_set),
-            timer: ::std::time::Instant::now(),
             time_file: unsafe { File::from_raw_fd(time_file.into_raw() as RawFd) },
             ip_scheme: IpScheme::new(
                 "ip",
@@ -237,7 +235,7 @@ impl Smolnetd {
             let mut socket_set = self.socket_set.borrow_mut();
 
             loop {
-                let timestamp = Instant::from(self.timer);
+                let timestamp = Instant::now();
                 if iter_limit == 0 {
                     break MIN_DURATION;
                 }
