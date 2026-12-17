@@ -476,7 +476,7 @@ impl<'sdt> Iterator for DmarRawIter<'sdt> {
         let ty = u16::from_ne_bytes(type_bytes);
         let len = u16::from_ne_bytes(len_bytes);
 
-        let len = usize::try_from(len).expect("expected u16 to fit within usize");
+        let len = usize::from(len);
 
         if len > remainder.len() {
             log::warn!(

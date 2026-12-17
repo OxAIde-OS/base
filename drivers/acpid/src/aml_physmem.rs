@@ -216,7 +216,7 @@ impl acpi::Handler for AmlPhysMemHandler {
         unsafe {
             let phys_page = phys & PAGE_MASK;
             let offset = phys & OFFSET_MASK;
-            let pages = (offset + size + PAGE_SIZE - 1) / PAGE_SIZE;
+            let pages = (offset + size).div_ceil(PAGE_SIZE);
             let map_size = pages * PAGE_SIZE;
             let virt_page = common::physmap(
                 phys_page,
@@ -244,40 +244,40 @@ impl acpi::Handler for AmlPhysMemHandler {
 
     fn read_u8(&self, address: usize) -> u8 {
         log::trace!("read u8 {:X}", address);
-        if let Ok(mut page_cache) = self.page_cache.lock() {
-            if let Ok(value) = page_cache.read_from_phys::<u8>(address) {
-                return value;
-            }
+        if let Ok(mut page_cache) = self.page_cache.lock()
+            && let Ok(value) = page_cache.read_from_phys::<u8>(address)
+        {
+            return value;
         }
         log::error!("failed to read u8 {:#x}", address);
         0
     }
     fn read_u16(&self, address: usize) -> u16 {
         log::trace!("read u16 {:X}", address);
-        if let Ok(mut page_cache) = self.page_cache.lock() {
-            if let Ok(value) = page_cache.read_from_phys::<u16>(address) {
-                return value;
-            }
+        if let Ok(mut page_cache) = self.page_cache.lock()
+            && let Ok(value) = page_cache.read_from_phys::<u16>(address)
+        {
+            return value;
         }
         log::error!("failed to read u16 {:#x}", address);
         0
     }
     fn read_u32(&self, address: usize) -> u32 {
         log::trace!("read u32 {:X}", address);
-        if let Ok(mut page_cache) = self.page_cache.lock() {
-            if let Ok(value) = page_cache.read_from_phys::<u32>(address) {
-                return value;
-            }
+        if let Ok(mut page_cache) = self.page_cache.lock()
+            && let Ok(value) = page_cache.read_from_phys::<u32>(address)
+        {
+            return value;
         }
         log::error!("failed to read u32 {:#x}", address);
         0
     }
     fn read_u64(&self, address: usize) -> u64 {
         log::trace!("read u64 {:X}", address);
-        if let Ok(mut page_cache) = self.page_cache.lock() {
-            if let Ok(value) = page_cache.read_from_phys::<u64>(address) {
-                return value;
-            }
+        if let Ok(mut page_cache) = self.page_cache.lock()
+            && let Ok(value) = page_cache.read_from_phys::<u64>(address)
+        {
+            return value;
         }
         log::error!("failed to read u64 {:#x}", address);
         0
@@ -285,37 +285,37 @@ impl acpi::Handler for AmlPhysMemHandler {
 
     fn write_u8(&self, address: usize, value: u8) {
         log::trace!("write u8 {:X} = {:X}", address, value);
-        if let Ok(mut page_cache) = self.page_cache.lock() {
-            if page_cache.write_to_phys::<u8>(address, value).is_ok() {
-                return;
-            }
+        if let Ok(mut page_cache) = self.page_cache.lock()
+            && page_cache.write_to_phys::<u8>(address, value).is_ok()
+        {
+            return;
         }
         log::error!("failed to write u8 {:#x}", address);
     }
     fn write_u16(&self, address: usize, value: u16) {
         log::trace!("write u16 {:X} = {:X}", address, value);
-        if let Ok(mut page_cache) = self.page_cache.lock() {
-            if page_cache.write_to_phys::<u16>(address, value).is_ok() {
-                return;
-            }
+        if let Ok(mut page_cache) = self.page_cache.lock()
+            && page_cache.write_to_phys::<u16>(address, value).is_ok()
+        {
+            return;
         }
         log::error!("failed to write u16 {:#x}", address);
     }
     fn write_u32(&self, address: usize, value: u32) {
         log::trace!("write u32 {:X} = {:X}", address, value);
-        if let Ok(mut page_cache) = self.page_cache.lock() {
-            if page_cache.write_to_phys::<u32>(address, value).is_ok() {
-                return;
-            }
+        if let Ok(mut page_cache) = self.page_cache.lock()
+            && page_cache.write_to_phys::<u32>(address, value).is_ok()
+        {
+            return;
         }
         log::error!("failed to write u32 {:#x}", address);
     }
     fn write_u64(&self, address: usize, value: u64) {
         log::trace!("write u64 {:X} = {:X}", address, value);
-        if let Ok(mut page_cache) = self.page_cache.lock() {
-            if page_cache.write_to_phys::<u64>(address, value).is_ok() {
-                return;
-            }
+        if let Ok(mut page_cache) = self.page_cache.lock()
+            && page_cache.write_to_phys::<u64>(address, value).is_ok()
+        {
+            return;
         }
         log::error!("failed to write u64 {:#x}", address);
     }

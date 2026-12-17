@@ -63,7 +63,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 .chunks(size_of::<u32>())
                 // TODO: With const generics, the compiler has some way of doing this for static sizes.
                 .map(|chunk| <[u8; size_of::<u32>()]>::try_from(chunk).unwrap())
-                .map(|chunk| u32::from_le_bytes(chunk))
+                .map(u32::from_le_bytes)
                 .map(u64::from);
 
             &mut thirty_two_bit as &mut dyn Iterator<Item = u64>
@@ -73,7 +73,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 .data()
                 .chunks(size_of::<u64>())
                 .map(|chunk| <[u8; size_of::<u64>()]>::try_from(chunk).unwrap())
-                .map(|chunk| u64::from_le_bytes(chunk));
+                .map(u64::from_le_bytes);
 
             &mut sixty_four_bit as &mut dyn Iterator<Item = u64>
         }
@@ -101,7 +101,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let mut handler = Blocking::new(&socket, 16);
 
     event_queue
-        .subscribe(shutdown_pipe.raw() as usize, 0, EventFlags::READ)
+        .subscribe(shutdown_pipe.raw(), 0, EventFlags::READ)
         .expect("acpid: failed to register shutdown pipe for event queue");
     event_queue
         .subscribe(socket.inner().raw(), 1, EventFlags::READ)
@@ -126,15 +126,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         };
 
         if event.fd == socket.inner().raw() {
-            loop {
-                match handler
-                    .process_requests_nonblocking(&mut scheme)
-                    .expect("acpid: failed to process requests")
-                {
-                    ControlFlow::Continue(()) => {}
-                    ControlFlow::Break(()) => break,
-                }
-            }
+            while let ControlFlow::Continue(()) = handler
+                .process_requests_nonblocking(&mut scheme)
+                .expect("acpid: failed to process requests")
+            {}
         } else if event.fd == shutdown_pipe.raw() {
             if shutdown_pipe
                 .call_ro(

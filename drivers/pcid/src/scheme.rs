@@ -281,13 +281,13 @@ impl SchemeSync for PciScheme {
                 let mut i = 0;
                 while start + i < end {
                     let mut bytes = unsafe { self.pcie.read(addr, start + i) }.to_le_bytes();
-                    for j in 0..bytes.len() {
+                    for j in &mut bytes {
                         if let Some(payload_i) = i.checked_sub(unaligned) {
                             if let Some(payload_b) = payload.get_mut(usize::from(payload_i)) {
                                 if write {
-                                    bytes[j] = *payload_b;
+                                    *j = *payload_b;
                                 } else {
-                                    *payload_b = bytes[j]
+                                    *payload_b = *j;
                                 }
                             }
                         }

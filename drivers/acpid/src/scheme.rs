@@ -83,9 +83,9 @@ impl<'acpi, 'sock> AcpiScheme<'acpi, 'sock> {
 fn parse_hex_digit(hex: u8) -> Option<u8> {
     let hex = hex.to_ascii_lowercase();
 
-    if hex >= b'a' && hex <= b'f' {
+    if (b'a'..=b'f').contains(&hex) {
         Some(hex - b'a' + 10)
-    } else if hex >= b'0' && hex <= b'9' {
+    } else if hex.is_ascii_digit() {
         Some(hex - b'0')
     } else {
         None
@@ -268,11 +268,7 @@ impl SchemeSync for AcpiScheme<'_, '_> {
     fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
         let handle = self.handles.get(id)?;
 
-        stat.st_size = handle
-            .kind
-            .len(self.ctx)?
-            .try_into()
-            .unwrap_or(u64::max_value());
+        stat.st_size = handle.kind.len(self.ctx)?.try_into().unwrap_or(u64::MAX);
 
         if handle.kind.is_dir() {
             stat.st_mode = MODE_DIR;
@@ -458,13 +454,11 @@ impl SchemeSync for AcpiScheme<'_, '_> {
             return Err(Error::new(EINVAL));
         }
         let mut new_fd = usize::MAX;
-        if let Err(e) = sendfd_request.obtain_fd(
-            &self.socket,
+        sendfd_request.obtain_fd(
+            self.socket,
             FobtainFdFlags::UPPER_TBL,
             std::slice::from_mut(&mut new_fd),
-        ) {
-            return Err(e);
-        }
+        )?;
         let new_fd = libredox::Fd::new(new_fd);
 
         if self.pci_fd.is_some() {

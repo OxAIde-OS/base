@@ -309,7 +309,7 @@ impl AmlSymbols {
             .namespace
             .lock()
             .traverse(|level_aml_name, level| {
-                for (child_seg, _handle) in level.values.iter() {
+                for child_seg in level.values.keys() {
                     if let Ok(aml_name) =
                         AmlName::from_name_seg(child_seg.to_owned()).resolve(level_aml_name)
                     {
@@ -336,11 +336,11 @@ impl AmlSymbols {
         for (aml_name, name) in &symbol_list {
             // create an empty entry, in case something goes wrong with serialization
             symbol_cache.insert(name.to_owned(), "".to_owned());
-            if let Some(ser_value) = AmlSerde::from_aml(aml_context, aml_name) {
-                if let Ok(ser_string) = ron::ser::to_string_pretty(&ser_value, Default::default()) {
-                    // replace the empty entry
-                    symbol_cache.insert(name.to_owned(), ser_string);
-                }
+            if let Some(ser_value) = AmlSerde::from_aml(aml_context, aml_name)
+                && let Ok(ser_string) = ron::ser::to_string_pretty(&ser_value, Default::default())
+            {
+                // replace the empty entry
+                symbol_cache.insert(name.to_owned(), ser_string);
             }
         }
 
@@ -408,13 +408,9 @@ impl AcpiContext {
             .release_global_lock()
             .expect("Failed to release GIL!"); //TODO: check if this should panic
 
-        result
-            .map_err(AmlEvalError::from)
-            .map(|object| {
-                AmlSerdeValue::from_aml_value(object.deref())
-                    .ok_or(AmlEvalError::SerializationError)
-            })
-            .flatten()
+        result.map_err(AmlEvalError::from).and_then(|object| {
+            AmlSerdeValue::from_aml_value(object.deref()).ok_or(AmlEvalError::SerializationError)
+        })
     }
 
     pub fn init(
@@ -483,7 +479,7 @@ impl AcpiContext {
             .iter()
             .position(|sdt| sdt.signature == signature)
     }
-    pub fn find_multiple_sdts<'a>(&'a self, signature: [u8; 4]) -> impl Iterator<Item = &'a Sdt> {
+    pub fn find_multiple_sdts(&self, signature: [u8; 4]) -> impl Iterator<Item = &Sdt> {
         self.tables
             .iter()
             .filter(move |sdt| sdt.signature == signature)
@@ -509,7 +505,7 @@ impl AcpiContext {
         self.sdt_order
             .read()
             .iter()
-            .rposition(|sig| sig.map_or(false, |sig| &sig == signature))
+            .rposition(|sig| sig.is_some_and(|sig| &sig == signature))
     }
     pub fn tables(&self) -> &[Sdt] {
         &self.tables
