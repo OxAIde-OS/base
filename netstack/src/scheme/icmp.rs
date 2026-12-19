@@ -7,7 +7,7 @@ use smoltcp::socket::icmp::{
     PacketMetadata as IcmpPacketMetadata, Socket as IcmpSocket,
 };
 use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, IpAddress, IpListenEndpoint};
-use syscall::{self, Error as SyscallError, Result as SyscallResult};
+use syscall::{self, Error as SyscallError, Result as SyscallResult, EOPNOTSUPP};
 
 use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile};
 use super::{SchemeWrapper, Smolnetd, SocketSet};
@@ -31,6 +31,7 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
     type SchemeDataT = PortSet;
     type DataT = IcmpData;
     type SettingT = ();
+    type AddrT = libredox::protocol::InAddr;
 
     const BASE_PATH: &'static str = "/scheme/icmp/";
 
@@ -74,12 +75,46 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
         self.set_hop_limit(Some(hop_limit));
     }
 
+    fn bind(
+        &mut self,
+        _file: &mut SocketFile<Self::DataT>,
+        _data: &mut Self::SchemeDataT,
+        _uid: u32,
+        _addr: Self::AddrT,
+    ) -> SyscallResult<()> {
+        warn!("ICMP bind is unimplemented!");
+        Err(SyscallError::new(EOPNOTSUPP))
+    }
+
+    fn connect(
+        &mut self,
+        _file: &mut SocketFile<Self::DataT>,
+        _data: &mut Self::SchemeDataT,
+        _peer: Self::AddrT,
+        _context: &Context,
+    ) -> SyscallResult<()> {
+        warn!("ICMP connect is unimplemented!");
+        Err(SyscallError::new(EOPNOTSUPP))
+    }
+
+    fn listen(&mut self, _file: &mut SocketFile<Self::DataT>) -> SyscallResult<()> {
+        warn!("ICMP listen is unimplemented!");
+        Err(SyscallError::new(EOPNOTSUPP))
+    }
+
+    fn events(&mut self, handle: &SocketFile<Self::DataT>) -> syscall::EventFlags {
+        use syscall::EventFlags;
+        let mut events = EventFlags::empty();
+        events.set(EventFlags::EVENT_READ, self.can_recv(&handle.data));
+        events.set(EventFlags::EVENT_WRITE, self.can_send());
+        events
+    }
+
     fn new_socket(
         socket_set: &mut SocketSet,
-        path: &str,
         _uid: u32,
+        path: &str,
         ident_set: &mut Self::SchemeDataT,
-        _context: &Context,
     ) -> SyscallResult<(SocketHandle, Self::DataT)> {
         use std::str::FromStr;
 
@@ -250,21 +285,17 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
         Err(SyscallError::new(syscall::EBADF))
     }
 
-    fn fpath(&self, file: &SchemeFile<Self>, buf: &mut [u8]) -> SyscallResult<usize> {
+    fn fpath(&self, socket_file: &SocketFile<Self::DataT>, buf: &mut [u8]) -> SyscallResult<usize> {
         FpathWriter::with(buf, "icmp", |w| {
-            if let SchemeFile::Socket(ref socket_file) = *file {
-                match socket_file.data.socket_type {
-                    IcmpSocketType::Echo => {
-                        write!(w, "echo/{}", socket_file.data.ip).unwrap();
-                    }
-                    IcmpSocketType::Udp => {
-                        write!(w, "udp/{}", socket_file.data.ip).unwrap();
-                    }
+            match socket_file.data.socket_type {
+                IcmpSocketType::Echo => {
+                    write!(w, "echo/{}", socket_file.data.ip).unwrap();
                 }
-                Ok(())
-            } else {
-                Err(SyscallError::new(syscall::EBADF))
+                IcmpSocketType::Udp => {
+                    write!(w, "udp/{}", socket_file.data.ip).unwrap();
+                }
             }
+            Ok(())
         })
     }
 
@@ -279,7 +310,7 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
 
     fn handle_get_peer_name(
         &self,
-        file: &SchemeFile<Self>,
+        file: &SocketFile<Self::DataT>,
         buf: &mut [u8],
     ) -> SyscallResult<usize> {
         self.fpath(file, buf)

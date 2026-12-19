@@ -6,7 +6,7 @@ use smoltcp::socket::raw::{
     PacketBuffer as RawSocketBuffer, PacketMetadata as RawPacketMetadata, Socket as RawSocket,
 };
 use smoltcp::wire::{IpProtocol, IpVersion};
-use syscall::{self, Error as SyscallError, Result as SyscallResult};
+use syscall::{self, Error as SyscallError, Result as SyscallResult, EOPNOTSUPP};
 
 use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile};
 use super::{SchemeWrapper, Smolnetd, SocketSet};
@@ -18,6 +18,7 @@ impl<'a> SchemeSocket for RawSocket<'a> {
     type SchemeDataT = ();
     type DataT = ();
     type SettingT = ();
+    type AddrT = libredox::protocol::InAddr;
 
     const BASE_PATH: &'static str = "/scheme/ip/";
 
@@ -57,13 +58,49 @@ impl<'a> SchemeSocket for RawSocket<'a> {
 
     fn set_hop_limit(&mut self, _hop_limit: u8) {}
 
+    fn bind(
+        &mut self,
+        _file: &mut SocketFile<Self::DataT>,
+        _data: &mut Self::SchemeDataT,
+        _uid: u32,
+        _addr: Self::AddrT,
+    ) -> SyscallResult<()> {
+        warn!("bind on an IP socket");
+        Err(SyscallError::new(EOPNOTSUPP))
+    }
+
+    fn connect(
+        &mut self,
+        _file: &mut SocketFile<Self::DataT>,
+        _data: &mut Self::SchemeDataT,
+        _peer: Self::AddrT,
+        _context: &Context,
+    ) -> SyscallResult<()> {
+        warn!("connect on an IP socket");
+        Err(SyscallError::new(EOPNOTSUPP))
+    }
+
+    fn listen(&mut self, _file: &mut SocketFile<Self::DataT>) -> SyscallResult<()> {
+        warn!("listen on an IP socket");
+        Err(SyscallError::new(EOPNOTSUPP))
+    }
+
+    fn events(&mut self, handle: &SocketFile<Self::DataT>) -> syscall::EventFlags {
+        use syscall::EventFlags;
+        let mut events = EventFlags::empty();
+        events.set(EventFlags::EVENT_READ, self.can_recv(&handle.data));
+        events.set(EventFlags::EVENT_WRITE, self.can_send());
+        events
+    }
+
     fn new_socket(
         socket_set: &mut SocketSet,
-        path: &str,
         uid: u32,
-        _: &mut Self::SchemeDataT,
-        _context: &Context,
+        path: &str,
+        _ident_set: &mut Self::SchemeDataT,
     ) -> SyscallResult<(SocketHandle, Self::DataT)> {
+        debug!("IP open {path}");
+
         if uid != 0 {
             return Err(SyscallError::new(syscall::EACCES));
         }
@@ -135,7 +172,7 @@ impl<'a> SchemeSocket for RawSocket<'a> {
         Err(SyscallError::new(syscall::EBADF))
     }
 
-    fn fpath(&self, _file: &SchemeFile<Self>, buf: &mut [u8]) -> SyscallResult<usize> {
+    fn fpath(&self, _file: &SocketFile<Self::DataT>, buf: &mut [u8]) -> SyscallResult<usize> {
         FpathWriter::with(buf, "ip", |w| {
             write!(w, "{}", self.ip_protocol().unwrap()).unwrap();
             Ok(())
@@ -153,7 +190,7 @@ impl<'a> SchemeSocket for RawSocket<'a> {
 
     fn handle_get_peer_name(
         &self,
-        file: &SchemeFile<Self>,
+        file: &SocketFile<Self::DataT>,
         buf: &mut [u8],
     ) -> SyscallResult<usize> {
         self.fpath(file, buf)
