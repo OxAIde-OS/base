@@ -15,7 +15,8 @@ use syscall::PAGE_SIZE;
 use virtio_core::spec::{Buffer, ChainBuilder, DescriptorFlags};
 use virtio_core::transport::{Error, Queue, Transport};
 
-use crate::*;
+use crate::spec::*;
+use crate::ResourceId;
 
 impl Into<GpuRect> for Damage {
     fn into(self) -> GpuRect {
