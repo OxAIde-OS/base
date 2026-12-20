@@ -24,6 +24,9 @@ pub struct GpuConfig {
 
     pub num_scanouts: VolatileCell<u32>,
     pub num_capsets: VolatileCell<u32>,
+
+    // Requires VIRTIO_GPU_F_BLOB_ALIGNMENT
+    // pub blob_alignment: VolatileCell<u32>,
 }
 
 impl GpuConfig {
@@ -374,6 +377,195 @@ impl DetachBacking {
             header: ControlHeader::with_ty(CommandTy::ResourceDetachBacking),
             resource_id,
             padding: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct GetCapsetInfo {
+    pub header: ControlHeader,
+    capset_index: u32,
+    padding: u32,
+}
+
+impl GetCapsetInfo {
+    pub fn new(capset_index: u32) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::GetCapsetInfo),
+            capset_index,
+            padding: 0,
+        }
+    }
+}
+
+pub const VIRTIO_GPU_CAPSET_VIRGL: u32 = 1;
+pub const VIRTIO_GPU_CAPSET_VIRGL2: u32 = 2;
+pub const VIRTIO_GPU_CAPSET_GFXSTREAM: u32 = 3;
+pub const VIRTIO_GPU_CAPSET_VENUS: u32 = 4;
+pub const VIRTIO_GPU_CAPSET_CROSS_DOMAIN: u32 = 5;
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct GetCapsetInfoResp {
+    pub header: ControlHeader,
+    pub capset_id: u32,
+    pub capset_max_version: u32,
+    pub capset_max_size: u32,
+    padding: u32,
+}
+
+impl GetCapsetInfoResp {
+    pub fn new() -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::GetCapsetInfo),
+            capset_id: 0,
+            capset_max_version: 0,
+            capset_max_size: 0,
+            padding: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct GetCapset {
+    pub header: ControlHeader,
+    capset_id: u32,
+    capset_version: u32,
+}
+
+impl GetCapset {
+    pub fn new(capset_id: u32, capset_version: u32) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::GetCapset),
+            capset_id,
+            capset_version,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct GetCapsetResp {
+    pub header: ControlHeader,
+    // capset_data: [u8]
+}
+
+impl GetCapsetResp {
+    pub fn new() -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::GetCapset),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct ResourceAssignUuid {
+    pub header: ControlHeader,
+    resource_id: ResourceId,
+    padding: u32,
+}
+
+impl ResourceAssignUuid {
+    pub fn new(resource_id: ResourceId) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::ResourceAssignUuid),
+            resource_id,
+            padding: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct ResourceAssignUuidResp {
+    pub header: ControlHeader,
+    pub uuid: [u8; 16],
+}
+
+impl ResourceAssignUuidResp {
+    pub fn new() -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::ResourceAssignUuid),
+            uuid: [0; 16],
+        }
+    }
+}
+
+pub const VIRTIO_GPU_BLOB_MEM_GUEST: u32 = 0x0001;
+pub const VIRTIO_GPU_BLOB_MEM_HOST3D: u32 = 0x0002;
+pub const VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST: u32 = 0x0003;
+
+pub const VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE: u32 = 0x0001;
+pub const VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE: u32 = 0x0002;
+pub const VIRTIO_GPU_BLOB_FLAG_USE_CROSS_DEVICE: u32 = 0x0004;
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct ResourceCreateBlob {
+    pub header: ControlHeader,
+    resource_id: ResourceId,
+    blob_mem: u32,
+    blob_flags: u32,
+    nr_entries: u32,
+    blob_id: u64,
+    size: u64,
+}
+
+impl ResourceCreateBlob {
+    pub fn new(resource_id: ResourceId, size: u64, mem: u32, flags: u32) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::ResourceCreateBlob),
+            resource_id,
+            blob_mem: mem,
+            blob_flags: flags,
+            nr_entries: 0,
+            blob_id: 0,
+            size,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct SetScanoutBlob {
+    pub header: ControlHeader,
+    pub rect: GpuRect,
+    pub scanout_id: u32,
+    pub resource_id: ResourceId,
+    pub width: u32,
+    pub height: u32,
+    pub format: ResourceFormat,
+    pub padding: u32,
+    pub strides: [u32; 4],
+    pub offsets: [u32; 4],
+}
+
+impl SetScanoutBlob {
+    pub fn new(
+        rect: GpuRect,
+        scanout_id: u32,
+        resource_id: ResourceId,
+        width: u32,
+        height: u32,
+        format: ResourceFormat,
+        strides: [u32; 4],
+        offsets: [u32; 4],
+    ) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::SetScanoutBlob),
+
+            rect,
+            scanout_id,
+            resource_id,
+            width,
+            height,
+            format,
+            padding: 0,
+            strides,
+            offsets,
         }
     }
 }
