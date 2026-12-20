@@ -35,13 +35,28 @@ static RESOURCE_ALLOC: AtomicU32 = AtomicU32::new(1); // XXX: 0 is reserved for 
 
 #[derive(PartialEq, Eq, Debug, Copy, Clone)]
 #[repr(C)]
-pub struct ResourceId(u32);
+struct ResourceId(u32);
 
 impl ResourceId {
     const NONE: ResourceId = ResourceId(0);
 
     fn alloc() -> Self {
         ResourceId(RESOURCE_ALLOC.fetch_add(1, Ordering::SeqCst))
+    }
+}
+
+static CONTEXT_ALLOC: AtomicU32 = AtomicU32::new(1);
+
+#[derive(PartialEq, Eq, Debug, Copy, Clone)]
+#[repr(C)]
+struct ContextId(u32);
+
+impl ContextId {
+    const NONE: ContextId = ContextId(0);
+
+    #[expect(dead_code)]
+    fn alloc() -> Self {
+        ContextId(CONTEXT_ALLOC.fetch_add(1, Ordering::SeqCst))
     }
 }
 

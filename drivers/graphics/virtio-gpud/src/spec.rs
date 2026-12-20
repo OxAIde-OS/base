@@ -6,7 +6,7 @@ use std::cmp;
 
 use virtio_core::utils::VolatileCell;
 
-use crate::ResourceId;
+use crate::{ContextId, ResourceId};
 
 pub const VIRTIO_GPU_F_VIRGL: u32 = 0;
 pub const VIRTIO_GPU_F_EDID: u32 = 1;
@@ -103,7 +103,7 @@ pub struct ControlHeader {
     pub ty: CommandTy,
     pub flags: u32,
     pub fence_id: u64,
-    pub ctx_id: u32,
+    pub ctx_id: ContextId,
     pub ring_index: u8,
     padding: [u8; 3],
 }
@@ -123,7 +123,7 @@ impl Default for ControlHeader {
             ty: CommandTy::Undefined,
             flags: 0,
             fence_id: 0,
-            ctx_id: 0,
+            ctx_id: ContextId::NONE,
             ring_index: 0,
             padding: [0; 3],
         }
@@ -583,7 +583,7 @@ pub struct CtxCreate {
 }
 
 impl CtxCreate {
-    pub fn new(ctx_id: u32, context_init: u32, debug_name: &[u8]) -> Self {
+    pub fn new(ctx_id: ContextId, context_init: u32, debug_name: &[u8]) -> Self {
         let nlen = cmp::min(64, debug_name.len());
         let mut cmd = Self {
             header: ControlHeader::with_ty(CommandTy::CtxCreate),
@@ -604,7 +604,7 @@ pub struct CtxDestroy {
 }
 
 impl CtxDestroy {
-    pub fn new(ctx_id: u32) -> Self {
+    pub fn new(ctx_id: ContextId) -> Self {
         let mut cmd = Self {
             header: ControlHeader::with_ty(CommandTy::CtxDestroy),
         };
@@ -622,7 +622,7 @@ pub struct CtxAttachResource {
 }
 
 impl CtxAttachResource {
-    pub fn new(ctx_id: u32, resource_id: ResourceId) -> Self {
+    pub fn new(ctx_id: ContextId, resource_id: ResourceId) -> Self {
         let mut cmd = Self {
             header: ControlHeader::with_ty(CommandTy::CtxAttachResource),
             resource_id,
@@ -642,7 +642,7 @@ pub struct CtxDetachResource {
 }
 
 impl CtxDetachResource {
-    pub fn new(ctx_id: u32, resource_id: ResourceId) -> Self {
+    pub fn new(ctx_id: ContextId, resource_id: ResourceId) -> Self {
         let mut cmd = Self {
             header: ControlHeader::with_ty(CommandTy::CtxDetachResource),
             resource_id,
@@ -791,7 +791,7 @@ pub struct Submit3d {
 }
 
 impl Submit3d {
-    pub fn new(ctx_id: u32, size: u32) -> Self {
+    pub fn new(ctx_id: ContextId, size: u32) -> Self {
         let mut cmd = Self {
             header: ControlHeader::with_ty(CommandTy::Submit3d),
             size,
