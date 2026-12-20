@@ -115,6 +115,14 @@ impl ControlHeader {
             ..Default::default()
         }
     }
+
+    pub fn with_ty_and_context(ty: CommandTy, ctx_id: ContextId) -> Self {
+        Self {
+            ty,
+            ctx_id,
+            ..Default::default()
+        }
+    }
 }
 
 impl Default for ControlHeader {
@@ -170,11 +178,7 @@ pub struct GetDisplayInfo {
 impl Default for GetDisplayInfo {
     fn default() -> Self {
         Self {
-            header: ControlHeader {
-                ty: CommandTy::GetDisplayInfo,
-                ..Default::default()
-            },
-
+            header: ControlHeader::with_ty(CommandTy::GetDisplayInfo),
             display_info: unsafe { core::mem::zeroed() },
         }
     }
@@ -210,7 +214,7 @@ pub struct GetEdidResp {
 impl GetEdidResp {
     pub fn new() -> Self {
         Self {
-            header: ControlHeader::with_ty(CommandTy::GetEdid),
+            header: ControlHeader::default(),
             size: 0,
             padding: 0,
             edid: [0; 1024],
@@ -419,7 +423,7 @@ pub struct GetCapsetInfoResp {
 impl GetCapsetInfoResp {
     pub fn new() -> Self {
         Self {
-            header: ControlHeader::with_ty(CommandTy::GetCapsetInfo),
+            header: ControlHeader::default(),
             capset_id: 0,
             capset_max_version: 0,
             capset_max_size: 0,
@@ -456,7 +460,7 @@ pub struct GetCapsetResp {
 impl GetCapsetResp {
     pub fn new() -> Self {
         Self {
-            header: ControlHeader::with_ty(CommandTy::GetCapset),
+            header: ControlHeader::default(),
         }
     }
 }
@@ -489,7 +493,7 @@ pub struct ResourceAssignUuidResp {
 impl ResourceAssignUuidResp {
     pub fn new() -> Self {
         Self {
-            header: ControlHeader::with_ty(CommandTy::ResourceAssignUuid),
+            header: ControlHeader::default(),
             uuid: [0; 16],
         }
     }
@@ -586,12 +590,11 @@ impl CtxCreate {
     pub fn new(ctx_id: ContextId, context_init: u32, debug_name: &[u8]) -> Self {
         let nlen = cmp::min(64, debug_name.len());
         let mut cmd = Self {
-            header: ControlHeader::with_ty(CommandTy::CtxCreate),
+            header: ControlHeader::with_ty_and_context(CommandTy::CtxCreate, ctx_id),
             nlen: nlen as u32,
             context_init,
             debug_name: [0; 64],
         };
-        cmd.header.ctx_id = ctx_id;
         cmd.debug_name[..nlen].copy_from_slice(&debug_name[..nlen]);
         cmd
     }
@@ -605,11 +608,9 @@ pub struct CtxDestroy {
 
 impl CtxDestroy {
     pub fn new(ctx_id: ContextId) -> Self {
-        let mut cmd = Self {
-            header: ControlHeader::with_ty(CommandTy::CtxDestroy),
-        };
-        cmd.header.ctx_id = ctx_id;
-        cmd
+        Self {
+            header: ControlHeader::with_ty_and_context(CommandTy::CtxDestroy, ctx_id),
+        }
     }
 }
 
@@ -623,13 +624,11 @@ pub struct CtxAttachResource {
 
 impl CtxAttachResource {
     pub fn new(ctx_id: ContextId, resource_id: ResourceId) -> Self {
-        let mut cmd = Self {
-            header: ControlHeader::with_ty(CommandTy::CtxAttachResource),
+        Self {
+            header: ControlHeader::with_ty_and_context(CommandTy::CtxAttachResource, ctx_id),
             resource_id,
             padding: 0,
-        };
-        cmd.header.ctx_id = ctx_id;
-        cmd
+        }
     }
 }
 
@@ -643,13 +642,11 @@ pub struct CtxDetachResource {
 
 impl CtxDetachResource {
     pub fn new(ctx_id: ContextId, resource_id: ResourceId) -> Self {
-        let mut cmd = Self {
-            header: ControlHeader::with_ty(CommandTy::CtxDetachResource),
+        Self {
+            header: ControlHeader::with_ty_and_context(CommandTy::CtxDetachResource, ctx_id),
             resource_id,
             padding: 0,
-        };
-        cmd.header.ctx_id = ctx_id;
-        cmd
+        }
     }
 }
 
@@ -792,13 +789,11 @@ pub struct Submit3d {
 
 impl Submit3d {
     pub fn new(ctx_id: ContextId, size: u32) -> Self {
-        let mut cmd = Self {
-            header: ControlHeader::with_ty(CommandTy::Submit3d),
+        Self {
+            header: ControlHeader::with_ty_and_context(CommandTy::Submit3d, ctx_id),
             size,
             padding: 0,
-        };
-        cmd.header.ctx_id = ctx_id;
-        cmd
+        }
     }
 }
 
@@ -839,7 +834,7 @@ pub struct ResourceMapBlobResp {
 impl ResourceMapBlobResp {
     pub fn new() -> Self {
         Self {
-            header: ControlHeader::with_ty(CommandTy::ResourceMapBlob),
+            header: ControlHeader::default(),
             map_info: 0,
             padding: 0,
         }
