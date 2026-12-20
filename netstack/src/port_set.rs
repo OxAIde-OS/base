@@ -25,17 +25,20 @@ impl PortSet {
             return None;
         }
 
-        let port = loop {
-            if let Entry::Vacant(entry) = self.ports.entry(self.next) {
+        // `ports` is keyed by the real port number (claim_port/acquire_port/release_port use it). It used to be keyed
+        // by the offset from `from`, so release_port never found the entry of a port handed out here: every
+        // ephemeral UDP/TCP port leaked (a long-running Servo exhausted the range after ~16k lookups/connections
+        // and every new socket failed at once), and `next` wrapped at 65536 instead of at the range.
+        for _ in 0..self.range {
+            let offset = self.next;
+            self.next = if offset + 1 >= self.range { 0 } else { offset + 1 };
+            let port = self.from + offset;
+            if let Entry::Vacant(entry) = self.ports.entry(port) {
                 entry.insert(1);
-                let port = self.from + self.next;
-                self.next = self.next.wrapping_add(1);
-                break port;
+                return Some(port);
             }
-            self.next = self.next.wrapping_add(1);
-        };
-
-        Some(port)
+        }
+        None
     }
 
     pub fn claim_port(&mut self, port: u16) -> bool {
@@ -58,5 +61,29 @@ impl PortSet {
                 entry.remove();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PortSet;
+
+    #[test]
+    fn released_ports_are_reusable() {
+        let mut set = PortSet::new(49_152, 65_535).unwrap();
+        for _ in 0..100_000 {
+            let port = set.get_port().expect("range exhausted: ports leak");
+            assert!((49_152..=65_535).contains(&port));
+            set.release_port(port);
+        }
+    }
+
+    #[test]
+    fn exhausts_and_recovers() {
+        let mut set = PortSet::new(10, 13).unwrap();
+        let ports: Vec<_> = (0..4).map(|_| set.get_port().unwrap()).collect();
+        assert_eq!(set.get_port(), None);
+        set.release_port(ports[2]);
+        assert_eq!(set.get_port(), Some(ports[2]));
     }
 }
