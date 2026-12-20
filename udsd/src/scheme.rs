@@ -83,14 +83,21 @@ pub trait Socket: Sized {
         socket: &RefCell<Self>,
         payload: &mut [u8],
     ) -> Result<usize>;
-    /// Handle a `dup` call for `b"listen"`.
-    /// If the socket is not yet listening, it transitions it to the Listening state.
-    /// If it is already listening, it tries to accept a pending connection.
-    fn handle_listen(
+    /// Handle a `dup` call for `b"accept"`. It tries to accept a pending connection.
+    ///
+    /// # Errors
+    /// Returns `EINVAL` if the socket is not listening and `EOPNOTSUPP` if the socket is a datagram
+    /// socket.
+    fn handle_accept(
         scheme: &mut UdsScheme<Self>,
         id: usize,
         ctx: &CallerCtx,
     ) -> Result<OpenResult>;
+    /// Transitions a `Bound` or `Unbound` socket to the `Listening` state.
+    ///
+    /// # Errors
+    /// Returns `EOPNOTSUPP` if the socket is a datagram socket.
+    fn handle_listen(scheme: &mut UdsScheme<Self>, id: usize) -> Result<()>;
     fn handle_connect_socketpair(
         scheme: &mut UdsScheme<Self>,
         id: usize,
@@ -270,12 +277,18 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
         let Some(verb) =
             SocketCall::try_from_raw(*metadata.first().ok_or(Error::new(EINVAL))? as usize)
         else {
-            eprintln!("call_inner: Invalid verb in metadata: {:?}", metadata);
+            eprintln!("call: Invalid verb in metadata: {metadata:?}");
             return Err(Error::new(EINVAL));
         };
         let socket = self.get_socket(id)?;
         match verb {
             SocketCall::Bind => S::handle_bind(self, id, payload),
+            SocketCall::Listen => {
+                let _backlog = *metadata.get(1).ok_or(Error::new(EINVAL))?;
+                // TODO: use the backlog
+                S::handle_listen(self, id)?;
+                Ok(0)
+            }
             SocketCall::SetSockOpt => socket
                 .borrow_mut()
                 .handle_setsockopt(*metadata.get(1).ok_or(Error::new(EINVAL))? as i32, payload),
@@ -327,7 +340,7 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
         let Some(verb) =
             SocketCall::try_from_raw(*metadata.first().ok_or(Error::new(EINVAL))? as usize)
         else {
-            eprintln!("call_inner: Invalid verb in metadata: {:?}", metadata);
+            eprintln!("call_multiple_ids: Invalid verb in metadata: {metadata:?}");
             return Err(Error::new(EINVAL));
         };
 
@@ -347,7 +360,12 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
     fn dup(&mut self, id: usize, buf: &[u8], ctx: &CallerCtx) -> Result<OpenResult> {
         match buf {
             // Connect for socket pair
-            b"listen" => S::handle_listen(self, id, ctx),
+            b"listen" => {
+                // TODO: Only used by socketpair(3). Figure out a better way to do it.
+                S::handle_listen(self, id)?;
+                S::handle_accept(self, id, ctx)
+            }
+            b"accept" => S::handle_accept(self, id, ctx),
             b"connect" => S::handle_connect_socketpair(self, id, ctx),
             // listen will generate a id for same socket
             b"recvfd" => self.get_socket(id)?.borrow_mut().handle_recvfd(),

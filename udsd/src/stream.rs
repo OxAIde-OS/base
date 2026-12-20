@@ -439,14 +439,6 @@ impl Socket {
         }
     }
 
-    // Transition a Bound or Unbound socket to the Listening state.
-    fn handle_start_listening(socket_rc: &Rc<RefCell<Socket>>) -> Result<()> {
-        let mut socket = socket_rc.borrow_mut();
-        socket.start_listening()?;
-
-        Ok(())
-    }
-
     fn get_connected_peer(
         scheme: &UdsScheme<Self>,
         socket: &RefCell<Self>,
@@ -491,6 +483,14 @@ impl super::scheme::Socket for Socket {
         new_id
     }
 
+    fn handle_listen(scheme: &mut UdsScheme<Self>, id: usize) -> Result<()> {
+        let socket_rc = scheme.get_socket(id)?;
+        let mut socket = socket_rc.borrow_mut();
+        socket.start_listening()?;
+
+        Ok(())
+    }
+
     fn handle_bind(scheme: &mut UdsScheme<Self>, id: usize, path_buf: &[u8]) -> Result<usize> {
         let path = path_buf_to_str(path_buf)?;
 
@@ -510,9 +510,6 @@ impl super::scheme::Socket for Socket {
             path_owned = path.to_string();
             socket.path = Some(path_owned.clone());
             socket.state = State::Bound;
-
-            //TODO: Hack since relibc does not listen()
-            socket.start_listening()?;
         }
 
         Ok(0)
@@ -747,24 +744,17 @@ impl super::scheme::Socket for Socket {
         }
     }
 
-    fn handle_listen(
+    fn handle_accept(
         scheme: &mut UdsScheme<Self>,
         id: usize,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
         loop {
             let socket_rc = scheme.get_socket(id)?.clone();
-            let is_listening = socket_rc.borrow().is_listening();
-
-            if is_listening {
-                let mut socket = socket_rc.borrow_mut();
-                match Self::handle_accept(scheme, id, &mut socket, ctx)? {
-                    Some(result) => return Ok(result),
-                    None => continue,
-                }
-            } else {
-                Self::handle_start_listening(&socket_rc)?;
-                continue;
+            let mut socket = socket_rc.borrow_mut();
+            match Self::handle_accept(scheme, id, &mut socket, ctx)? {
+                Some(result) => return Ok(result),
+                None => continue,
             }
         }
     }

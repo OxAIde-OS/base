@@ -223,6 +223,11 @@ impl super::scheme::Socket for Socket {
         new_id
     }
 
+    fn handle_listen(_scheme: &mut UdsScheme<Self>, _id: usize) -> Result<()> {
+        eprintln!("listen on a UNIX domain datagram socket");
+        Err(Error::new(EOPNOTSUPP))
+    }
+
     fn handle_bind(scheme: &mut UdsScheme<Self>, id: usize, path_buf: &[u8]) -> Result<usize> {
         let path = path_buf_to_str(path_buf)?;
 
@@ -419,7 +424,7 @@ impl super::scheme::Socket for Socket {
         }
     }
 
-    fn handle_listen(
+    fn handle_accept(
         scheme: &mut UdsScheme<Self>,
         id: usize,
         _ctx: &CallerCtx,
