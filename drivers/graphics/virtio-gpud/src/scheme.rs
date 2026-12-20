@@ -15,7 +15,8 @@ use syscall::PAGE_SIZE;
 use virtio_core::spec::{Buffer, ChainBuilder, DescriptorFlags};
 use virtio_core::transport::{Error, Queue, Transport};
 
-use crate::*;
+use crate::spec::*;
+use crate::ResourceId;
 
 impl Into<GpuRect> for Damage {
     fn into(self) -> GpuRect {
@@ -225,7 +226,7 @@ impl<'a> VirtGpuAdapter<'a> {
 
         let request = Dma::new(ResourceCreate2d::new(
             res_id,
-            ResourceFormat::Bgrx,
+            ResourceFormat::B8G8R8X8Unorm,
             width,
             height,
         ))?;
