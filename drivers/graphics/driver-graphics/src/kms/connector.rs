@@ -189,7 +189,10 @@ impl<T: GraphicsAdapter> KmsConnector<T> {
         const MAX_HEIGHT: u16 = 768;
         const MAX_REFRESH_HZ: u32 = 61;
 
+        // Reverse list to put the biggest mode first in case a client prefers the first mode when
+        // there is no explict preference.
         (1..=DMT_LAST_ID)
+            .rev()
             .filter_map(dmt_to_mode)
             .filter_map(|mode| modeinfo_for_detailed_timing(&mode).ok())
             .filter(|info| {
