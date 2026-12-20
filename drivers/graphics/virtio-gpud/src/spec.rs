@@ -1,3 +1,5 @@
+//! <https://docs.oasis-open.org/virtio/virtio/v1.4/virtio-v1.4.html>
+
 #![allow(dead_code)]
 
 use virtio_core::utils::VolatileCell;
@@ -9,9 +11,9 @@ pub const VIRTIO_GPU_F_EDID: u32 = 1;
 pub const VIRTIO_GPU_F_RESOURCE_UUID: u32 = 2;
 pub const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 3;
 pub const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
+pub const VIRTIO_GPU_F_BLOB_ALIGNMENT: u32 = 5;
 
 pub const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1 << 0;
-pub const VIRTIO_GPU_MAX_SCANOUTS: usize = 16;
 
 #[repr(C)]
 pub struct GpuConfig {
@@ -124,6 +126,8 @@ impl Default for ControlHeader {
     }
 }
 
+pub const VIRTIO_GPU_MAX_SCANOUTS: usize = 16;
+
 #[derive(Debug, Copy, Clone)]
 #[repr(C)]
 pub struct GpuRect {
@@ -172,13 +176,59 @@ impl Default for GetDisplayInfo {
     }
 }
 
+#[derive(Debug)]
+#[repr(C)]
+pub struct GetEdid {
+    pub header: ControlHeader,
+    pub scanout: u32,
+    pub padding: u32,
+}
+
+impl GetEdid {
+    pub fn new(scanout_id: u32) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::GetEdid),
+            scanout: scanout_id,
+            padding: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct GetEdidResp {
+    pub header: ControlHeader,
+    pub size: u32,
+    pub padding: u32,
+    pub edid: [u8; 1024],
+}
+
+impl GetEdidResp {
+    pub fn new() -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::GetEdid),
+            size: 0,
+            padding: 0,
+            edid: [0; 1024],
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone)]
 #[repr(u32)]
 pub enum ResourceFormat {
     Unknown = 0,
 
-    Bgrx = 2,
-    Xrgb = 4,
+    B8G8R8A8Unorm = 1,
+    B8G8R8X8Unorm = 2,
+    A8R8G8B8Unorm = 3,
+    X8R8G8B8Unorm = 4,
+
+    R8G8B8A8Unorm = 67,
+    X8B8G8R8Unorm = 68,
+
+    A8B8G8R8Unorm = 121,
+    R8G8B8X8Unorm = 134,
 }
 
 #[derive(Debug)]
@@ -199,6 +249,87 @@ impl ResourceCreate2d {
             format,
             width,
             height,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct ResourceUnref {
+    pub header: ControlHeader,
+    pub resource_id: ResourceId,
+    pub padding: u32,
+}
+
+impl ResourceUnref {
+    pub fn new(resource_id: ResourceId) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::ResourceUnref),
+            resource_id,
+            padding: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct SetScanout {
+    pub header: ControlHeader,
+    pub rect: GpuRect,
+    pub scanout_id: u32,
+    pub resource_id: ResourceId,
+}
+
+impl SetScanout {
+    pub fn new(scanout_id: u32, resource_id: ResourceId, rect: GpuRect) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::SetScanout),
+
+            rect,
+            scanout_id,
+            resource_id,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct ResourceFlush {
+    pub header: ControlHeader,
+    pub rect: GpuRect,
+    pub resource_id: ResourceId,
+    pub padding: u32,
+}
+
+impl ResourceFlush {
+    pub fn new(resource_id: ResourceId, rect: GpuRect) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::ResourceFlush),
+            rect,
+            resource_id,
+            padding: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct XferToHost2d {
+    pub header: ControlHeader,
+    pub rect: GpuRect,
+    pub offset: u64,
+    pub resource_id: ResourceId,
+    pub padding: u32,
+}
+
+impl XferToHost2d {
+    pub fn new(resource_id: ResourceId, rect: GpuRect, offset: u64) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::TransferToHost2d),
+            rect,
+            offset,
+            resource_id,
+            padding: 0,
         }
     }
 }
@@ -249,125 +380,6 @@ impl DetachBacking {
 
 #[derive(Debug)]
 #[repr(C)]
-pub struct ResourceFlush {
-    pub header: ControlHeader,
-    pub rect: GpuRect,
-    pub resource_id: ResourceId,
-    pub padding: u32,
-}
-
-impl ResourceFlush {
-    pub fn new(resource_id: ResourceId, rect: GpuRect) -> Self {
-        Self {
-            header: ControlHeader::with_ty(CommandTy::ResourceFlush),
-            rect,
-            resource_id,
-            padding: 0,
-        }
-    }
-}
-
-#[derive(Debug)]
-#[repr(C)]
-pub struct ResourceUnref {
-    pub header: ControlHeader,
-    pub resource_id: ResourceId,
-    pub padding: u32,
-}
-
-impl ResourceUnref {
-    pub fn new(resource_id: ResourceId) -> Self {
-        Self {
-            header: ControlHeader::with_ty(CommandTy::ResourceUnref),
-            resource_id,
-            padding: 0,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug)]
-pub struct SetScanout {
-    pub header: ControlHeader,
-    pub rect: GpuRect,
-    pub scanout_id: u32,
-    pub resource_id: ResourceId,
-}
-
-impl SetScanout {
-    pub fn new(scanout_id: u32, resource_id: ResourceId, rect: GpuRect) -> Self {
-        Self {
-            header: ControlHeader::with_ty(CommandTy::SetScanout),
-
-            rect,
-            scanout_id,
-            resource_id,
-        }
-    }
-}
-
-#[derive(Debug)]
-#[repr(C)]
-pub struct XferToHost2d {
-    pub header: ControlHeader,
-    pub rect: GpuRect,
-    pub offset: u64,
-    pub resource_id: ResourceId,
-    pub padding: u32,
-}
-
-impl XferToHost2d {
-    pub fn new(resource_id: ResourceId, rect: GpuRect, offset: u64) -> Self {
-        Self {
-            header: ControlHeader::with_ty(CommandTy::TransferToHost2d),
-            rect,
-            offset,
-            resource_id,
-            padding: 0,
-        }
-    }
-}
-
-#[derive(Debug)]
-#[repr(C)]
-pub struct GetEdid {
-    pub header: ControlHeader,
-    pub scanout: u32,
-    pub padding: u32,
-}
-
-impl GetEdid {
-    pub fn new(scanout_id: u32) -> Self {
-        Self {
-            header: ControlHeader::with_ty(CommandTy::GetEdid),
-            scanout: scanout_id,
-            padding: 0,
-        }
-    }
-}
-
-#[derive(Debug)]
-#[repr(C)]
-pub struct GetEdidResp {
-    pub header: ControlHeader,
-    pub size: u32,
-    pub padding: u32,
-    pub edid: [u8; 1024],
-}
-
-impl GetEdidResp {
-    pub fn new() -> Self {
-        Self {
-            header: ControlHeader::with_ty(CommandTy::GetEdid),
-            size: 0,
-            padding: 0,
-            edid: [0; 1024],
-        }
-    }
-}
-
-#[derive(Debug)]
-#[repr(C)]
 pub struct CursorPos {
     pub scanout_id: u32,
     pub x: i32,
@@ -386,7 +398,6 @@ impl CursorPos {
     }
 }
 
-/* VIRTIO_GPU_CMD_UPDATE_CURSOR, VIRTIO_GPU_CMD_MOVE_CURSOR */
 #[derive(Debug)]
 #[repr(C)]
 pub struct UpdateCursor {

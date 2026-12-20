@@ -226,7 +226,7 @@ impl<'a> VirtGpuAdapter<'a> {
 
         let request = Dma::new(ResourceCreate2d::new(
             res_id,
-            ResourceFormat::Bgrx,
+            ResourceFormat::B8G8R8X8Unorm,
             width,
             height,
         ))?;
