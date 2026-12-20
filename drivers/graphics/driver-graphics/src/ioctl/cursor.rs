@@ -13,7 +13,7 @@ pub(super) fn mode_cursor<T: GraphicsAdapter>(
     objects: &mut KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeCursor<'_>,
 ) -> Result<usize, Error> {
     cursor_inner(
@@ -39,7 +39,7 @@ pub(super) fn mode_cursor2<T: GraphicsAdapter>(
     objects: &mut KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeCursor2<'_>,
 ) -> Result<usize, Error> {
     cursor_inner(
@@ -65,7 +65,7 @@ fn cursor_inner<T: GraphicsAdapter>(
     objects: &mut KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
 
     flags: u32,
     crtc_id: u32,
