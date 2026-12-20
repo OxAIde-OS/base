@@ -1,12 +1,14 @@
+#![allow(dead_code)]
+
 use virtio_core::utils::VolatileCell;
 
 use crate::ResourceId;
 
-//pub const VIRTIO_GPU_F_VIRGL: u32 = 0;
+pub const VIRTIO_GPU_F_VIRGL: u32 = 0;
 pub const VIRTIO_GPU_F_EDID: u32 = 1;
-//pub const VIRTIO_GPU_F_RESOURCE_UUID: u32 = 2;
-//pub const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 3;
-//pub const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
+pub const VIRTIO_GPU_F_RESOURCE_UUID: u32 = 2;
+pub const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 3;
+pub const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
 
 pub const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1 << 0;
 pub const VIRTIO_GPU_MAX_SCANOUTS: usize = 16;
@@ -87,7 +89,7 @@ pub enum CommandTy {
 static_assertions::const_assert_eq!(size_of::<CommandTy>(), 4);
 
 pub const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
-//pub const VIRTIO_GPU_FLAG_INFO_RING_IDX: u32 = 1 << 1;
+pub const VIRTIO_GPU_FLAG_INFO_RING_IDX: u32 = 1 << 1;
 
 #[derive(Debug)]
 #[repr(C)]
