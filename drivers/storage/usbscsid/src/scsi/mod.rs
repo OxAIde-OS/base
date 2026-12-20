@@ -21,6 +21,8 @@ const INQUIRY_CMD_LEN: u8 = 6;
 const REPORT_SUPP_OPCODES_CMD_LEN: u8 = 12;
 const REQUEST_SENSE_CMD_LEN: u8 = 6;
 const MIN_INQUIRY_ALLOC_LEN: u16 = 5;
+/// READ/WRITE attempts before the transport is reset (then two more attempts follow).
+const RW_RETRIES: u32 = 3;
 const MIN_REPORT_SUPP_OPCODES_ALLOC_LEN: u32 = 4;
 
 type Result<T, E = ScsiError> = std::result::Result<T, E>;
@@ -324,6 +326,93 @@ impl Scsi {
     pub fn get_disk_size(&self) -> u64 {
         self.block_count * u64::from(self.block_size)
     }
+    /// Log the sense data of the command that just failed (a failed CSW only says "failed").
+    fn log_sense(&mut self, protocol: &mut dyn Protocol, what: &str, lba: u64, attempt: u32) {
+        match self.get_ff_sense(protocol, 252) {
+            Ok(()) => {
+                let s = *self.res_ff_sense_data();
+                eprintln!(
+                    "usbscsid: {what} lba {lba} failed (attempt {attempt}): sense key {:#x} asc {:#x} ascq {:#x}",
+                    s.b & 0x0F,
+                    s.add_sense_code,
+                    s.add_sense_code_qual
+                );
+            }
+            Err(e) => eprintln!("usbscsid: {what} lba {lba} failed (attempt {attempt}); REQUEST SENSE failed too: {e}"),
+        }
+    }
+    /// READ/WRITE CDB for `blocks` at `lba` (READ/WRITE(10) when it fits, else (16)). Returns the CDB length.
+    fn rw_cdb(&mut self, write: bool, lba: u64, blocks: u32) -> usize {
+        if let Some(n) = self.cdb10(if write { 0x2a } else { 0x28 }, lba, blocks) {
+            n
+        } else if write {
+            let w = self.cmd_write16();
+            *w = cmds::Write16::new(lba, blocks, 0);
+            16
+        } else {
+            let r = self.cmd_read16();
+            *r = cmds::Read16::new(lba, blocks, 0);
+            16
+        }
+    }
+    /// Run a READ/WRITE, recovering from failures: after a failed CSW or a transport error log REQUEST SENSE and
+    /// retry; after RW_RETRIES failures do the transport's reset recovery (BOT Mass Storage Reset + clear halts) and
+    /// retry twice more; only then return the error (EIO). (#49: one failed WRITE CSW left the SP3's card reader
+    /// failing every write until a power cycle.)
+    fn rw_recovering(
+        &mut self,
+        protocol: &mut dyn Protocol,
+        write: bool,
+        lba: u64,
+        blocks: u32,
+        bytes: usize,
+        out: Option<&[u8]>,
+    ) -> Result<u32> {
+        let what = if write { "WRITE" } else { "READ" };
+        let mut last = ScsiError::CommandFailed(if write { "WRITE" } else { "READ" });
+        let mut recovered = false;
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let cdb_len = self.rw_cdb(write, lba, blocks);
+            self.data_buffer.resize(bytes, 0u8);
+            let result = if let Some(buf) = out {
+                protocol.send_command(&self.command_buffer[..cdb_len], DeviceReqData::Out(buf))
+            } else {
+                protocol.send_command(&self.command_buffer[..cdb_len], DeviceReqData::In(&mut self.data_buffer[..bytes]))
+            };
+            match result {
+                Ok(status) if status.kind != SendCommandStatusKind::Failed => {
+                    if attempt > 1 {
+                        eprintln!("usbscsid: {what} lba {lba} succeeded after {attempt} attempts");
+                    }
+                    return Ok(status.bytes_transferred(bytes as u32));
+                }
+                Ok(_) => {
+                    self.log_sense(protocol, what, lba, attempt);
+                    last = ScsiError::CommandFailed(if write { "WRITE" } else { "READ" });
+                }
+                Err(e) => {
+                    eprintln!("usbscsid: {what} lba {lba} transport error (attempt {attempt}): {e}");
+                    last = ScsiError::ProtocolError(e);
+                }
+            }
+            if attempt >= RW_RETRIES && !recovered {
+                eprintln!("usbscsid: {what} keeps failing, resetting the transport (reset recovery)");
+                if let Err(e) = protocol.recover() {
+                    eprintln!("usbscsid: reset recovery failed: {e}");
+                }
+                recovered = true;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                continue;
+            }
+            if attempt >= RW_RETRIES + 2 {
+                eprintln!("usbscsid: {what} lba {lba} failed after {attempt} attempts, giving up (EIO)");
+                return Err(last);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50 * u64::from(attempt)));
+        }
+    }
     pub fn read(
         &mut self,
         protocol: &mut dyn Protocol,
@@ -335,25 +424,9 @@ impl Scsi {
         let transfer_len = u32::try_from(blocks_to_read).or(Err(ScsiError::Overflow(
             "number of blocks to read couldn't fit inside a u32",
         )))?;
-        let cdb_len = if let Some(n) = self.cdb10(0x28, lba, transfer_len) {
-            n
-        } else {
-            let read = self.cmd_read16();
-            *read = cmds::Read16::new(lba, transfer_len, 0);
-            16
-        };
-        // TODO: Use the to-be-written TransferReadStream instead of relying on everything being
-        // able to fit within a single buffer.
-        self.data_buffer.resize(bytes_to_read, 0u8);
-        let status = protocol.send_command(
-            &self.command_buffer[..cdb_len],
-            DeviceReqData::In(&mut self.data_buffer[..bytes_to_read]),
-        )?;
-        if status.kind == SendCommandStatusKind::Failed {
-            return Err(ScsiError::CommandFailed("READ"));
-        }
+        let n = self.rw_recovering(protocol, false, lba, transfer_len, bytes_to_read, None)?;
         buffer[..bytes_to_read].copy_from_slice(&self.data_buffer[..bytes_to_read]);
-        Ok(status.bytes_transferred(bytes_to_read as u32))
+        Ok(n)
     }
     /// READ(10)/WRITE(10) when the LBA fits 32 bits and the length 16 bits,
     /// as Linux does below 2 TiB: many USB card readers (the SP3's Realtek
@@ -373,25 +446,7 @@ impl Scsi {
         let transfer_len = u32::try_from(blocks_to_write).or(Err(ScsiError::Overflow(
             "number of blocks to write couldn't fit inside a u32",
         )))?;
-        let cdb_len = if let Some(n) = self.cdb10(0x2a, lba, transfer_len) {
-            n
-        } else {
-            let write = self.cmd_write16();
-            *write = cmds::Write16::new(lba, transfer_len, 0);
-            16
-        };
-        // TODO: Use the to-be-written TransferReadStream instead of relying on everything being
-        // able to fit within a single buffer.
-        self.data_buffer.resize(bytes_to_write, 0u8);
-        self.data_buffer[..bytes_to_write].copy_from_slice(&buffer[..bytes_to_write]);
-        let status = protocol.send_command(
-            &self.command_buffer[..cdb_len],
-            DeviceReqData::Out(&buffer[..bytes_to_write]),
-        )?;
-        if status.kind == SendCommandStatusKind::Failed {
-            return Err(ScsiError::CommandFailed("WRITE"));
-        }
-        Ok(status.bytes_transferred(bytes_to_write as u32))
+        self.rw_recovering(protocol, true, lba, transfer_len, bytes_to_write, Some(&buffer[..bytes_to_write]))
     }
 }
 #[derive(Debug)]

@@ -49,6 +49,12 @@ pub trait Protocol {
         command: &[u8],
         data: DeviceReqData,
     ) -> Result<SendCommandStatus, ProtocolError>;
+
+    /// Transport-level recovery after repeated command failures (BOT: Mass Storage Reset, then CLEAR_FEATURE(HALT)
+    /// on both bulk endpoints). The default does nothing useful.
+    fn recover(&mut self) -> Result<(), ProtocolError> {
+        Err(ProtocolError::RecoveryFailed)
+    }
 }
 
 /// Bulk-only transport
