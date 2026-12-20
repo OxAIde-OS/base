@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+use std::cmp;
+
 use virtio_core::utils::VolatileCell;
 
 use crate::ResourceId;
@@ -24,7 +26,6 @@ pub struct GpuConfig {
 
     pub num_scanouts: VolatileCell<u32>,
     pub num_capsets: VolatileCell<u32>,
-
     // Requires VIRTIO_GPU_F_BLOB_ALIGNMENT
     // pub blob_alignment: VolatileCell<u32>,
 }
@@ -566,6 +567,299 @@ impl SetScanoutBlob {
             padding: 0,
             strides,
             offsets,
+        }
+    }
+}
+
+pub const VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK: u32 = 0x000000ff;
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct CtxCreate {
+    pub header: ControlHeader,
+    nlen: u32,
+    context_init: u32,
+    debug_name: [u8; 64],
+}
+
+impl CtxCreate {
+    pub fn new(ctx_id: u32, context_init: u32, debug_name: &[u8]) -> Self {
+        let nlen = cmp::min(64, debug_name.len());
+        let mut cmd = Self {
+            header: ControlHeader::with_ty(CommandTy::CtxCreate),
+            nlen: nlen as u32,
+            context_init,
+            debug_name: [0; 64],
+        };
+        cmd.header.ctx_id = ctx_id;
+        cmd.debug_name[..nlen].copy_from_slice(&debug_name[..nlen]);
+        cmd
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct CtxDestroy {
+    pub header: ControlHeader,
+}
+
+impl CtxDestroy {
+    pub fn new(ctx_id: u32) -> Self {
+        let mut cmd = Self {
+            header: ControlHeader::with_ty(CommandTy::CtxDestroy),
+        };
+        cmd.header.ctx_id = ctx_id;
+        cmd
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct CtxAttachResource {
+    pub header: ControlHeader,
+    resource_id: ResourceId,
+    padding: u32,
+}
+
+impl CtxAttachResource {
+    pub fn new(ctx_id: u32, resource_id: ResourceId) -> Self {
+        let mut cmd = Self {
+            header: ControlHeader::with_ty(CommandTy::CtxAttachResource),
+            resource_id,
+            padding: 0,
+        };
+        cmd.header.ctx_id = ctx_id;
+        cmd
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct CtxDetachResource {
+    pub header: ControlHeader,
+    resource_id: ResourceId,
+    padding: u32,
+}
+
+impl CtxDetachResource {
+    pub fn new(ctx_id: u32, resource_id: ResourceId) -> Self {
+        let mut cmd = Self {
+            header: ControlHeader::with_ty(CommandTy::CtxDetachResource),
+            resource_id,
+            padding: 0,
+        };
+        cmd.header.ctx_id = ctx_id;
+        cmd
+    }
+}
+
+pub const VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP: u32 = 1 << 0;
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct ResourceCreate3d {
+    pub header: ControlHeader,
+    resource_id: ResourceId,
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    flags: u32,
+    padding: u32,
+}
+
+impl ResourceCreate3d {
+    pub fn new(
+        resource_id: ResourceId,
+        target: u32,
+        format: u32,
+        bind: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        array_size: u32,
+        last_level: u32,
+        nr_samples: u32,
+        flags: u32,
+    ) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::ResourceCreate3d),
+            resource_id,
+            target,
+            format,
+            bind,
+            width,
+            height,
+            depth,
+            array_size,
+            last_level,
+            nr_samples,
+            flags,
+            padding: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct GpuBox {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct XferToHost3d {
+    pub header: ControlHeader,
+    box_: GpuBox,
+    offset: u64,
+    resource_id: ResourceId,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+}
+
+impl XferToHost3d {
+    pub fn new(
+        box_: GpuBox,
+        offset: u64,
+        resource_id: ResourceId,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+    ) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::TransferToHost3d),
+            box_,
+            offset,
+            resource_id,
+            level,
+            stride,
+            layer_stride,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct XferFromHost3d {
+    pub header: ControlHeader,
+    box_: GpuBox,
+    offset: u64,
+    resource_id: ResourceId,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+}
+
+impl XferFromHost3d {
+    pub fn new(
+        box_: GpuBox,
+        offset: u64,
+        resource_id: ResourceId,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+    ) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::TransferFromHost3d),
+            box_,
+            offset,
+            resource_id,
+            level,
+            stride,
+            layer_stride,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct Submit3d {
+    pub header: ControlHeader,
+    size: u32,
+    padding: u32,
+}
+
+impl Submit3d {
+    pub fn new(ctx_id: u32, size: u32) -> Self {
+        let mut cmd = Self {
+            header: ControlHeader::with_ty(CommandTy::Submit3d),
+            size,
+            padding: 0,
+        };
+        cmd.header.ctx_id = ctx_id;
+        cmd
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct ResourceMapBlob {
+    pub header: ControlHeader,
+    resource_id: ResourceId,
+    padding: u32,
+    offset: u64,
+}
+
+impl ResourceMapBlob {
+    pub fn new(resource_id: ResourceId, offset: u64) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::ResourceMapBlob),
+            resource_id,
+            padding: 0,
+            offset,
+        }
+    }
+}
+
+pub const VIRTIO_GPU_MAP_CACHE_MASK: u32 = 0x0f;
+pub const VIRTIO_GPU_MAP_CACHE_NONE: u32 = 0x00;
+pub const VIRTIO_GPU_MAP_CACHE_CACHED: u32 = 0x01;
+pub const VIRTIO_GPU_MAP_CACHE_UNCACHED: u32 = 0x02;
+pub const VIRTIO_GPU_MAP_CACHE_WC: u32 = 0x03;
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct ResourceMapBlobResp {
+    pub header: ControlHeader,
+    map_info: u32,
+    padding: u32,
+}
+
+impl ResourceMapBlobResp {
+    pub fn new() -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::ResourceMapBlob),
+            map_info: 0,
+            padding: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct ResourceUnmapBlob {
+    pub header: ControlHeader,
+    resource_id: ResourceId,
+    padding: u32,
+}
+
+impl ResourceUnmapBlob {
+    pub fn new(resource_id: ResourceId) -> Self {
+        Self {
+            header: ControlHeader::with_ty(CommandTy::ResourceUnmapBlob),
+            resource_id,
+            padding: 0,
         }
     }
 }
