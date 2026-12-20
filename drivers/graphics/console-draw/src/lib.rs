@@ -18,7 +18,9 @@ use alacritty_terminal::term::{
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use alacritty_terminal::{vte, Term};
 use drm::buffer::{Buffer, DrmFourcc};
-use drm::control::{connector, crtc, framebuffer, ClipRect, Device, Mode, RawResourceHandle};
+use drm::control::{
+    connector, crtc, framebuffer, ClipRect, Device, Mode, ModeTypeFlags, RawResourceHandle,
+};
 use graphics_ipc::redox_uapi_exts::{
     RedoxDrmEventConnectorHotplug, REDOX_DRM_CLIENT_CAP_HOTPLUG_EVENTS,
 };
@@ -51,9 +53,11 @@ impl V2DisplayMap {
             .collect::<Result<Vec<_>, _>>()?;
         let mut crtc_connector_map = BTreeMap::new();
         for connector_info in active_connectors {
-            let &preferred_mode = connector_info
-                .modes()
-                .first()
+            let modes = connector_info.modes();
+            let &preferred_mode = modes
+                .iter()
+                .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+                .or_else(|| modes.first())
                 .ok_or_else(|| io::Error::other("Unable to get preferred mode"))?;
 
             let encoders = connector_info
