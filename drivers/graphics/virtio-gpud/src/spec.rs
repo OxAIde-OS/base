@@ -520,9 +520,15 @@ pub struct ResourceCreateBlob {
 }
 
 impl ResourceCreateBlob {
-    pub fn new(resource_id: ResourceId, size: u64, mem: u32, flags: u32) -> Self {
+    pub fn new(
+        ctx_id: ContextId,
+        resource_id: ResourceId,
+        size: u64,
+        mem: u32,
+        flags: u32,
+    ) -> Self {
         Self {
-            header: ControlHeader::with_ty(CommandTy::ResourceCreateBlob),
+            header: ControlHeader::with_ty_and_context(CommandTy::ResourceCreateBlob, ctx_id),
             resource_id,
             blob_mem: mem,
             blob_flags: flags,
@@ -727,6 +733,7 @@ pub struct XferToHost3d {
 
 impl XferToHost3d {
     pub fn new(
+        ctx_id: ContextId,
         box_: GpuBox,
         offset: u64,
         resource_id: ResourceId,
@@ -735,7 +742,7 @@ impl XferToHost3d {
         layer_stride: u32,
     ) -> Self {
         Self {
-            header: ControlHeader::with_ty(CommandTy::TransferToHost3d),
+            header: ControlHeader::with_ty_and_context(CommandTy::TransferToHost3d, ctx_id),
             box_,
             offset,
             resource_id,
@@ -760,6 +767,7 @@ pub struct XferFromHost3d {
 
 impl XferFromHost3d {
     pub fn new(
+        ctx_id: ContextId,
         box_: GpuBox,
         offset: u64,
         resource_id: ResourceId,
@@ -768,7 +776,7 @@ impl XferFromHost3d {
         layer_stride: u32,
     ) -> Self {
         Self {
-            header: ControlHeader::with_ty(CommandTy::TransferFromHost3d),
+            header: ControlHeader::with_ty_and_context(CommandTy::TransferFromHost3d, ctx_id),
             box_,
             offset,
             resource_id,
