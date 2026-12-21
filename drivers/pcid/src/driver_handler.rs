@@ -36,11 +36,8 @@ impl<'a> DriverHandler<'a> {
         #[forbid(non_exhaustive_omitted_patterns)]
         match request {
             PcidClientRequest::EnableDevice => {
-                self.func.legacy_interrupt_line = crate::enable_function(
-                    &self.pcie,
-                    &mut self.endpoint_header,
-                    &mut self.capabilities,
-                );
+                self.func.legacy_interrupt_line =
+                    crate::enable_function(self.pcie, self.endpoint_header, self.capabilities);
 
                 PcidClientResponse::EnabledDevice
             }
@@ -230,10 +227,7 @@ impl<'a> DriverHandler<'a> {
                             }
                             info.set_message_info(
                                 message_addr,
-                                message_addr_and_data
-                                    .data
-                                    .try_into()
-                                    .expect("pcid: MSI message data too big"),
+                                message_addr_and_data.data,
                                 self.pcie,
                             );
                         }

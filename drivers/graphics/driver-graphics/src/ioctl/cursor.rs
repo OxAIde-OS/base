@@ -60,6 +60,7 @@ pub(super) fn mode_cursor2<T: GraphicsAdapter>(
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "all required")]
 fn cursor_inner<T: GraphicsAdapter>(
     adapter: &mut T,
     objects: &mut KmsObjects<T>,
@@ -128,7 +129,7 @@ fn cursor_inner<T: GraphicsAdapter>(
         } else {
             Some(Damage { x: 0, y: 0, width: 0, height: 0 })
         };
-        adapter.set_plane(&objects, plane, new_state.clone(), damage)?;
+        adapter.set_plane(objects, plane, new_state.clone(), damage)?;
     }
 
     Ok(0)

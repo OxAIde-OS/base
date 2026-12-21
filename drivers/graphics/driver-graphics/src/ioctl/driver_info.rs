@@ -20,9 +20,9 @@ pub(super) fn version<T: GraphicsAdapter>(
     data.set_version_minor(4);
     data.set_version_patchlevel(0);
 
-    data.set_name(unsafe { mem::transmute(adapter.name()) });
-    data.set_date(unsafe { mem::transmute(&b"0"[..]) });
-    data.set_desc(unsafe { mem::transmute(adapter.desc()) });
+    data.set_name(unsafe { mem::transmute::<&[u8], &[i8]>(adapter.name()) });
+    data.set_date(unsafe { mem::transmute::<&[u8], &[i8]>(&b"0"[..]) });
+    data.set_desc(unsafe { mem::transmute::<&[u8], &[i8]>(adapter.desc()) });
 
     Ok(0)
 }

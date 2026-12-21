@@ -76,14 +76,14 @@ pub(super) fn set_plane<T: GraphicsAdapter>(
         height: data.src_h(),
     };
     new_state.crtc_rect = KmsRect {
-        x: data.crtc_x() as i32,
-        y: data.crtc_y() as i32,
+        x: data.crtc_x(),
+        y: data.crtc_y(),
         width: data.crtc_w(),
         height: data.crtc_h(),
     };
 
     if handle.vt == active_vt {
-        adapter.set_plane(&objects, plane, new_state.clone(), None)?;
+        adapter.set_plane(objects, plane, new_state.clone(), None)?;
     }
 
     Ok(0)

@@ -240,7 +240,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         .as_ptr();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        let mut port = common::io::Pio::<u32>::new(bar0 as u16);
+        let mut port = common::io::Pio::<u32>::new(bar0);
 
         let vmmdev = unsafe { &mut *(address as *mut VboxVmmDev) };
 

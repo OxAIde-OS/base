@@ -292,7 +292,7 @@ impl Nvme {
     }
 
     pub fn set_vector_masked(&self, vector: u16, masked: bool) {
-        let mut interrupt_vector_guard = (&self).interrupt_vector.lock();
+        let mut interrupt_vector_guard = self.interrupt_vector.lock();
 
         if !interrupt_vector_guard.set_masked_if_fast(masked) {
             let mut to_mask = 0x0000_0000;
@@ -317,10 +317,10 @@ impl Nvme {
             }
 
             if to_mask != 0 {
-                (&self).regs.write().intms.write(to_mask);
+                self.regs.write().intms.write(to_mask);
             }
             if to_clear != 0 {
-                (&self).regs.write().intmc.write(to_clear);
+                self.regs.write().intmc.write(to_clear);
             }
         }
     }
@@ -469,7 +469,7 @@ impl Nvme {
                 } else {
                     NvmeCmd::io_read(cid, namespace.id, lba, blocks_1, ptr0, ptr1)
                 };
-                cmd.clone()
+                cmd
             })
             .await;
 
@@ -499,7 +499,7 @@ impl Nvme {
             assert!(blocks > 0);
             assert!(blocks <= 0x1_0000);
 
-            self.namespace_rw(&*ctxt, namespace, lba, (blocks - 1) as u16, false)
+            self.namespace_rw(&ctxt, namespace, lba, (blocks - 1) as u16, false)
                 .await?;
 
             chunk.copy_from_slice(&ctxt.buffer.borrow()[..chunk.len()]);
@@ -529,7 +529,7 @@ impl Nvme {
 
             ctxt.buffer.borrow_mut()[..chunk.len()].copy_from_slice(chunk);
 
-            self.namespace_rw(&*ctxt, namespace, lba, (blocks - 1) as u16, true)
+            self.namespace_rw(&ctxt, namespace, lba, (blocks - 1) as u16, true)
                 .await?;
 
             lba += blocks as u64;
@@ -565,7 +565,7 @@ impl Nvme {
                 } else {
                     NvmeCmd::io_read(cid, namespace.id, lba, blocks_1, ptr0, ptr1)
                 };
-                cmd.clone()
+                cmd
             })
             .await;
 

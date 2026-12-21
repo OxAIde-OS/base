@@ -167,7 +167,7 @@ fn daemon(
             EventSource::Rx => {
                 scheme.notify_readers().unwrap();
             }
-            EventSource::Tx => while let Some(_) = tx_queue.pop_completed() {},
+            EventSource::Tx => while tx_queue.pop_completed().is_some() {},
         }
     }
 

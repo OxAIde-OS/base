@@ -53,7 +53,9 @@ impl HDANode {
         if self.widget_type() != HDAWidgetType::PinComplex {
             None
         } else {
-            Some(unsafe { mem::transmute(((self.config_default >> 20) & 0xF) as u8) })
+            Some(unsafe {
+                mem::transmute::<u8, DefaultDevice>(((self.config_default >> 20) & 0xF) as u8)
+            })
         }
     }
 
