@@ -32,29 +32,38 @@ const SO_RCVBUF: usize = 8;
 const SO_SNDBUF: usize = 7;
 
 #[derive(Debug, Copy, Clone)]
-pub struct InAddr {
-    pub addr: Ipv4Address,
-    pub port: u16,
+#[repr(transparent)]
+pub struct InAddr(libc::sockaddr_in);
+
+unsafe impl plain::Plain for InAddr {}
+
+impl InAddr {
+    #[inline]
+    pub fn addr(&self) -> Ipv4Address {
+        Ipv4Address::from_octets(self.0.sin_addr.s_addr.to_ne_bytes())
+    }
+
+    #[inline]
+    pub fn port(&self) -> u16 {
+        u16::from_be(self.0.sin_port)
+    }
 }
 
-impl From<libredox::protocol::InAddr> for InAddr {
-    fn from(value: libredox::protocol::InAddr) -> Self {
-        Self {
-            addr: Ipv4Address::from_octets(value.addr),
-            port: value.port,
-        }
+impl std::fmt::Display for InAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.addr(), self.port())
     }
 }
 
 impl From<InAddr> for smoltcp::wire::IpListenEndpoint {
     fn from(value: InAddr) -> Self {
         Self {
-            addr: if value.addr.is_unspecified() {
+            addr: if value.addr().is_unspecified() {
                 None
             } else {
-                Some(IpAddress::Ipv4(value.addr))
+                Some(IpAddress::Ipv4(value.addr()))
             },
-            port: value.port,
+            port: value.port(),
         }
     }
 }
@@ -66,13 +75,13 @@ impl TryFrom<InAddr> for smoltcp::wire::IpEndpoint {
     type Error = IpUnspecifiedError;
 
     fn try_from(value: InAddr) -> Result<Self, Self::Error> {
-        if value.addr.is_unspecified() {
+        if value.addr().is_unspecified() {
             return Err(IpUnspecifiedError);
         }
 
         Ok(Self {
-            addr: IpAddress::Ipv4(value.addr),
-            port: value.port,
+            addr: IpAddress::Ipv4(value.addr()),
+            port: value.port(),
         })
     }
 }

@@ -62,7 +62,7 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
     type SchemeDataT = PortSet;
     type DataT = UdpData;
     type SettingT = ();
-    type AddrT = libredox::protocol::InAddr;
+    type AddrT = InAddr;
 
     const BASE_PATH: &'static str = "/scheme/udp/";
 
@@ -159,29 +159,28 @@ impl<'a> SchemeSocket for UdpSocket<'a> {
         addr: Self::AddrT,
     ) -> SyscallResult<()> {
         let data = &mut file.data;
-        let mut in_addr = InAddr::from(addr);
-        debug!("UDP bind {in_addr:?}");
+        debug!("UDP bind {addr}");
 
         if data.local_endpoint.is_some() {
             warn!("bind on an already bound socket");
             return Err(SyscallError::new(EINVAL));
         }
 
-        if in_addr.port > 0 && in_addr.port < 1024 && uid != 0 {
+        let mut addr: IpListenEndpoint = addr.into();
+        if addr.port > 0 && addr.port < 1024 && uid != 0 {
             return Err(SyscallError::new(EACCES));
         }
 
         // TODO: claim port with ethernet ip address
-        if in_addr.port == 0 {
-            in_addr.port = port_set.get_port().ok_or(SyscallError::new(EINVAL))?;
-        } else if !port_set.claim_port(in_addr.port) {
+        if addr.port == 0 {
+            addr.port = port_set.get_port().ok_or(SyscallError::new(EINVAL))?;
+        } else if !port_set.claim_port(addr.port) {
             return Err(SyscallError::new(EADDRINUSE));
         }
 
-        let local_endpoint = in_addr.into();
-        self.bind(local_endpoint)
+        self.bind(addr)
             .expect("socket is unbound and port is non-zero");
-        data.local_endpoint = Some(local_endpoint);
+        data.local_endpoint = Some(addr);
         Ok(())
     }
 

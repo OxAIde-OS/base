@@ -60,7 +60,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
     type SchemeDataT = PortSet;
     type DataT = TcpData;
     type SettingT = ();
-    type AddrT = libredox::protocol::InAddr;
+    type AddrT = InAddr;
 
     const BASE_PATH: &'static str = "/scheme/tcp/";
 
@@ -112,8 +112,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         addr: Self::AddrT,
     ) -> SyscallResult<()> {
         let data = &mut file.data;
-        let mut in_addr = InAddr::from(addr);
-        debug!("TCP bind {in_addr:?}");
+        debug!("TCP bind {addr}");
 
         let TcpState::None {
             ref mut local_endpoint,
@@ -128,18 +127,20 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
             return Err(SyscallError::new(EINVAL));
         }
 
-        if in_addr.port > 0 && in_addr.port < 1024 && uid != 0 {
+        let mut addr: IpListenEndpoint = addr.into();
+
+        if addr.port > 0 && addr.port < 1024 && uid != 0 {
             return Err(SyscallError::new(EACCES));
         }
 
         // TODO: claim port with ethernet ip address
-        if in_addr.port == 0 {
-            in_addr.port = port_set.get_port().ok_or(SyscallError::new(EINVAL))?;
-        } else if !port_set.claim_port(in_addr.port) {
+        if addr.port == 0 {
+            addr.port = port_set.get_port().ok_or(SyscallError::new(EINVAL))?;
+        } else if !port_set.claim_port(addr.port) {
             return Err(SyscallError::new(EADDRINUSE));
         }
 
-        *local_endpoint = Some(in_addr.into());
+        *local_endpoint = Some(addr);
         Ok(())
     }
 

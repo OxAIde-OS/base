@@ -13,6 +13,7 @@ use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile};
 use super::{SchemeWrapper, Smolnetd, SocketSet};
 use crate::port_set::PortSet;
 use crate::router::Router;
+use crate::scheme::socket::InAddr;
 
 pub type IcmpScheme = SchemeWrapper<IcmpSocket<'static>>;
 
@@ -31,7 +32,7 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
     type SchemeDataT = PortSet;
     type DataT = IcmpData;
     type SettingT = ();
-    type AddrT = libredox::protocol::InAddr;
+    type AddrT = InAddr;
 
     const BASE_PATH: &'static str = "/scheme/icmp/";
 

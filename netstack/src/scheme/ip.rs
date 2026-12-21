@@ -11,6 +11,7 @@ use syscall::{self, Error as SyscallError, Result as SyscallResult, EOPNOTSUPP};
 use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile};
 use super::{SchemeWrapper, Smolnetd, SocketSet};
 use crate::router::Router;
+use crate::scheme::socket::InAddr;
 
 pub type IpScheme = SchemeWrapper<RawSocket<'static>>;
 
@@ -18,7 +19,7 @@ impl<'a> SchemeSocket for RawSocket<'a> {
     type SchemeDataT = ();
     type DataT = ();
     type SettingT = ();
-    type AddrT = libredox::protocol::InAddr;
+    type AddrT = InAddr;
 
     const BASE_PATH: &'static str = "/scheme/ip/";
 

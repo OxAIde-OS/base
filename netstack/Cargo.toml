@@ -19,6 +19,7 @@ redox-scheme.workspace = true
 scheme-utils = { path = "../scheme-utils" }
 plain.workspace = true
 log.workspace = true
+libc.workspace = true
 
 [dependencies.smoltcp]
 version = "0.14"
