@@ -6,6 +6,7 @@ use audiod::{AudioChunk, HANDLE_BUFFER_SIZE, HW_BUFFER_SIZE};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
 use scheme_utils::HandleMap;
+use syscall::dirent;
 use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, EWOULDBLOCK};
 use syscall::schemev2::NewFdFlags;
 
@@ -186,5 +187,64 @@ impl SchemeSync for AudioScheme {
             }
             Handle::SchemeRoot => Err(Error::new(EBADF)),
         }
+    }
+
+    fn fstat(&mut self, id: usize, stat: &mut syscall::Stat, _ctx: &CallerCtx) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        match inner.handles.get(id)? {
+            Handle::Audio { .. } | Handle::SchemeRoot => {
+                stat.st_mode = syscall::MODE_DIR | 0o666;
+                stat.st_size = 0;
+            }
+            Handle::Volume => {
+                stat.st_mode = syscall::MODE_FILE | 0o666;
+                stat.st_size = format!("{}", inner.volume).len() as u64;
+            }
+        }
+        Ok(())
+    }
+
+    fn ftruncate(&mut self, id: usize, _len: u64, _ctx: &CallerCtx) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        match inner.handles.get(id)? {
+            Handle::Volume => Ok(()),
+            _ => Err(Error::new(EBADF)),
+        }
+    }
+
+    fn getdents<'buf>(
+        &mut self,
+        id: usize,
+        mut buf: dirent::DirentBuf<&'buf mut [u8]>,
+        opaque_offset: u64,
+    ) -> Result<dirent::DirentBuf<&'buf mut [u8]>> {
+        let inner = self.inner.lock().unwrap();
+        if !matches!(
+            inner.handles.get(id)?,
+            Handle::SchemeRoot | Handle::Audio { buffer: _ }
+        ) {
+            return Err(Error::new(syscall::ENOTDIR));
+        }
+
+        const ENTRIES: &[(&str, dirent::DirentKind)] = &[("volume", dirent::DirentKind::Regular)];
+
+        let Ok(offset) = usize::try_from(opaque_offset) else {
+            return Ok(buf);
+        };
+
+        for (i, &(name, kind)) in ENTRIES.iter().enumerate().skip(offset) {
+            match buf.entry(dirent::DirEntry {
+                inode: (i + 1) as u64,
+                next_opaque_id: (i + 1) as u64,
+                kind,
+                name,
+            }) {
+                Ok(()) => {}
+                Err(_) if i > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(buf)
     }
 }
