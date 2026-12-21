@@ -217,6 +217,9 @@ impl<'a> BulkOnlyTransport<'a> {
 }
 
 impl<'a> Protocol for BulkOnlyTransport<'a> {
+    fn recover(&mut self) -> Result<(), ProtocolError> {
+        self.reset_recovery_force().map_err(ProtocolError::from)
+    }
     fn send_command(
         &mut self,
         cb: &[u8],
