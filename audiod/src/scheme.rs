@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::str;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use audiod::{AudioChunk, HANDLE_BUFFER_SIZE, HW_BUFFER_SIZE};
 use redox_scheme::scheme::SchemeSync;
@@ -56,16 +57,30 @@ impl AudioSchemeInner {
 
         mix_buffer
     }
+
+    pub fn has_samples(&self) -> bool {
+        self.handles
+            .iter()
+            .any(|(_, h)| matches!(h, Handle::Audio { buffer } if !buffer.is_empty()))
+    }
 }
 
+#[derive(Clone)]
 pub struct AudioScheme {
+    /// to store the buffer
     pub inner: Arc<Mutex<AudioSchemeInner>>,
+    /// to wake up output thread
+    pub cvar: Arc<Condvar>,
+    /// to allow waking up main thread
+    pub has_blocked_writers: Arc<AtomicBool>,
 }
 
 impl AudioScheme {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(AudioSchemeInner::new())),
+            cvar: Arc::new(Condvar::new()),
+            has_blocked_writers: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -151,6 +166,7 @@ impl SchemeSync for AudioScheme {
         match inner.handles.get_mut(id)? {
             Handle::Audio { ref mut buffer } => {
                 if buffer.len() >= HANDLE_BUFFER_SIZE {
+                    self.has_blocked_writers.store(true, Ordering::Release);
                     Err(Error::new(EWOULDBLOCK))
                 } else {
                     let mut i = 0;
@@ -161,6 +177,10 @@ impl SchemeSync for AudioScheme {
                         ));
 
                         i += 4;
+                    }
+
+                    if i > 0 {
+                        self.cvar.notify_one();
                     }
 
                     Ok(i)
