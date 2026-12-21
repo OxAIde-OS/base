@@ -483,9 +483,9 @@ impl super::scheme::Socket for Socket {
         new_id
     }
 
-    fn handle_listen(scheme: &mut UdsScheme<Self>, id: usize) -> Result<()> {
-        let socket_rc = scheme.get_socket(id)?;
-        let mut socket = socket_rc.borrow_mut();
+    fn handle_listen(socket: &RefCell<Self>, _backlog: u32) -> Result<()> {
+        // TODO: make use of the backlog
+        let mut socket = socket.borrow_mut();
         socket.start_listening()?;
 
         Ok(())

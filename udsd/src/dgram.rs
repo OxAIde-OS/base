@@ -223,7 +223,7 @@ impl super::scheme::Socket for Socket {
         new_id
     }
 
-    fn handle_listen(_scheme: &mut UdsScheme<Self>, _id: usize) -> Result<()> {
+    fn handle_listen(_socket: &RefCell<Self>, _backlog: u32) -> Result<()> {
         eprintln!("listen on a UNIX domain datagram socket");
         Err(Error::new(EOPNOTSUPP))
     }

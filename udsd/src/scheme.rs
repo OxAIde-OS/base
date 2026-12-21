@@ -97,7 +97,7 @@ pub trait Socket: Sized {
     ///
     /// # Errors
     /// Returns `EOPNOTSUPP` if the socket is a datagram socket.
-    fn handle_listen(scheme: &mut UdsScheme<Self>, id: usize) -> Result<()>;
+    fn handle_listen(socket: &RefCell<Self>, backlog: u32) -> Result<()>;
     fn handle_connect_socketpair(
         scheme: &mut UdsScheme<Self>,
         id: usize,
@@ -284,9 +284,8 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
         match verb {
             SocketCall::Bind => S::handle_bind(self, id, payload),
             SocketCall::Listen => {
-                let _backlog = *metadata.get(1).ok_or(Error::new(EINVAL))?;
-                // TODO: use the backlog
-                S::handle_listen(self, id)?;
+                let backlog = *metadata.get(1).ok_or(Error::new(EINVAL))? as u32;
+                S::handle_listen(socket, backlog)?;
                 Ok(0)
             }
             SocketCall::SetSockOpt => socket
@@ -362,7 +361,8 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
             // Connect for socket pair
             b"listen" => {
                 // TODO: Only used by socketpair(3). Figure out a better way to do it.
-                S::handle_listen(self, id)?;
+                let socket = self.get_socket(id)?;
+                S::handle_listen(socket, u32::MAX)?;
                 S::handle_accept(self, id, ctx)
             }
             b"accept" => S::handle_accept(self, id, ctx),
