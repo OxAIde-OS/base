@@ -1,0 +1,16 @@
+[package]
+name = "imxwdt"
+description = "Freescale/NXP i.MX21 / LS1046A WDOG1 hardware watchdog daemon"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR BSD-3-Clause"
+
+[dependencies]
+log.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+dt-interface = { path = "../../dt-interface" }
+
+[lints]
+workspace = true

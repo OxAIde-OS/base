@@ -1768,6 +1768,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "imxwdt"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "dt-interface",
+ "log",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

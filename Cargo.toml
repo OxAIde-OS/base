@@ -92,6 +92,7 @@ members = [
     "drivers/storage/virtio-fsd",
 
     "drivers/usb/xhcid",
+    "drivers/watchdog/imxwdt",
     "drivers/usb/usbctl",
     "drivers/usb/usbhubd",
 
