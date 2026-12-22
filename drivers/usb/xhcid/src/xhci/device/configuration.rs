@@ -140,17 +140,25 @@ impl<const N: usize> Xhci<N> {
             //TODO: USE ENDPOINTS FROM ALL INTERFACES
             let mut endp_desc_count = 0;
             let mut new_context_entries = 1;
-            // Only the default alternate setting's endpoints go into the
+            // Only the active alternate setting's endpoints go into the
             // device context, as Linux does: a non-default alternate needs
             // SET_INTERFACE first, and programming every alternate left the
             // last one's (e.g. Bluetooth SCO alt 5, isochronous every
             // 125 µs) in the context while the device sat in alt 0.
+            // For the interface explicitly requested in `req` (e.g. CDC-ECM
+            // data interface alt 1), include that alternate setting instead.
             let mut skip = Vec::new();
             for if_desc in config_desc.interface_descs.iter() {
+                let target_alt = if req.interface_desc == Some(if_desc.number) {
+                    req.alternate_setting.unwrap_or(0)
+                } else {
+                    0
+                };
+                let active = if_desc.alternate_setting == target_alt;
                 for endpoint in if_desc.endpoints.iter() {
                     endp_desc_count += 1;
-                    skip.push(if_desc.alternate_setting != 0);
-                    if if_desc.alternate_setting != 0 {
+                    skip.push(!active);
+                    if !active {
                         continue;
                     }
                     let entry = endpoint.xhci_dci();

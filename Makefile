@@ -18,7 +18,7 @@ INITFS_BINS = ipcd init libc-try logd ramfs randd udsd zerod \
 # xhcid + usbhubd + usbscsid: a USB disk (the SP3's SD card) can be the root.
 INITFS_DRIVERS_BINS = nvmed virtio-blkd virtio-gpud xhcid usbhubd usbscsid
 BASE_BINS = netbench btctl tcowd fbcond getty inputd pcid pcid-spawner pciprobe backlight battery netlogd redoxerd audiod dhcpd ptyd netstack nbdd usbctl
-DRIVERS_BINS = axged btusbd mrvl8897d i2chidd e1000d ihdad ihdgd ixgbed rtl8139d rtl8168d \
+DRIVERS_BINS = axged cdcecmd btusbd mrvl8897d i2chidd e1000d ihdad ihdgd ixgbed rtl8139d rtl8168d \
 	usbhidd usbhubd usbscsid virtio-netd xhcid
 SELFTEST_DIRS := $(patsubst selftests/%/Cargo.toml,%,$(wildcard selftests/*/Cargo.toml))
 TEST_BINS := $(addsuffix -selftest,$(SELFTEST_DIRS))

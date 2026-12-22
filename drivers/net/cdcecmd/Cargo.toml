@@ -1,0 +1,20 @@
+[package]
+name = "cdcecmd"
+description = "Generic USB CDC-ECM Ethernet driver (including Realtek RTL8153 config 2)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR BSD-3-Clause"
+
+[dependencies]
+libredox.workspace = true
+log.workspace = true
+redox_event.workspace = true
+redox_syscall.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+driver-network = { path = "../driver-network" }
+xhcid = { path = "../../usb/xhcid" }
+
+[lints]
+workspace = true
