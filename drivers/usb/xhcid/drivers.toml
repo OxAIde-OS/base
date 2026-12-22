@@ -62,6 +62,26 @@ ids = { 0x0424 = [
 ] }
 command = ["lan75xxd", "$SCHEME", "$PORT", "$IF_NUM"]
 
+# Generic USB CDC-ECM Ethernet (class 2, subclass 6, protocol 0).
+[[drivers]]
+name = "USB CDC-ECM Ethernet"
+class = 2 # Communications class
+subclass = 6 # Ethernet Networking Control Model
+protocol = 0
+command = ["cdcecmd", "$SCHEME", "$PORT", "$IF_NUM"]
+
+# Realtek RTL8153 exposes vendor-specific config 1 and CDC-ECM config 2;
+# claim config 1 by VID/PID so cdcecmd switches to config 2 before the
+# adapter re-enumerates into its driver-CD mass-storage persona (~9 s).
+[[drivers]]
+name = "Realtek RTL8153 (CDC-ECM)"
+class = 255 # Vendor specific class
+subclass = -1
+ids = { 0x0bda = [
+    0x8153, # Realtek RTL8153 USB 3.0 Gigabit Ethernet
+] }
+command = ["cdcecmd", "$SCHEME", "$PORT", "$IF_NUM"]
+
 # Bluetooth HCI over USB (Wireless Controller / RF / Bluetooth). btusbd runs
 # the host stack and serves /scheme/bluetooth; it only starts the stack when
 # /etc/bluetooth/autostart exists (opt-in while the stack is young).

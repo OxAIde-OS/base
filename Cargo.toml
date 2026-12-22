@@ -69,6 +69,7 @@ members = [
     "drivers/net/genetd",
     "drivers/net/ixgbed",
     "drivers/net/axged",
+    "drivers/net/cdcecmd",
     "drivers/net/lan75xxd",
     "drivers/net/mrvl8897d",
     "drivers/net/wilcd",
