@@ -42,7 +42,7 @@ endif
 ifeq ($(TARGET),aarch64-unknown-redox)
 	INITFS_BINS += bcm2835-sdhcid
 	# devicetree platform drivers (started by hwd from hwd.d/*.toml)
-	DRIVERS_BINS += pl061d genetd
+	DRIVERS_BINS += pl061d genetd dpaad
 	# SD card (root filesystem): from the initfs hwd.d (hwd-initfs.toml)
 	INITFS_DRIVERS_BINS += sdhcid zynqmp-gpiod wilcd bwfmd
 endif

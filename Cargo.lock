@@ -907,6 +907,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dpaad"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "driver-network",
+ "dt-interface",
+ "libredox 0.2.0",
+ "log",
+ "redox_event",
+ "redox_syscall 0.9.5",
+]
+
+[[package]]
 name = "drawbench"
 version = "0.1.0"
 dependencies = [

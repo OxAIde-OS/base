@@ -1,0 +1,5 @@
+# NXP QorIQ LS1046A DPAA1 / FMan Ethernet. Rootfs pass (hwd --spawn).
+[[drivers]]
+name = "NXP DPAA1 FMan Ethernet"
+compatible = ["fsl,fman"]
+command = ["dpaad"]
