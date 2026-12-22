@@ -24,6 +24,13 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         // Single-threaded here, before anything reads the environment.
         unsafe { std::env::set_var("SDHCI_PIO", "1") };
     }
+    // Freescale/NXP eSDHC (e.g. LS1046A): 32-bit DMA host while DRAM extends
+    // above 4 GiB (e.g. 0x8_8000_0000..0x8_ffff_ffff), so use PIO until DMA
+    // bounce buffers are guaranteed < 4 GiB.
+    if device.compatible.iter().any(|c| c == "fsl,ls1046a-esdhc" || c == "fsl,esdhc") {
+        log::info!("sdhcid: {}: FSL eSDHC (32-bit DMA limit with >4 GiB RAM): PIO", device.path);
+        unsafe { std::env::set_var("SDHCI_PIO", "1") };
+    }
     let is_bcm2835 = device
         .compatible
         .iter()

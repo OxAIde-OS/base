@@ -1,0 +1,5 @@
+# NXP LS1046A WDOG1 (fsl,imx21-wdt compatible) hardware watchdog. Rootfs pass.
+[[drivers]]
+name = "NXP LS1046A WDOG1"
+compatible = ["fsl,ls1046a-wdt"]
+command = ["imxwdt"]

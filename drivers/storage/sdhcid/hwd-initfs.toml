@@ -1,5 +1,5 @@
 # Started from the initfs: the root filesystem may be on this card.
 [[drivers]]
 name = "SDHCI SD card"
-compatible = ["xlnx,zynqmp-8.9a", "arasan,sdhci-8.9a", "brcm,bcm2711-emmc2", "brcm,bcm2835-sdhci", "brcm,bcm2835-mmc", "sdhci"]
+compatible = ["xlnx,zynqmp-8.9a", "arasan,sdhci-8.9a", "brcm,bcm2711-emmc2", "brcm,bcm2835-sdhci", "brcm,bcm2835-mmc", "fsl,ls1046a-esdhc", "fsl,esdhc", "sdhci"]
 command = ["sdhcid"]

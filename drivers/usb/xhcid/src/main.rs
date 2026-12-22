@@ -212,8 +212,12 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
 
     let address = unsafe { device.map_reg(0) }.expect("xhcid: map registers") as usize;
-    if device.compatible.iter().any(|c| c == "snps,dwc3") {
-        unsafe { dwc3::init_host(address) };
+    let is_fsl_dwc3 = device
+        .compatible
+        .iter()
+        .any(|c| c == "fsl,ls1046a-dwc3" || c == "fsl,ls1028a-dwc3");
+    if is_fsl_dwc3 || device.compatible.iter().any(|c| c == "snps,dwc3") {
+        unsafe { dwc3::init_host(address, is_fsl_dwc3) };
     }
     // DWC3 lists host/peripheral/otg/wakeup interrupts; the first is the host's.
     let (irq_file, interrupt_method) = if std::path::Path::new("/etc/xhcid-polling").exists() {

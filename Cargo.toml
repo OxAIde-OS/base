@@ -65,6 +65,7 @@ members = [
     "drivers/input/usbhidd",
 
     "drivers/net/driver-network",
+    "drivers/net/dpaad",
     "drivers/net/e1000d",
     "drivers/net/genetd",
     "drivers/net/ixgbed",
@@ -91,6 +92,7 @@ members = [
     "drivers/storage/virtio-fsd",
 
     "drivers/usb/xhcid",
+    "drivers/watchdog/imxwdt",
     "drivers/usb/usbctl",
     "drivers/usb/usbhubd",
 
