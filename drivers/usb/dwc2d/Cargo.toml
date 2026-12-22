@@ -1,0 +1,31 @@
+[package]
+name = "dwc2d"
+description = "Synopsys DesignWare USB 2.0 OTG (DWC2) host controller driver"
+version = "0.1.0"
+edition = "2018"
+license = "MIT"
+
+[[bin]]
+name = "dwc2d"
+path = "src/main.rs"
+
+[dependencies]
+log.workspace = true
+redox-scheme.workspace = true
+redox_syscall.workspace = true
+libredox.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec = { workspace = true, features = ["serde"] }
+toml.workspace = true
+redox_event.workspace = true
+
+scheme-utils = { path = "../../../scheme-utils" }
+config = { path = "../../../config" }
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+dt-interface = { path = "../../dt-interface" }
+xhcid = { path = "../xhcid" }
+
+[lints]
+workspace = true

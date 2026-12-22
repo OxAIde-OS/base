@@ -90,6 +90,7 @@ members = [
     "drivers/storage/virtio-blkd",
     "drivers/storage/virtio-fsd",
 
+    "drivers/usb/dwc2d",
     "drivers/usb/xhcid",
     "drivers/usb/usbctl",
     "drivers/usb/usbhubd",

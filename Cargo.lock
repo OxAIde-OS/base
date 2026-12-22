@@ -1013,6 +1013,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dwc2d"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "config",
+ "daemon",
+ "dt-interface",
+ "libredox 0.2.0",
+ "log",
+ "redox-scheme",
+ "redox_event",
+ "redox_syscall 0.9.5",
+ "scheme-utils",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "toml",
+ "xhcid",
+]
+
+[[package]]
 name = "e1000d"
 version = "0.1.0"
 dependencies = [
