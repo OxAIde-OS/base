@@ -41,8 +41,11 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         unsafe { std::env::set_var("SDHCI_PIO", "1") };
 
         // Pinmux & pull check for GPIO 34-39 (ALT3, pin 34 none, 35-39 pull-up)
-        // BCM2711 GPIO register block is at CPU address 0xfe200000
-        unsafe {
+        // BCM2711 GPIO register block is at CPU address 0xfe200000. Only the BCM2711 Wi-Fi SDIO controller (regs at
+        // 0xfe300000) needs this: on the BCM2837 (Pi 3, regs at 0x3f300000) the firmware/U-Boot already muxed the SD
+        // pins and 0xfe200000 does not exist.
+        let is_bcm2711_regs = device.regs.first().map(|r| r.0 >= 0xfe00_0000).unwrap_or(false);
+        if is_bcm2711_regs { unsafe {
             if let Ok(gpio_ptr) = common::physmap(
                 0xfe200000,
                 0x1000,
@@ -89,7 +92,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             } else {
                 log::warn!("sdhcid: failed to map BCM2711 GPIO registers at 0xfe200000");
             }
-        }
+        } }
     }
     let dt_clock = dt_interface::read_dtb().ok().and_then(|dtb| {
         let tree = Tree::parse(&dtb).ok()?;

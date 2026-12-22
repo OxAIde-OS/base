@@ -1,0 +1,21 @@
+[package]
+name = "smscd"
+description = "Microchip/SMSC LAN9500/LAN9512/LAN9514 USB 2.0 Ethernet driver (Raspberry Pi 3B on-board NIC)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR BSD-3-Clause"
+
+[dependencies]
+libredox.workspace = true
+log.workspace = true
+redox_event.workspace = true
+redox_syscall.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+dt-interface = { path = "../../dt-interface" }
+driver-network = { path = "../driver-network" }
+xhcid = { path = "../../usb/xhcid" }
+
+[lints]
+workspace = true

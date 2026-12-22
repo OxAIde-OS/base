@@ -1,0 +1,5 @@
+# Platform (devicetree) Synopsys DWC2 OTG controllers in host mode (Raspberry Pi 3 and others). Rootfs pass (hwd --spawn).
+[[drivers]]
+name = "DWC2 USB host"
+compatible = ["brcm,bcm2708-usb", "brcm,bcm2835-usb", "snps,dwc2"]
+command = ["dwc2d"]

@@ -71,6 +71,7 @@ members = [
     "drivers/net/ixgbed",
     "drivers/net/axged",
     "drivers/net/lan75xxd",
+    "drivers/net/smscd",
     "drivers/net/mrvl8897d",
     "drivers/net/wilcd",
     "drivers/net/bwfmd",
@@ -91,6 +92,7 @@ members = [
     "drivers/storage/virtio-blkd",
     "drivers/storage/virtio-fsd",
 
+    "drivers/usb/dwc2d",
     "drivers/usb/xhcid",
     "drivers/watchdog/imxwdt",
     "drivers/usb/usbctl",
