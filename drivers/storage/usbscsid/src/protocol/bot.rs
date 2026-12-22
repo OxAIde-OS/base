@@ -118,7 +118,18 @@ impl<'a> BulkOnlyTransport<'a> {
             .unwrap()
             + 1) as u8;
 
-        let max_lun = get_max_lun(handle, 0)?;
+        let max_lun = match get_max_lun(handle, if_desc.number.into()) {
+            Ok(lun) if lun <= 15 => lun,
+            Ok(lun) => {
+                eprintln!("usbscsid: invalid GET_MAX_LUN value {lun}, defaulting to 0");
+                0
+            }
+            Err(err) => {
+                // USB BOT 3.2 allows single-LUN devices to STALL GET_MAX_LUN.
+                eprintln!("usbscsid: GET_MAX_LUN failed ({err}), defaulting to 0");
+                0
+            }
+        };
         println!("BOT_MAX_LUN {}", max_lun);
 
         let mut this = Self {
@@ -186,7 +197,27 @@ impl<'a> BulkOnlyTransport<'a> {
         csw_buffer: &mut [u8; 13],
         already: bool,
     ) -> Result<(), ProtocolError> {
-        match self.bulk_in.transfer_read(&mut csw_buffer[..])? {
+        let status = match self.bulk_in.transfer_read(&mut csw_buffer[..]) {
+            Ok(status) => status,
+            Err(err) => {
+                // xhcid reports a stalled bulk-IN CSW read as EIO (BOT 6.7.2).
+                if already {
+                    self.reset_recovery_force()?;
+                    return Err(err.into());
+                }
+                eprintln!("usbscsid: CSW read failed ({err}), clearing bulk-IN halt and retrying");
+                self.bulk_in.reset(false).ok();
+                self.handle
+                    .clear_feature(
+                        PortReqRecipient::Endpoint,
+                        u16::from(self.bulk_in_addr),
+                        FEATURE_ENDPOINT_HALT,
+                    )
+                    .ok();
+                return self.read_csw_raw(csw_buffer, true);
+            }
+        };
+        match status {
             PortTransferStatus {
                 kind: PortTransferStatusKind::Stalled,
                 ..
