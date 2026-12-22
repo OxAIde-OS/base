@@ -44,6 +44,10 @@ pub enum SendCommandStatusKind {
 }
 
 pub trait Protocol {
+    fn max_lun(&self) -> u8 {
+        0
+    }
+    fn set_lun(&mut self, _lun: u8) {}
     fn send_command(
         &mut self,
         command: &[u8],

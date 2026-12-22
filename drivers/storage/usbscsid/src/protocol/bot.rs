@@ -93,6 +93,7 @@ pub struct BulkOnlyTransport<'a> {
     bulk_in_addr: u8,
     bulk_out_addr: u8,
     max_lun: u8,
+    lun: u8,
     current_tag: u32,
     interface_num: u8,
 }
@@ -141,6 +142,7 @@ impl<'a> BulkOnlyTransport<'a> {
             bulk_out_addr: endpoints[bulk_out_num as usize - 1].address,
             handle,
             max_lun,
+            lun: 0,
             current_tag: 0,
             interface_num: if_desc.number,
         };
@@ -248,6 +250,12 @@ impl<'a> BulkOnlyTransport<'a> {
 }
 
 impl<'a> Protocol for BulkOnlyTransport<'a> {
+    fn max_lun(&self) -> u8 {
+        self.max_lun
+    }
+    fn set_lun(&mut self, lun: u8) {
+        self.lun = lun;
+    }
     fn send_command(
         &mut self,
         cb: &[u8],
@@ -261,7 +269,7 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
         }
         let mut cbw_bytes = [0u8; 31];
         let cbw = plain::from_mut_bytes::<CommandBlockWrapper>(&mut cbw_bytes).unwrap();
-        *cbw = CommandBlockWrapper::new(tag, data.len() as u32, data.direction().into(), 0, cb)?;
+        *cbw = CommandBlockWrapper::new(tag, data.len() as u32, data.direction().into(), self.lun, cb)?;
         let cbw = *cbw;
 
         match self.bulk_out.transfer_write(&cbw_bytes)? {

@@ -90,35 +90,75 @@ impl Scsi {
     /// indefinitely in an empty reader; handles UNIT ATTENTION (card
     /// changed) and "becoming ready".
     pub fn wait_ready(&mut self, protocol: &mut dyn Protocol) -> Result<()> {
+        let max_lun = protocol.max_lun();
         let mut said_empty = false;
         let mut tries = 0u32;
         loop {
-            self.command_buffer = [0u8; 16]; // TEST UNIT READY: opcode 0, 6 bytes
-            let status = protocol.send_command(&self.command_buffer[..6], DeviceReqData::NoData)?;
-            if !matches!(status, SendCommandStatus { kind: SendCommandStatusKind::Failed, .. }) {
-                if said_empty {
-                    eprintln!("usbscsid: medium inserted");
-                }
-                return Ok(());
-            }
-            self.get_ff_sense(protocol, 252)?;
-            let sense = *self.res_ff_sense_data();
-            let (key, asc) = (sense.b & 0x0F, sense.add_sense_code);
-            tries += 1;
-            match (key, asc) {
-                (2, 0x3A) => {
-                    if !said_empty {
-                        eprintln!("usbscsid: no medium present (empty card reader?), waiting for a card");
-                        said_empty = true;
+            let mut all_empty = true;
+            for lun in 0..=max_lun {
+                protocol.set_lun(lun);
+                self.command_buffer = [0u8; 16]; // TEST UNIT READY: opcode 0, 6 bytes
+                let status =
+                    protocol.send_command(&self.command_buffer[..6], DeviceReqData::NoData)?;
+                if !matches!(
+                    status,
+                    SendCommandStatus {
+                        kind: SendCommandStatusKind::Failed,
+                        ..
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                }
-                (6, _) => {}
-                (2, _) if tries < 40 => std::thread::sleep(std::time::Duration::from_millis(250)),
-                _ => {
-                    eprintln!("usbscsid: TEST UNIT READY: sense key {key:#x} asc {asc:#x}, continuing");
+                ) {
+                    if said_empty || max_lun > 0 {
+                        eprintln!("usbscsid: LUN {lun} ready");
+                    }
                     return Ok(());
                 }
+                self.get_ff_sense(protocol, 252)?;
+                let sense = *self.res_ff_sense_data();
+                let (key, asc, ascq) = (sense.b & 0x0F, sense.add_sense_code, sense.add_sense_code_qual);
+                if !said_empty {
+                    eprintln!("usbscsid: LUN {lun}: sense key {key:#x} asc {asc:#x} ascq {ascq:#x}");
+                }
+                match (key, asc) {
+                    (2, 0x3A) => {}
+                    (6, _) => {
+                        all_empty = false;
+                        // Retry this LUN right away after UNIT ATTENTION.
+                        self.command_buffer = [0u8; 16];
+                        let retry = protocol
+                            .send_command(&self.command_buffer[..6], DeviceReqData::NoData)?;
+                        if !matches!(
+                            retry,
+                            SendCommandStatus {
+                                kind: SendCommandStatusKind::Failed,
+                                ..
+                            }
+                        ) {
+                            eprintln!("usbscsid: LUN {lun} ready after unit attention");
+                            return Ok(());
+                        }
+                    }
+                    (2, _) if tries < 40 => {
+                        all_empty = false;
+                    }
+                    _ => {
+                        eprintln!(
+                            "usbscsid: LUN {lun} TEST UNIT READY: sense key {key:#x} asc {asc:#x}, continuing"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            tries += 1;
+            if all_empty {
+                if !said_empty {
+                    eprintln!(
+                        "usbscsid: no medium present on LUN 0..={max_lun}, waiting for a card"
+                    );
+                    said_empty = true;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(250));
             }
         }
     }
