@@ -659,10 +659,9 @@ impl Dwc2 {
                 if buf.len() < 8 {
                     return Err(Error::new(EINVAL));
                 }
-                static SEQ: AtomicUsize = AtomicUsize::new(0);
                 let (head, body) = buf.split_at_mut(8);
-                let (n, _) = usbdev::bulk_in(&self.hw, &dev, ep_addr, e, mps, body).map_err(xerr)?;
-                head.copy_from_slice(&(SEQ.fetch_add(1, Ordering::Relaxed) as u64).to_le_bytes());
+                let (n, _, seq) = usbdev::bulk_in_seq(&self.hw, &dev, ep_addr, e, mps, body).map_err(xerr)?;
+                head.copy_from_slice(&seq.to_le_bytes());
                 Ok(n + 8)
             }
             Handle::Req(p, ReqState::DevBytes(req)) => {

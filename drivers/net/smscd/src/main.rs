@@ -9,7 +9,8 @@
 //!
 //! Spawned through `drivers.toml` as `smscd <scheme> <port> <interface>`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::fs::File;
 use std::io::{PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -92,6 +93,9 @@ const PHY_INTR_MASK: u8 = 30;
 const RX_BUF_SIZE: usize = 24 * 1024; // must exceed BURST_CAP (37 x 512 = 18944): a smaller buffer splits a burst mid-frame
 const RX_QUEUE_MAX: usize = 1024;
 const RX_MAX_FAILURES: u32 = 50;
+/// Bulk IN transfers kept queued on the endpoint (through stateless `xfer` handles): while one is parsed and
+/// delivered the next is already running, instead of one idle gap per scheme round trip.
+const RX_INFLIGHT: usize = 2;
 const MIN_FRAME: usize = 14;
 const MAX_FRAME: usize = 1522;
 const STATS_INTERVAL: Duration = Duration::from_secs(5);
@@ -469,6 +473,120 @@ fn rx_loop(mut bulk_in: XhciEndpHandle, rx_queue: Arc<Mutex<VecDeque<(Vec<u8>, u
     }
 }
 
+/// Ordered delivery for the pipelined receive: transfers complete on the endpoint in order, but the threads that
+/// waited for them may wake in any order. Each carries the driver's per-endpoint sequence number (assigned in
+/// completion order); frames are delivered in sequence.
+struct RxGate {
+    state: Mutex<RxGateState>,
+    cv: Condvar,
+}
+
+struct RxGateState {
+    /// The first transfer fixes `next`; the other workers only start once it is known.
+    primed: bool,
+    next: Option<u64>,
+    ready: BTreeSet<u64>,
+}
+
+fn rx_worker(
+    index: usize,
+    mut xfer: File,
+    ctl: Arc<Mutex<XhciEndpHandle>>,
+    gate: Arc<RxGate>,
+    rx_queue: Arc<Mutex<VecDeque<(Vec<u8>, u64)>>>,
+    mut wake: PipeWriter,
+) {
+    if index > 0 {
+        let mut st = gate.state.lock().unwrap();
+        while !st.primed {
+            st = gate.cv.wait(st).unwrap();
+        }
+    }
+    let mut buf = vec![0u8; 8 + RX_BUF_SIZE];
+    let mut failures = 0u32;
+    loop {
+        let t_rd = now_us();
+        let r_rd = xfer.read(&mut buf);
+        lag(&RXXF, now_us().saturating_sub(t_rd));
+        let n = match r_rd {
+            Ok(n) if n >= 8 => {
+                failures = 0;
+                n
+            }
+            res => {
+                failures += 1;
+                RX_ERRORS.fetch_add(1, Ordering::Relaxed);
+                if failures <= 5 || failures % 10 == 0 {
+                    match res {
+                        Ok(n) => log::warn!("smscd: rx short xfer read of {n} bytes ({failures}/{RX_MAX_FAILURES})"),
+                        Err(err) => log::warn!("smscd: rx error ({failures}/{RX_MAX_FAILURES}): {err}"),
+                    }
+                }
+                {
+                    // The sequence of the failed transfer is lost: the lowest ready one goes next.
+                    let mut st = gate.state.lock().unwrap();
+                    st.primed = true;
+                    st.next = None;
+                    gate.cv.notify_all();
+                }
+                let _ = ctl.lock().unwrap().reset(false);
+                if failures >= RX_MAX_FAILURES {
+                    log::error!("smscd: too many rx errors; stopping rx thread {index}");
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        };
+        let seq = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        let len = (n - 8).min(RX_BUF_SIZE);
+        RX_XFERS.fetch_add(1, Ordering::Relaxed);
+        RX_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+
+        let mut st = gate.state.lock().unwrap();
+        st.ready.insert(seq);
+        let mut waited = Duration::ZERO;
+        loop {
+            let lowest = st.ready.first() == Some(&seq);
+            let mut my_turn = match st.next {
+                Some(next) => seq <= next,
+                None => lowest,
+            };
+            // A sequence number that never shows up would hold the others for good: after 20 ms the lowest goes.
+            if !my_turn && lowest && waited >= Duration::from_millis(20) {
+                my_turn = true;
+            }
+            if my_turn {
+                break;
+            }
+            let (g, res) = gate.cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
+            st = g;
+            if res.timed_out() {
+                waited += Duration::from_millis(10);
+            }
+        }
+        // Parse and queue while holding the gate so the next transfer cannot pass this one.
+        {
+            let mut q = rx_queue.lock().unwrap();
+            if q.len() >= RX_QUEUE_MAX {
+                RX_DROPPED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let got = parse_rx(&buf[8..8 + len], &mut q);
+                drop(q);
+                if got > 0 {
+                    RX_FRAMES.fetch_add(got as u64, Ordering::Relaxed);
+                    let _ = wake.write(&[1]);
+                }
+            }
+        }
+        st.ready.remove(&seq);
+        st.next = Some(seq + 1);
+        st.primed = true;
+        drop(st);
+        gate.cv.notify_all();
+    }
+}
+
 fn set_nonblock(fd: std::os::fd::RawFd) {
     if let Err(err) = syscall::fcntl(fd as usize, syscall::F_SETFL, syscall::O_NONBLOCK) {
         log::warn!("smscd: cannot set O_NONBLOCK on pipe fd {fd}: {err}");
@@ -637,11 +755,34 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     set_nonblock(rx_wake_r.as_raw_fd());
     set_nonblock(rx_wake_w.as_raw_fd());
     let rx_queue = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
-    let rx_q = Arc::clone(&rx_queue);
-    thread::Builder::new()
-        .name("smscd-rx".into())
-        .spawn(move || rx_loop(bulk_in_h, rx_q, rx_wake_w))
-        .expect("smscd: spawn rx thread");
+    let rx_xfers: Vec<File> = {
+        let c = chip.lock().unwrap();
+        (0..RX_INFLIGHT).map_while(|_| c.handle.open_endpoint_xfer(bulk_in).ok()).collect()
+    };
+    if rx_xfers.len() < RX_INFLIGHT {
+        // No stateless xfer handles: one blocking read at a time.
+        log::info!("smscd: rx in flight: 1");
+        let rx_q = Arc::clone(&rx_queue);
+        thread::Builder::new()
+            .name("smscd-rx".into())
+            .spawn(move || rx_loop(bulk_in_h, rx_q, rx_wake_w))
+            .expect("smscd: spawn rx thread");
+    } else {
+        log::info!("smscd: rx in flight: {}", rx_xfers.len());
+        let ctl = Arc::new(Mutex::new(bulk_in_h));
+        let gate = Arc::new(RxGate {
+            state: Mutex::new(RxGateState { primed: false, next: None, ready: BTreeSet::new() }),
+            cv: Condvar::new(),
+        });
+        for (i, xfer) in rx_xfers.into_iter().enumerate() {
+            let (ctl, gate, q) = (Arc::clone(&ctl), Arc::clone(&gate), Arc::clone(&rx_queue));
+            let wake = rx_wake_w.try_clone().expect("smscd: clone rx wake pipe");
+            thread::Builder::new()
+                .name(format!("smscd-rx{i}"))
+                .spawn(move || rx_worker(i, xfer, ctl, gate, q, wake))
+                .expect("smscd: spawn rx thread");
+        }
+    }
 
     let (mut tick_r, mut tick_w) = std::io::pipe().expect("smscd: create tick pipe");
     set_nonblock(tick_r.as_raw_fd());

@@ -130,6 +130,9 @@ pub struct XactN {
 
 /// How long a bulk IN waits in the core (which retries NAKed tokens by itself) before the channel is given back.
 const NAK_WAIT: Duration = Duration::from_micros(50);
+/// Threads waiting for the channel for an OUT or control transfer.
+static WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 const SPIN_LIMIT: Duration = Duration::from_micros(300);
 
 struct DmaBuf {
@@ -491,9 +494,25 @@ impl Hw {
         // One channel for everything: with a channel per direction the halt request of a NAKing bulk IN did not
         // complete while a bulk OUT was in flight.
         let ch = 0;
+        // The std mutex is not fair, and a bulk IN polling for data would take the channel back at once: an OUT or
+        // control transfer waiting for it says so, and the IN gives way after a NAK.
+        if !x.dir_in {
+            WAITERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         let mut guard = self.locks[ch].lock().unwrap_or_else(|e| e.into_inner());
+        if !x.dir_in {
+            WAITERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if let Some(dma) = guard.as_mut() {
-            return self.xact_dma(ch, x, buf, len, dma);
+            let r = self.xact_dma(ch, x, buf, len, dma);
+            drop(guard);
+            if x.dir_in && matches!(r.res, XactResult::Nak) {
+                let t = Instant::now();
+                while WAITERS.load(std::sync::atomic::Ordering::Acquire) > 0 && t.elapsed() < Duration::from_micros(500) {
+                    thread::yield_now();
+                }
+            }
+            return r;
         }
         let ch = 0;
         let mps = x.mps as usize;

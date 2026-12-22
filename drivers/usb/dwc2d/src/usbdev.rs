@@ -247,12 +247,19 @@ fn control_once(
 /// Returns (bytes, short packet seen). NAKs retry until the device goes away (blocking read).
 /// One transfer at a time per endpoint direction: serializes data-toggle handling and stops N parked readers
 /// from all polling the same NAKing endpoint.
-fn ep_lock(addr: u8, ep: u8, dir_in: bool) -> Arc<Mutex<()>> {
-    static LOCKS: std::sync::OnceLock<Mutex<HashMap<(u8, u8, bool), Arc<Mutex<()>>>>> = std::sync::OnceLock::new();
+/// Per-endpoint-direction lock; the value counts the transfers completed on it (the `xfer` sequence number).
+fn ep_lock(addr: u8, ep: u8, dir_in: bool) -> Arc<Mutex<u64>> {
+    static LOCKS: std::sync::OnceLock<Mutex<HashMap<(u8, u8, bool), Arc<Mutex<u64>>>>> = std::sync::OnceLock::new();
     LOCKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().entry((addr, ep, dir_in)).or_default().clone()
 }
 
 pub fn bulk_in(hw: &Hw, dev: &Mutex<Dev>, ep: u8, dci: u8, mps: u16, buf: &mut [u8]) -> Result<(usize, bool), XferErr> {
+    bulk_in_seq(hw, dev, ep, dci, mps, buf).map(|(n, short, _)| (n, short))
+}
+
+/// Like `bulk_in`, also returning the sequence number of this transfer on the endpoint (assigned while the
+/// endpoint is held, so it is the order the data came off the wire).
+pub fn bulk_in_seq(hw: &Hw, dev: &Mutex<Dev>, ep: u8, dci: u8, mps: u16, buf: &mut [u8]) -> Result<(usize, bool, u64), XferErr> {
     let (addr, ls, gone_flag) = {
         let d = dev.lock().unwrap();
         (d.addr, d.low_speed, &d.gone as *const AtomicBool)
@@ -261,7 +268,7 @@ pub fn bulk_in(hw: &Hw, dev: &Mutex<Dev>, ep: u8, dci: u8, mps: u16, buf: &mut [
     let gone = unsafe { &*gone_flag };
     let intr = dev.lock().unwrap().endpoint(dci).map(|e| e.attributes & 3 == 3).unwrap_or(false);
     let lock = ep_lock(addr, ep, true);
-    let _g = lock.lock().unwrap();
+    let mut g = lock.lock().unwrap();
     let mut total = 0;
     let mut short = false;
     loop {
@@ -300,7 +307,9 @@ pub fn bulk_in(hw: &Hw, dev: &Mutex<Dev>, ep: u8, dci: u8, mps: u16, buf: &mut [
             Err(e) => return Err(e),
         }
     }
-    Ok((total, short))
+    let seq = *g;
+    *g += 1;
+    Ok((total, short, seq))
 }
 
 pub fn bulk_out(hw: &Hw, dev: &Mutex<Dev>, ep: u8, dci: u8, mps: u16, data: &[u8]) -> Result<usize, XferErr> {
