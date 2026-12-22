@@ -124,7 +124,7 @@ pub(super) fn mode_dirtyfb<T: GraphicsAdapter>(
         for plane in objects.planes() {
             let state = plane.state.lock().unwrap().clone();
             if state.fb.as_ref() == Some(&fb) {
-                adapter.set_plane(&objects, plane, state, Some(damage))?;
+                adapter.set_plane(objects, plane, state, Some(damage))?;
             }
         }
     }

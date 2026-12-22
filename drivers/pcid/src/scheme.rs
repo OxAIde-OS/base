@@ -441,7 +441,7 @@ impl PciScheme {
                 let request = postcard::from_bytes(buf).map_err(|_| Error::new(EINVAL))?;
 
                 let response = crate::driver_handler::DriverHandler::new(
-                    func.inner.clone(),
+                    func.inner,
                     &mut func.endpoint_header,
                     &mut func.capabilities,
                     &*pci_state,

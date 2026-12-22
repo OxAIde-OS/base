@@ -32,7 +32,7 @@ impl<T: GraphicsAdapter> KmsObjects<T> {
 
         let encoder_id = self.add(KmsEncoder {
             crtc_id: KmsObjectId::INVALID,
-            possible_crtcs: possible_crtcs,
+            possible_crtcs,
             possible_clones: 1 << self.encoders.len(),
         });
         self.encoders.push(encoder_id);
@@ -81,10 +81,10 @@ impl<T: GraphicsAdapter> KmsObjects<T> {
         connector.update_from_edid(&edid);
 
         let old_edid = &connector.edid;
-        if let Some(old_edid) = old_edid {
-            if old_edid.data() == edid {
-                return; // EDID is unchanged; nothing to do
-            }
+        if let Some(old_edid) = old_edid
+            && old_edid.data() == edid
+        {
+            return; // EDID is unchanged; nothing to do
         }
         drop(connector);
 
@@ -136,8 +136,8 @@ pub struct KmsConnectorState<T: GraphicsAdapter> {
 impl<T: GraphicsAdapter> Clone for KmsConnectorState<T> {
     fn clone(&self) -> Self {
         Self {
-            dpms: self.dpms.clone(),
-            crtc_id: self.crtc_id.clone(),
+            dpms: self.dpms,
+            crtc_id: self.crtc_id,
             driver_data: self.driver_data.clone(),
         }
     }

@@ -85,8 +85,8 @@ pub(super) fn set_crtc<T: GraphicsAdapter>(
             connector.state = vt_state.connector_state[connector.connector_index].clone();
             // FIXME adapter.set_connector()?
         }
-        adapter.set_crtc(&objects, crtc, new_crtc_state.clone(), &connector_ids)?;
-        adapter.set_plane(&objects, plane, new_plane_state.clone(), None)?;
+        adapter.set_crtc(objects, crtc, new_crtc_state.clone(), &connector_ids)?;
+        adapter.set_plane(objects, plane, new_plane_state.clone(), None)?;
     }
 
     Ok(0)
@@ -140,7 +140,7 @@ pub(super) fn set_gamma<T: GraphicsAdapter>(
     let crtc = objects.get_crtc(crtc_id)?;
     let connectors = objects
         .connector_ids()
-        .into_iter()
+        .iter()
         .copied()
         .filter(|&connector_id| {
             objects

@@ -12,6 +12,7 @@ use syscall::{EINVAL, EOPNOTSUPP, Error};
 
 use crate::{DrmHandle, GraphicsAdapter};
 
+#[expect(clippy::missing_transmute_annotations, reason = "different per arch")]
 pub(super) fn version<T: GraphicsAdapter>(
     adapter: &T,
     mut data: redox_ioctl::drm::DrmVersion<'_>,

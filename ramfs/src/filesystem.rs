@@ -161,9 +161,9 @@ impl Filesystem {
             return Ok(current_inode);
         }
 
-        let mut parts = parts.as_ref().split('/');
+        let parts = parts.as_ref().split('/');
 
-        while let Some(part) = parts.next() {
+        for part in parts {
             let dentries = match current_file.data {
                 FileData::Directory(ref dentries) => dentries,
                 FileData::File(_) | FileData::Socket(_) => return Err(Error::new(ENOENT)),

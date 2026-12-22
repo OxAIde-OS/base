@@ -555,6 +555,7 @@ pub struct SetScanoutBlob {
 }
 
 impl SetScanoutBlob {
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub fn new(
         rect: GpuRect,
         scanout_id: u32,
@@ -677,6 +678,7 @@ pub struct ResourceCreate3d {
 }
 
 impl ResourceCreate3d {
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub fn new(
         resource_id: ResourceId,
         target: u32,

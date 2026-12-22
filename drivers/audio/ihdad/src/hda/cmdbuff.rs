@@ -424,7 +424,7 @@ impl CommandBuffer {
 
         let icmd = ImmediateCommand::new(regs_addr + ICMD_OFFSET);
 
-        let cmdbuff = CommandBuffer {
+        CommandBuffer {
             corb,
             rirb,
             icmd,
@@ -432,9 +432,7 @@ impl CommandBuffer {
             use_immediate_cmd: false,
 
             mem: cmd_buff,
-        };
-
-        cmdbuff
+        }
     }
 
     pub fn init(&mut self, use_imm_cmds: bool) -> Result<()> {

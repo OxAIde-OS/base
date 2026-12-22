@@ -179,7 +179,7 @@ impl Mcfg {
             let table_filename = table_path.file_name().unwrap().as_encoded_bytes();
             if table_filename.get(0..4) == Some(&MCFG_NAME) {
                 let bytes = fs::read(table_path)?.into_boxed_slice();
-                match Mcfg::parse(&*bytes) {
+                match Mcfg::parse(&bytes) {
                     Some((_mcfg, allocs)) => {
                         log::debug!("MCFG ALLOCS {:?}", allocs.0);
                         return f(allocs, Vec::new(), [u32::MAX, u32::MAX, u32::MAX, u32::MAX]);

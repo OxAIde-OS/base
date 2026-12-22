@@ -105,7 +105,7 @@ impl NbdDisk {
 
 impl Disk for NbdDisk {
     fn block_size(&self) -> u32 {
-        SECTOR_SIZE as u32
+        SECTOR_SIZE
     }
 
     fn size(&self) -> u64 {

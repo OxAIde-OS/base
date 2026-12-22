@@ -712,10 +712,8 @@ impl<'a> Scheme<'a> {
         child: &crate::filesystem::File,
         uid: u32,
     ) -> Result<()> {
-        if parent.mode & 0o1000 != 0 {
-            if uid != 0 && uid != parent.uid && uid != child.uid {
-                return Err(Error::new(EACCES));
-            }
+        if parent.mode & 0o1000 != 0 && uid != 0 && uid != parent.uid && uid != child.uid {
+            return Err(Error::new(EACCES));
         }
         Ok(())
     }

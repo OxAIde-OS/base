@@ -581,6 +581,7 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
 pub struct GpuScheme {}
 
 impl<'a> GpuScheme {
+    #[expect(clippy::new_ret_no_self, reason = "intentional")]
     pub fn new(
         unique: String,
         config: &'a mut GpuConfig,

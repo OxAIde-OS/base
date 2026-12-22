@@ -33,6 +33,7 @@ pub struct V2DisplayMap {
 }
 
 impl V2DisplayMap {
+    #![expect(clippy::map_entry, reason = "Matching on Entry is uglier")]
     fn map_connectors_to_crtcs(
         display_handle: &DrmHandle,
         event: Option<RedoxDrmEventConnectorHotplug>,
@@ -72,7 +73,6 @@ impl V2DisplayMap {
 
             for crtc in possible_crtcs {
                 // FIXME support cloning a CRTC across connectors if mode matches
-                #![allow(clippy::map_entry)] // Matching on Entry is uglier
                 if !crtc_connector_map.contains_key(&RawResourceHandle::from(crtc)) {
                     crtc_connector_map.insert(
                         RawResourceHandle::from(crtc),
@@ -370,9 +370,7 @@ impl TextScreen {
         screen_lines: usize,
         cell: Indexed<&Cell>,
     ) -> Option<Point<usize>> {
-        let Some(point) = point_to_viewport(term_content.display_offset, cell.point) else {
-            return None;
-        };
+        let point = point_to_viewport(term_content.display_offset, cell.point)?;
         if point.line >= screen_lines {
             return None;
         }

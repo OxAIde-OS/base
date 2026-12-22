@@ -114,7 +114,7 @@ impl Deref for PhysmapGuard {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        unsafe { std::slice::from_raw_parts(self.virt as *const u8, self.size) }
+        unsafe { std::slice::from_raw_parts(self.virt, self.size) }
     }
 }
 impl Drop for PhysmapGuard {
@@ -554,6 +554,7 @@ impl AcpiContext {
     /// Set Power State
     /// See https://uefi.org/sites/default/files/resources/ACPI_6_1.pdf
     /// - search for PM1a
+    ///
     /// See https://forum.osdev.org/viewtopic.php?t=16990 for practical details
     pub fn set_global_s_state(&self, state: u8) {
         if state != 5 {
@@ -849,7 +850,7 @@ impl AmlContainingTable for Dsdt {
         self.0.data()
     }
     fn header(&self) -> &SdtHeader {
-        &*self.0
+        &self.0
     }
 }
 impl AmlContainingTable for Ssdt {
@@ -857,6 +858,6 @@ impl AmlContainingTable for Ssdt {
         self.0.data()
     }
     fn header(&self) -> &SdtHeader {
-        &*self.0
+        &self.0
     }
 }

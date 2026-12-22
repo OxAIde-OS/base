@@ -827,6 +827,7 @@ impl IntelHDA {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     fn set_amplifier_gain_mute(
         &mut self,
         addr: WidgetAddr,

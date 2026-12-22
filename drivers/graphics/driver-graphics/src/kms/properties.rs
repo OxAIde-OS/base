@@ -59,7 +59,7 @@ impl<T: GraphicsAdapter> KmsObjects<T> {
             KmsObject::Crtc(crtc) => Ok(crtc
                 .properties
                 .iter()
-                .map(|prop| (prop.id.0, (prop.getter)(&crtc)))
+                .map(|prop| (prop.id.0, (prop.getter)(crtc)))
                 .unzip()),
             KmsObject::Connector(connector) => {
                 let connector = connector.lock().unwrap();
@@ -72,7 +72,7 @@ impl<T: GraphicsAdapter> KmsObjects<T> {
             KmsObject::Plane(plane) => Ok(plane
                 .properties
                 .iter()
-                .map(|prop| (prop.id.0, (prop.getter)(&plane)))
+                .map(|prop| (prop.id.0, (prop.getter)(plane)))
                 .unzip()),
             KmsObject::Encoder(_)
             | KmsObject::Property(_)
@@ -111,7 +111,7 @@ impl KmsPropertyName {
 impl Debug for KmsPropertyName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let u8_bytes = unsafe { mem::transmute::<&[c_char], &[u8]>(&self.0) };
-        f.write_str(&String::from_utf8_lossy(u8_bytes).trim_end_matches('\0'))
+        f.write_str(String::from_utf8_lossy(u8_bytes).trim_end_matches('\0'))
     }
 }
 

@@ -232,7 +232,7 @@ impl Queue {
         self.available.set_head_idx(0);
 
         // Drain all of the available descriptors.
-        while let Some(_) = self.descriptor_stack.pop() {}
+        while self.descriptor_stack.pop().is_some() {}
 
         // Refill the descriptor stack.
         (0..self.descriptor.len() as u16).for_each(|i| self.descriptor_stack.push(i));
