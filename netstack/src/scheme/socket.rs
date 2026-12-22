@@ -15,7 +15,6 @@ use scheme_utils::HandleMap;
 use smoltcp::socket::AnySocket;
 use smoltcp::wire::{IpAddress, Ipv4Address};
 use syscall::data::TimeSpec;
-use syscall::flag::{EVENT_READ, EVENT_WRITE};
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error as SyscallError, EventFlags as SyscallEventFlags, Result as SyscallResult, EINVAL,
@@ -31,39 +30,50 @@ use crate::Smolnetd;
 const SO_RCVBUF: usize = 8;
 const SO_SNDBUF: usize = 7;
 
+pub trait SockAddr: Sized {
+    fn try_from_raw(bytes: &[u8]) -> Option<Self>;
+}
+
 #[derive(Debug, Copy, Clone)]
-#[repr(transparent)]
-pub struct InAddr(libc::sockaddr_in);
+pub struct InAddr {
+    addr: IpAddress,
+    port: u16,
+}
 
-unsafe impl plain::Plain for InAddr {}
+impl SockAddr for InAddr {
+    fn try_from_raw(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != size_of::<libc::sockaddr_in>() {
+            return None;
+        }
 
-impl InAddr {
-    #[inline]
-    pub fn addr(&self) -> Ipv4Address {
-        Ipv4Address::from_octets(self.0.sin_addr.s_addr.to_ne_bytes())
-    }
+        let sa = unsafe { bytes.as_ptr().cast::<libc::sockaddr_in>().read_unaligned() };
+        if sa.sin_family != libc::AF_INET as libc::sa_family_t {
+            warn!("expected AF_INET found sin_family={}", sa.sin_family);
+            return None;
+        }
 
-    #[inline]
-    pub fn port(&self) -> u16 {
-        u16::from_be(self.0.sin_port)
+        Some(Self {
+            addr: IpAddress::Ipv4(Ipv4Address::from_octets(sa.sin_addr.s_addr.to_ne_bytes())),
+            port: u16::from_be(sa.sin_port),
+        })
     }
 }
 
 impl std::fmt::Display for InAddr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.addr(), self.port())
+        write!(f, "{}:{}", self.addr, self.port)
     }
 }
 
 impl From<InAddr> for smoltcp::wire::IpListenEndpoint {
     fn from(value: InAddr) -> Self {
         Self {
-            addr: if value.addr().is_unspecified() {
+            addr: if value.addr.is_unspecified() {
                 None
             } else {
-                Some(IpAddress::Ipv4(value.addr()))
+                Some(value.addr)
             },
-            port: value.port(),
+            port: value.port,
         }
     }
 }
@@ -75,13 +85,13 @@ impl TryFrom<InAddr> for smoltcp::wire::IpEndpoint {
     type Error = IpUnspecifiedError;
 
     fn try_from(value: InAddr) -> Result<Self, Self::Error> {
-        if value.addr().is_unspecified() {
+        if value.addr.is_unspecified() {
             return Err(IpUnspecifiedError);
         }
 
         Ok(Self {
-            addr: IpAddress::Ipv4(value.addr()),
-            port: value.port(),
+            addr: value.addr,
+            port: value.port,
         })
     }
 }
@@ -227,7 +237,7 @@ where
     type SchemeDataT;
     type DataT; // per-socket data
     type SettingT: Copy;
-    type AddrT: plain::Plain + Clone;
+    type AddrT: SockAddr;
 
     const BASE_PATH: &'static str;
 
@@ -538,18 +548,12 @@ where
                     return Err(SyscallError::new(EOPNOTSUPP));
                 };
 
-                let addr = plain::from_bytes::<SocketT::AddrT>(payload)
-                    .map_err(|_| SyscallError::new(EINVAL))?;
+                let addr =
+                    SocketT::AddrT::try_from_raw(payload).ok_or(SyscallError::new(EINVAL))?;
 
                 let mut socket_set = self.socket_set.borrow_mut();
                 let socket = socket_set.get_mut::<SocketT>(socket_file.socket_handle);
-                SocketT::bind(
-                    socket,
-                    socket_file,
-                    &mut self.scheme_data,
-                    ctx.uid,
-                    addr.clone(),
-                )?;
+                SocketT::bind(socket, socket_file, &mut self.scheme_data, ctx.uid, addr)?;
                 Ok(0)
             }
             SocketCall::Connect => {
@@ -557,8 +561,8 @@ where
                     return Err(SyscallError::new(EOPNOTSUPP));
                 };
 
-                let peer = plain::from_bytes::<SocketT::AddrT>(payload)
-                    .map_err(|_| SyscallError::new(EINVAL))?;
+                let peer =
+                    SocketT::AddrT::try_from_raw(payload).ok_or(SyscallError::new(EINVAL))?;
 
                 let mut socket_set = self.socket_set.borrow_mut();
                 let socket = socket_set.get_mut::<SocketT>(socket_file.socket_handle);
@@ -566,7 +570,7 @@ where
                     socket,
                     socket_file,
                     &mut self.scheme_data,
-                    peer.clone(),
+                    peer,
                     &self.context,
                 )?;
 
