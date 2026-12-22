@@ -606,7 +606,18 @@ impl<const N: usize> Xhci<N> {
                 }
                 drop(port_state);
                 let (completion_code, some_bytes_transferred) =
-                    self.transfer_write(port_num, endp_num, buf).await?;
+                    match self.transfer_write(port_num, endp_num, buf).await {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if let Some(mut port_state) = self.port_states.get_mut(&port_num) {
+                                if let Some(ep_state) = port_state.endpoint_states.get_mut(&endp_num)
+                                {
+                                    ep_state.driver_if_state = EndpIfState::Init;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
                 let result = Self::transfer_result(completion_code, some_bytes_transferred);
 
                 // To avoid having to read from the Ctl interface file, the client should stop
@@ -734,7 +745,18 @@ impl<const N: usize> Xhci<N> {
 
                 drop(port_state);
                 let (completion_code, some_bytes_transferred) =
-                    self.transfer_read(port_num, endp_num, buf).await?;
+                    match self.transfer_read(port_num, endp_num, buf).await {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if let Some(mut port_state) = self.port_states.get_mut(&port_num) {
+                                if let Some(ep_state) = port_state.endpoint_states.get_mut(&endp_num)
+                                {
+                                    ep_state.driver_if_state = EndpIfState::Init;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
 
                 // Just as with on_write_endp_data, a client issuing multiple reads must always
                 // stop reading if one read returns fewer bytes than expected.
