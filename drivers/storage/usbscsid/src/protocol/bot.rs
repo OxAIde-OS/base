@@ -93,6 +93,7 @@ pub struct BulkOnlyTransport<'a> {
     bulk_in_addr: u8,
     bulk_out_addr: u8,
     max_lun: u8,
+    lun: u8,
     current_tag: u32,
     interface_num: u8,
 }
@@ -118,7 +119,18 @@ impl<'a> BulkOnlyTransport<'a> {
             .unwrap()
             + 1) as u8;
 
-        let max_lun = get_max_lun(handle, 0)?;
+        let max_lun = match get_max_lun(handle, if_desc.number.into()) {
+            Ok(lun) if lun <= 15 => lun,
+            Ok(lun) => {
+                eprintln!("usbscsid: invalid GET_MAX_LUN value {lun}, defaulting to 0");
+                0
+            }
+            Err(err) => {
+                // USB BOT 3.2 allows single-LUN devices to STALL GET_MAX_LUN.
+                eprintln!("usbscsid: GET_MAX_LUN failed ({err}), defaulting to 0");
+                0
+            }
+        };
         println!("BOT_MAX_LUN {}", max_lun);
 
         let mut this = Self {
@@ -130,6 +142,7 @@ impl<'a> BulkOnlyTransport<'a> {
             bulk_out_addr: endpoints[bulk_out_num as usize - 1].address,
             handle,
             max_lun,
+            lun: 0,
             current_tag: 0,
             interface_num: if_desc.number,
         };
@@ -186,7 +199,27 @@ impl<'a> BulkOnlyTransport<'a> {
         csw_buffer: &mut [u8; 13],
         already: bool,
     ) -> Result<(), ProtocolError> {
-        match self.bulk_in.transfer_read(&mut csw_buffer[..])? {
+        let status = match self.bulk_in.transfer_read(&mut csw_buffer[..]) {
+            Ok(status) => status,
+            Err(err) => {
+                // xhcid reports a stalled bulk-IN CSW read as EIO (BOT 6.7.2).
+                if already {
+                    self.reset_recovery_force()?;
+                    return Err(err.into());
+                }
+                eprintln!("usbscsid: CSW read failed ({err}), clearing bulk-IN halt and retrying");
+                self.bulk_in.reset(false).ok();
+                self.handle
+                    .clear_feature(
+                        PortReqRecipient::Endpoint,
+                        u16::from(self.bulk_in_addr),
+                        FEATURE_ENDPOINT_HALT,
+                    )
+                    .ok();
+                return self.read_csw_raw(csw_buffer, true);
+            }
+        };
+        match status {
             PortTransferStatus {
                 kind: PortTransferStatusKind::Stalled,
                 ..
@@ -217,6 +250,12 @@ impl<'a> BulkOnlyTransport<'a> {
 }
 
 impl<'a> Protocol for BulkOnlyTransport<'a> {
+    fn max_lun(&self) -> u8 {
+        self.max_lun
+    }
+    fn set_lun(&mut self, lun: u8) {
+        self.lun = lun;
+    }
     fn send_command(
         &mut self,
         cb: &[u8],
@@ -230,7 +269,7 @@ impl<'a> Protocol for BulkOnlyTransport<'a> {
         }
         let mut cbw_bytes = [0u8; 31];
         let cbw = plain::from_mut_bytes::<CommandBlockWrapper>(&mut cbw_bytes).unwrap();
-        *cbw = CommandBlockWrapper::new(tag, data.len() as u32, data.direction().into(), 0, cb)?;
+        *cbw = CommandBlockWrapper::new(tag, data.len() as u32, data.direction().into(), self.lun, cb)?;
         let cbw = *cbw;
 
         match self.bulk_out.transfer_write(&cbw_bytes)? {
