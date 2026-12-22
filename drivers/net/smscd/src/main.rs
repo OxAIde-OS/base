@@ -294,7 +294,7 @@ struct TxQueue {
 }
 
 const TX_QUEUE_MAX: usize = 256;
-const TX_BATCH_MAX: usize = 16 * 1024;
+const TX_BATCH_MAX: usize = 32 * 1024;
 
 struct SmscAdapter {
     mac: [u8; 6],

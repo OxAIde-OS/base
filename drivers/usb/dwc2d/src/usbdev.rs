@@ -14,7 +14,7 @@ use xhcid_interface::{
     ConfDesc, DevDesc, EndpDesc, EndpointStatus, IfDesc, PortId, PortState, PortTransferStatus, UnknownDesc,
 };
 
-use crate::hw::{Hw, Xact, XactResult, PID_DATA0, PID_DATA1, PID_SETUP, TY_BULK, TY_CONTROL};
+use crate::hw::{Hw, Xact, XactN, XactResult, MAX_PKTS, PID_DATA0, PID_DATA1, PID_SETUP, TY_BULK, TY_CONTROL};
 
 #[derive(Debug)]
 pub enum XferErr {
@@ -79,10 +79,17 @@ fn ctrl_setup(req_type: u8, request: u8, value: u16, index: u16, length: u16) ->
     s
 }
 
+/// Microseconds (since first use) of the last bulk packet that moved data.
+static LAST_OK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn mono_us() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
 pub static ST: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// One packet with retries: NAK is retried until `nak_deadline`, bus errors three times.
-fn packet_inner(hw: &Hw, x: &Xact, buf: &mut [u8], len: usize, nak_deadline: Option<Instant>, gone: &AtomicBool, intr: bool) -> Result<usize, XferErr> {
+fn packet_inner(hw: &Hw, x: &Xact, buf: &mut [u8], len: usize, nak_deadline: Option<Instant>, gone: &AtomicBool, intr: bool) -> Result<(usize, u32, bool, u8), XferErr> {
     let mut errors = 0;
     let mut naks = 0u32;
     let t0 = Instant::now();
@@ -90,8 +97,12 @@ fn packet_inner(hw: &Hw, x: &Xact, buf: &mut [u8], len: usize, nak_deadline: Opt
         if gone.load(Ordering::Relaxed) {
             return Err(XferErr::Gone);
         }
-        match hw.xact(x, buf, len) {
+        let XactN { res, bytes: part, pkts: part_pkts, next_pid } = hw.xact_n(x, buf, len);
+        match res {
             XactResult::Ok(n) => {
+                if !intr && x.ep != 0 && n > 0 {
+                    LAST_OK_US.store(mono_us(), Ordering::Relaxed);
+                }
                 if !intr && (naks > 20 || t0.elapsed() > Duration::from_millis(50)) {
                     static L: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if L.fetch_add(1, Ordering::Relaxed) < 60 {
@@ -101,10 +112,14 @@ fn packet_inner(hw: &Hw, x: &Xact, buf: &mut [u8], len: usize, nak_deadline: Opt
                         );
                     }
                 }
-                return Ok(n);
+                return Ok((n, part_pkts, true, next_pid));
             }
             XactResult::Stall => return Err(XferErr::Stall),
             XactResult::Nak => {
+                if part_pkts > 0 {
+                    // Some packets went through before the NAK: report the progress, the caller continues.
+                    return Ok((part, part_pkts, false, next_pid));
+                }
                 naks += 1;
                 if let Some(d) = nak_deadline {
                     if Instant::now() > d {
@@ -115,6 +130,10 @@ fn packet_inner(hw: &Hw, x: &Xact, buf: &mut [u8], len: usize, nak_deadline: Opt
                 if intr {
                     // Interrupt endpoint: poll at a modest fixed interval, like a bInterval of ~16 ms.
                     thread::sleep(Duration::from_millis(16));
+                } else if !intr && x.ep != 0 && mono_us().saturating_sub(LAST_OK_US.load(Ordering::Relaxed)) < 6_000 {
+                    // The stream is running (data within the last few ms): poll again at once instead of sleeping
+                    // a scheduler tick (~2 ms), but let the other direction take the channel in between.
+                    thread::yield_now();
                 } else if naks > 2 {
                     thread::sleep(Duration::from_millis(1));
                 } else {
@@ -140,11 +159,17 @@ fn packet_inner(hw: &Hw, x: &Xact, buf: &mut [u8], len: usize, nak_deadline: Opt
 }
 
 fn packet(hw: &Hw, x: &Xact, buf: &mut [u8], len: usize, nak_deadline: Option<Instant>, gone: &AtomicBool, intr: bool) -> Result<usize, XferErr> {
+    packet_n(hw, x, buf, len, nak_deadline, gone, intr).map(|(n, _, _, _)| n)
+}
+
+/// A (multi-packet) transfer: (bytes, packets, whole transfer done).
+fn packet_n(hw: &Hw, x: &Xact, buf: &mut [u8], len: usize, nak_deadline: Option<Instant>, gone: &AtomicBool, intr: bool) -> Result<(usize, u32, bool, u8), XferErr> {
     let t = Instant::now();
     let r = packet_inner(hw, x, buf, len, nak_deadline, gone, intr);
     if !intr && x.ep != 0 {
         let i = if x.dir_in { 0 } else { 3 };
         ST[i].fetch_add(1, Ordering::Relaxed);
+        ST[i].fetch_add(len.div_ceil(x.mps as usize).max(1) as u64 - 1, Ordering::Relaxed);
         ST[i + 1].fetch_add(len as u64, Ordering::Relaxed);
         ST[i + 2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -244,17 +269,21 @@ pub fn bulk_in(hw: &Hw, dev: &Mutex<Dev>, ep: u8, dci: u8, mps: u16, buf: &mut [
         if remaining == 0 && total != 0 {
             break;
         }
-        let n = remaining.min(mps as usize);
+        // Multi-packet IN needs the DMA engine (FIFO-popping multi-packet IN is not reliable).
+        let n = remaining.min(if hw.is_dma() { MAX_PKTS } else { 1 } * mps as usize);
         let toggle = dev.lock().unwrap().eps.get(&dci).map(|e| e.toggle).unwrap_or(0);
         let x = Xact { addr, ep, dir_in: true, ty: TY_BULK, mps, pid: if toggle == 0 { PID_DATA0 } else { PID_DATA1 }, low_speed: ls };
-        let r = packet(hw, &x, &mut buf[total..], n, None, gone, intr);
+        let r = packet_n(hw, &x, &mut buf[total..], n, None, gone, intr);
         match r {
-            Ok(got) => {
-                if let Some(e) = dev.lock().unwrap().eps.get_mut(&dci) {
-                    e.toggle ^= 1;
+            Ok((got, pkts, done, next_pid)) => {
+                if pkts > 0 {
+                    if let Some(e) = dev.lock().unwrap().eps.get_mut(&dci) {
+                        e.toggle = (next_pid == PID_DATA1) as u8;
+                    }
                 }
                 total += got;
-                if got < mps as usize || got < n {
+                if done && got < n {
+                    // A short packet (or ZLP) ended the transfer.
                     short = true;
                     break;
                 }
@@ -288,15 +317,17 @@ pub fn bulk_out(hw: &Hw, dev: &Mutex<Dev>, ep: u8, dci: u8, mps: u16, data: &[u8
     // A zero-length write sends one ZLP; a multiple of mps gets no trailing ZLP (the caller asks for it explicitly).
     while total < data.len() || (first && data.is_empty()) {
         first = false;
-        let n = (data.len() - total).min(mps as usize);
+        let n = (data.len() - total).min(MAX_PKTS * mps as usize);
         let toggle = dev.lock().unwrap().eps.get(&dci).map(|e| e.toggle).unwrap_or(0);
         let x = Xact { addr, ep, dir_in: false, ty: TY_BULK, mps, pid: if toggle == 0 { PID_DATA0 } else { PID_DATA1 }, low_speed: ls };
-        match packet(hw, &x, &mut buf[total..], n, None, gone, false) {
-            Ok(_) => {
-                if let Some(e) = dev.lock().unwrap().eps.get_mut(&dci) {
-                    e.toggle ^= 1;
+        match packet_n(hw, &x, &mut buf[total..], n, None, gone, false) {
+            Ok((done_bytes, pkts, _, next_pid)) => {
+                if pkts > 0 {
+                    if let Some(e) = dev.lock().unwrap().eps.get_mut(&dci) {
+                        e.toggle = (next_pid == PID_DATA1) as u8;
+                    }
                 }
-                total += n;
+                total += done_bytes;
             }
             Err(XferErr::Stall) => {
                 if let Some(e) = dev.lock().unwrap().eps.get_mut(&dci) {
