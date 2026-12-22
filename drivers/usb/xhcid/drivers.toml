@@ -71,3 +71,16 @@ class = 224 # Wireless controller
 subclass = 1 # RF controller
 protocol = 1 # Bluetooth programming interface
 command = ["btusbd", "$SCHEME", "$PORT", "$IF_NUM"]
+
+# SMSC/Microchip LAN9500/LAN9512/LAN9514 USB 2.0 Ethernet (on-board NIC of the Raspberry Pi 3B: 0424:ec00).
+[[drivers]]
+name = "SMSC LAN95xx Ethernet"
+class = 255 # Vendor specific class
+subclass = -1
+ids = { 0x0424 = [
+    0x9500, # LAN9500
+    0x9505, # LAN9505
+    0x9e00, # LAN9500A
+    0xec00, # LAN9512/LAN9514
+] }
+command = ["smscd", "$SCHEME", "$PORT", "$IF_NUM"]
