@@ -178,6 +178,9 @@ install-base: base $(SYSROOT)/bin/redoxfs
 	if [ -f "$(SRC_DIR)/drivers/usb/xhcid/spawner.enable" ]; then \
 		mkdir -p "$(BUILD_DIR)/initfs/etc" && touch "$(BUILD_DIR)/initfs/etc/xhcid-spawner"; \
 	fi
+# Unique build ID, readable as /scheme/initfs/etc/build_id (old-tracker#52)
+	@mkdir -p "$(BUILD_DIR)/initfs/etc"
+	echo "$$(git -C "$(SRC_DIR)" rev-parse --short=8 HEAD 2>/dev/null || echo nogit)-$$(cat /proc/sys/kernel/random/uuid)" > "$(BUILD_DIR)/initfs/etc/build_id"
 # Build initfs
 	$(CARGO_HOST) run --manifest-path "$(SRC_DIR)/initfs/tools/Cargo.toml" --bin redox-initfs-ar -- \
 		"$(BUILD_DIR)/initfs" "$(TARGET_DIR)/bootstrap" -o "$(BUILD_DIR)/initfs.img"
