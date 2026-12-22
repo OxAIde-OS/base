@@ -48,6 +48,7 @@ const ESDHC_DCR: usize = 0x40C; // u32 (DMA control / snoop on FSL eSDHC)
 const CMD_INHIBIT: u32 = 1 << 0;
 const DAT_INHIBIT: u32 = 1 << 1;
 const ESDHC_PRSSTAT_SDSTB: u32 = 1 << 3;
+const ESDHC_PRSSTAT_DAT0: u32 = 1 << 24;
 const PRSTATE_BWEN: u32 = 1 << 10;
 const PRSTATE_BREN: u32 = 1 << 11;
 const CARD_INSERTED: u32 = 1 << 16;
@@ -601,7 +602,11 @@ impl Sdhci {
         if data.is_some() || matches!(resp, Resp::R1b) {
             inhibit |= DAT_INHIBIT;
         }
-        self.wait("command line", 1000, |s| s.r32(PRESENT_STATE) & inhibit == 0)?;
+        let pre_state = self.r32(PRESENT_STATE);
+        self.wait("command line", 1000, |s| {
+            let st = s.r32(PRESENT_STATE);
+            st & inhibit == 0 && (!s.is_esdhc || inhibit & DAT_INHIBIT == 0 || st & ESDHC_PRSSTAT_DAT0 != 0)
+        })?;
         self.w32(INT_STATUS, 0xFFFF_FFFF);
         self.w32(ARGUMENT, arg);
         let mut cmd = (index << 8) | resp.bits();
@@ -633,7 +638,7 @@ impl Sdhci {
         if r.is_err() || status & err_mask != 0 {
             let state = self.r32(PRESENT_STATE);
             log::warn!(
-                "sdhcid: CMD{} arg {arg:#010x} error: status={status:#010x}, state={state:#010x}",
+                "sdhcid: CMD{} arg {arg:#010x} error: status={status:#010x}, state={state:#010x} (pre={pre_state:#010x})",
                 index
             );
             self.w32(INT_STATUS, 0xFFFF_FFFF);
@@ -675,6 +680,14 @@ impl Sdhci {
             return Err(r.err().unwrap_or_else(|| Error::new(EIO)));
         }
         self.w32(INT_STATUS, INT_XFER_COMPLETE);
+        if self.is_esdhc {
+            // Wait for Auto-CMD12 and card DAT0 busy programming to clear before
+            // the next command can be issued (NXP eSDHC PRSSTAT_DAT0).
+            self.wait("esdhc transfer idle", 2000, |s| {
+                let st = s.r32(PRESENT_STATE);
+                st & (CMD_INHIBIT | DAT_INHIBIT) == 0 && st & ESDHC_PRSSTAT_DAT0 != 0
+            })?;
+        }
         Ok(())
     }
 
