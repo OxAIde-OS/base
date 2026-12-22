@@ -36,15 +36,33 @@ const INT_STATUS: usize = 0x30; // u32: normal (low) + error (high)
 const INT_STATUS_ENABLE: usize = 0x34; // u32
 const INT_SIGNAL_ENABLE: usize = 0x38; // u32
 const CAPABILITIES: usize = 0x40; // u32 (low half)
+const ESDHC_WML: usize = 0x44; // u32 (watermark level on FSL eSDHC)
 const ADMA_ERROR_STATUS: usize = 0x54; // u8
 const ADMA_SYS_ADDR: usize = 0x58; // u32 (low half)
 const ADMA_SYS_ADDR_HI: usize = 0x5C; // u32 (high half)
+const ESDHC_HOST_VERSION: usize = 0xFC; // u32 (HOSTVER on FSL eSDHC)
 const HOST_VERSION: usize = 0xFE; // u16
+const ESDHC_DCR: usize = 0x40C; // u32 (DMA control / snoop on FSL eSDHC)
 
 // PRESENT_STATE
 const CMD_INHIBIT: u32 = 1 << 0;
 const DAT_INHIBIT: u32 = 1 << 1;
+const ESDHC_PRSSTAT_SDSTB: u32 = 1 << 3;
+const PRSTATE_BWEN: u32 = 1 << 10;
+const PRSTATE_BREN: u32 = 1 << 11;
 const CARD_INSERTED: u32 = 1 << 16;
+
+// NXP/Freescale eSDHC specifics
+const ESDHC_PROCTL_EMODE_LE: u32 = 1 << 5;
+const ESDHC_PROCTL_DTW_4BIT: u32 = 1 << 1;
+const ESDHC_PROCTL_DTW_MASK: u32 = 0b11 << 1;
+const ESDHC_SYSCTL_SDCLKEN: u32 = 1 << 3;
+const ESDHC_SYSCTL_INITA: u32 = 1 << 27;
+const ESDHC_SYSCTL_DTOCV_DEFAULT: u32 = 0xE << 16;
+const ESDHC_DCR_SNOOP: u32 = 1 << 6;
+/// Watermark words per PIO FIFO fill/drain cycle (16 words = 64 bytes).
+const ESDHC_WML_WORDS: usize = 16;
+const ESDHC_INT_ERROR_MASK: u32 = 0x117F_0000;
 
 // INT_STATUS
 const INT_CMD_COMPLETE: u32 = 1 << 0;
@@ -292,6 +310,9 @@ pub struct Sdhci {
     blocks: u64,
     dma: Option<AdmaState>,
     quirk_32bit: bool,
+    quirk_write_delay: bool,
+    is_esdhc: bool,
+    esdhc_be: bool,
     shadow_blksz_and_count: Cell<u32>,
     need_update_blk: Cell<bool>,
     shadow_cmd_and_mode: Cell<u32>,
@@ -415,12 +436,37 @@ impl Sdhci {
             unsafe { ptr::write_volatile(self.base.add(reg) as *mut u16, v) }
         }
     }
+    fn error_mask(&self) -> u32 {
+        if self.is_esdhc { ESDHC_INT_ERROR_MASK } else { INT_ERROR }
+    }
+
+    fn esdhc_clock_dividers(base_clock: u32, hz: u32) -> (u32, u32) {
+        if base_clock <= hz {
+            return (0, 0);
+        }
+        // sdhc_clk = base_clock / (prescaler * (dvs + 1)), where
+        // prescaler = if sdclkfs == 0 { 1 } else { sdclkfs * 2 } for power-of-2 sdclkfs.
+        let mut prescaler = 2u32;
+        if base_clock / 16 > hz {
+            while prescaler < 256 && (base_clock / prescaler) > (hz * 16) {
+                prescaler *= 2;
+            }
+        }
+        let mut dvs = 1u32;
+        while dvs < 16 && (base_clock / (dvs * prescaler)) > hz {
+            dvs += 1;
+        }
+        (prescaler >> 1, dvs - 1)
+    }
+
     fn r32(&self, reg: usize) -> u32 {
-        unsafe { ptr::read_volatile(self.base.add(reg) as *const u32) }
+        let v = unsafe { ptr::read_volatile(self.base.add(reg) as *const u32) };
+        if self.esdhc_be { v.swap_bytes() } else { v }
     }
     fn w32(&self, reg: usize, v: u32) {
-        unsafe { ptr::write_volatile(self.base.add(reg) as *mut u32, v) };
-        if self.quirk_32bit {
+        let raw = if self.esdhc_be { v.swap_bytes() } else { v };
+        unsafe { ptr::write_volatile(self.base.add(reg) as *mut u32, raw) };
+        if self.quirk_write_delay {
             let clk = self.sd_clock().max(100_000);
             let delay_us = (((2 * 1_000_000) / clk) + 1).max(10);
             let start = Instant::now();
@@ -478,12 +524,40 @@ impl Sdhci {
     }
 
     fn reset(&self, bits: u8) -> Result<()> {
+        if self.is_esdhc {
+            let mask = u32::from(bits) << 24;
+            self.w32(CLOCK_CONTROL, self.r32(CLOCK_CONTROL) | mask);
+            return self.wait("reset", 100, |s| s.r32(CLOCK_CONTROL) & mask == 0);
+        }
         self.w8(SOFTWARE_RESET, bits);
         self.wait("reset", 100, |s| s.r8(SOFTWARE_RESET) & bits == 0)
     }
 
     /// Set the SD clock to at most `hz`.
     pub fn set_clock(&self, hz: u32) -> Result<()> {
+        if self.is_esdhc {
+            let (sdclkfs, dvs) = Self::esdhc_clock_dividers(self.base_clock, hz);
+            let upper = self.r32(CLOCK_CONTROL) & 0xFFF0_0000;
+            let cfg = upper | ESDHC_SYSCTL_DTOCV_DEFAULT | (sdclkfs << 8) | (dvs << 4);
+            self.w32(CLOCK_CONTROL, cfg);
+            self.wait("esdhc clock stable", 100, |s| {
+                s.r32(PRESENT_STATE) & ESDHC_PRSSTAT_SDSTB != 0
+            })?;
+            self.w32(CLOCK_CONTROL, cfg | ESDHC_SYSCTL_SDCLKEN);
+            self.wait("esdhc sd clock enable", 100, |s| {
+                s.r32(PRESENT_STATE) & ESDHC_PRSSTAT_SDSTB != 0
+            })?;
+            let actual = self.sd_clock();
+            log::debug!(
+                "sdhcid: eSDHC clock {} Hz (base {}, sdclkfs {}, dvs {})",
+                actual,
+                self.base_clock,
+                sdclkfs,
+                dvs
+            );
+            thread::sleep(Duration::from_millis(1));
+            return Ok(());
+        }
         self.w16(CLOCK_CONTROL, 0);
         let div: u32 = if self.base_clock <= hz {
             0
@@ -510,6 +584,13 @@ impl Sdhci {
 
     /// The SD clock currently programmed in CLOCK_CONTROL.
     fn sd_clock(&self) -> u32 {
+        if self.is_esdhc {
+            let c = self.r32(CLOCK_CONTROL);
+            let sdclkfs = (c >> 8) & 0xFF;
+            let dvs = (c >> 4) & 0xF;
+            let prescaler = if sdclkfs == 0 { 1 } else { sdclkfs * 2 };
+            return self.base_clock / (prescaler * (dvs + 1));
+        }
         let c = u32::from(self.r16(CLOCK_CONTROL));
         let div = if self.version >= 2 { ((c >> 8) & 0xFF) | (((c >> 6) & 0x3) << 8) } else { (c >> 8) & 0xFF };
         if div == 0 { self.base_clock } else { self.base_clock / (2 * div) }
@@ -544,11 +625,12 @@ impl Sdhci {
         }
 
         let mut status = 0;
+        let err_mask = self.error_mask();
         let r = self.wait_irq("command complete", 1000, |s| {
             status = s.r32(INT_STATUS);
-            status & (INT_CMD_COMPLETE | INT_ERROR) != 0
+            status & (INT_CMD_COMPLETE | err_mask) != 0
         });
-        if r.is_err() || status & INT_ERROR != 0 {
+        if r.is_err() || status & err_mask != 0 {
             let state = self.r32(PRESENT_STATE);
             log::warn!(
                 "sdhcid: CMD{} arg {arg:#010x} error: status={status:#010x}, state={state:#010x}",
@@ -561,18 +643,25 @@ impl Sdhci {
         self.w32(INT_STATUS, INT_CMD_COMPLETE);
         let out = [self.r32(RESPONSE), self.r32(RESPONSE + 4), self.r32(RESPONSE + 8), self.r32(RESPONSE + 12)];
         if matches!(resp, Resp::R1b) {
-            self.wait_xfer_complete()?;
+            if self.is_esdhc {
+                self.wait("esdhc R1b busy clear", 2000, |s| {
+                    s.r32(PRESENT_STATE) & (CMD_INHIBIT | DAT_INHIBIT) == 0
+                })?;
+            } else {
+                self.wait_xfer_complete()?;
+            }
         }
         Ok(out)
     }
 
     fn wait_xfer_complete(&self) -> Result<()> {
         let mut status = 0;
+        let err_mask = self.error_mask();
         let r = self.wait_irq("transfer complete", 2000, |s| {
             status = s.r32(INT_STATUS);
-            status & (INT_XFER_COMPLETE | INT_ERROR) != 0
+            status & (INT_XFER_COMPLETE | err_mask) != 0
         });
-        if r.is_err() || status & INT_ERROR != 0 {
+        if r.is_err() || status & err_mask != 0 {
             let adma_err = self.r8(ADMA_ERROR_STATUS);
             let state = self.r32(PRESENT_STATE);
             log::warn!(
@@ -599,12 +688,44 @@ impl Sdhci {
     /// Reset the controller, power the bus and run the 400 kHz
     /// identification clock: everything before the first card command.
     pub fn controller(base: *mut u8, dt_clock: Option<u32>, irq: Option<IrqWait>) -> Result<Self> {
-        let signals = if irq.is_some() { INT_SIGNALS } else { 0 };
-        let quirk_32bit = std::env::var("SDHCI_BCM2835").is_ok()
-            || dt_interface::DtDevice::from_env().map_or(false, |dev| {
+        let dt_dev = dt_interface::DtDevice::from_env();
+        let is_bcm2835 = std::env::var("SDHCI_BCM2835").is_ok()
+            || dt_dev.as_ref().map_or(false, |dev| {
                 dev.compatible.iter().any(|c| c == "brcm,bcm2835-sdhci" || c == "brcm,bcm2835-mmc")
             });
-        let initial_clock = if quirk_32bit { 250_000_000 } else { 0 };
+        let is_esdhc = dt_dev.as_ref().map_or(false, |dev| {
+            dev.compatible.iter().any(|c| c == "fsl,ls1046a-esdhc" || c == "fsl,esdhc")
+        });
+        let is_ls1046a_esdhc = dt_dev.as_ref().map_or(false, |dev| {
+            dev.compatible.iter().any(|c| c == "fsl,ls1046a-esdhc")
+        });
+        let esdhc_be = if is_esdhc {
+            let little_endian = dt_dev
+                .as_ref()
+                .and_then(|dev| {
+                    let dtb = dt_interface::read_dtb().ok()?;
+                    let tree = dt_interface::Tree::parse(&dtb).ok()?;
+                    let node = tree.find_path(&dev.path)?;
+                    Some(tree.nodes[node].props.iter().any(|(k, _)| *k == "little-endian"))
+                })
+                .unwrap_or(false);
+            !little_endian
+        } else {
+            false
+        };
+        let quirk_32bit = is_bcm2835 || is_esdhc;
+        let signals = if irq.is_some() {
+            INT_SIGNALS | if is_esdhc { ESDHC_INT_ERROR_MASK } else { 0 }
+        } else {
+            0
+        };
+        let initial_clock = if is_bcm2835 {
+            250_000_000
+        } else if is_esdhc {
+            700_000_000
+        } else {
+            0
+        };
         let mut this = Self {
             irq: irq.map(RefCell::new),
             base,
@@ -615,25 +736,50 @@ impl Sdhci {
             blocks: 0,
             dma: None,
             quirk_32bit,
+            quirk_write_delay: is_bcm2835,
+            is_esdhc,
+            esdhc_be,
             shadow_blksz_and_count: Cell::new(0),
             need_update_blk: Cell::new(false),
             shadow_cmd_and_mode: Cell::new(0),
             func_block_sizes: [512; 8],
         };
         this.reset(RESET_ALL)?;
-        this.version = this.r16(HOST_VERSION) & 0xFF;
+        if is_esdhc {
+            // Configure LE data byte ordering on CCSR eSDHC, cache snoop, and 64B PIO watermarks.
+            this.w32(HOST_CONTROL1, ESDHC_PROCTL_EMODE_LE);
+            this.w32(ESDHC_DCR, this.r32(ESDHC_DCR) | ESDHC_DCR_SNOOP);
+            let wml = (ESDHC_WML_WORDS as u32) | ((ESDHC_WML_WORDS as u32) << 16);
+            this.w32(ESDHC_WML, wml);
+            this.version = (this.r32(ESDHC_HOST_VERSION) & 0xFF) as u16;
+        } else {
+            this.version = this.r16(HOST_VERSION) & 0xFF;
+        }
         let caps = this.r32(CAPABILITIES);
         let caps_clock = ((caps >> 8) & 0xFF) * 1_000_000;
-        this.base_clock = dt_clock.filter(|&c| c != 0).unwrap_or(caps_clock);
-        if this.base_clock == 0 && quirk_32bit {
+        // On LS1046A FRWY (HWA_CGA_M2_CLK_SEL=1, CGA_PLL2=1400 MHz), eSDHC input
+        // clock is 700 MHz (U-Boot uses /14 for 50 MHz), but U-Boot's FDT fixup
+        // injects clock-frequency = 300 MHz (platform/2), which would overclock SD.
+        let effective_dt_clock = if is_ls1046a_esdhc && dt_clock == Some(300_000_000) {
+            log::info!("sdhcid: ignoring LS1046A DTB clock-frequency 300 MHz; using 700 MHz CGA2/2");
+            Some(700_000_000)
+        } else {
+            dt_clock
+        };
+        this.base_clock = effective_dt_clock.filter(|&c| c != 0).unwrap_or(caps_clock);
+        if this.base_clock == 0 && is_bcm2835 {
             this.base_clock = 250_000_000;
             log::info!("sdhcid: base clock fell back to 250 MHz for BCM2835 SDHCI");
+        } else if this.base_clock == 0 && is_esdhc {
+            this.base_clock = 700_000_000;
+            log::info!("sdhcid: base clock fell back to 700 MHz for FSL eSDHC");
         }
         log::info!(
-            "sdhcid: SDHCI spec v{}, capabilities {:#010x}, base clock {} Hz",
+            "sdhcid: SDHCI spec v{}, capabilities {:#010x}, base clock {} Hz{}",
             this.version + 1,
             caps,
-            this.base_clock
+            this.base_clock,
+            if is_esdhc { " (eSDHC)" } else { "" }
         );
         if this.base_clock == 0 {
             log::error!("sdhcid: unknown base clock (no clock-frequency, capabilities say 0)");
@@ -643,13 +789,25 @@ impl Sdhci {
             log::warn!("sdhcid: no card detected (trying anyway)");
         }
 
-        // 3.3 V, bus power on
-        this.w8(POWER_CONTROL, (0b111 << 1) | 1);
-        this.w8(TIMEOUT_CONTROL, 0x0E);
+        if !is_esdhc {
+            // 3.3 V, bus power on
+            this.w8(POWER_CONTROL, (0b111 << 1) | 1);
+            this.w8(TIMEOUT_CONTROL, 0x0E);
+        }
         this.w32(INT_STATUS_ENABLE, 0xFFFF_FFFF);
         this.w32(INT_SIGNAL_ENABLE, signals);
-        this.w8(HOST_CONTROL1, 0); // 1-bit, default speed
+        if is_esdhc {
+            this.w32(HOST_CONTROL1, ESDHC_PROCTL_EMODE_LE); // 1-bit, default speed
+        } else {
+            this.w8(HOST_CONTROL1, 0); // 1-bit, default speed
+        }
         this.set_clock(400_000)?;
+        if is_esdhc {
+            this.w32(CLOCK_CONTROL, this.r32(CLOCK_CONTROL) | ESDHC_SYSCTL_INITA);
+            let _ = this.wait("esdhc init clocks", 50, |s| {
+                s.r32(CLOCK_CONTROL) & ESDHC_SYSCTL_INITA == 0
+            });
+        }
         thread::sleep(Duration::from_millis(10));
         Ok(this)
     }
@@ -689,14 +847,22 @@ impl Sdhci {
         this.command(7, this.rca << 16, Resp::R1b, None)?; // select: transfer state
         // 4-bit bus
         this.app_command(6, 2, Resp::R1)?;
-        this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 1));
+        if this.is_esdhc {
+            let proctl = (this.r32(HOST_CONTROL1) & !ESDHC_PROCTL_DTW_MASK) | ESDHC_PROCTL_DTW_4BIT;
+            this.w32(HOST_CONTROL1, proctl);
+        } else {
+            this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 1));
+        }
         if !this.high_capacity {
             this.command(16, BLOCK as u32, Resp::R1, None)?;
         }
         // High speed (50 MHz) when the card, the host and the bus allow it.
         let host_hs = caps & CAPS_HIGH_SPEED != 0;
         let mode = if host_hs && this.enable_high_speed() {
-            this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 2));
+            if !this.is_esdhc {
+                // On eSDHC, bit 2 of PROCTL is 8-bit bus width, not high speed enable.
+                this.w8(HOST_CONTROL1, this.r8(HOST_CONTROL1) | (1 << 2));
+            }
             this.set_clock(50_000_000)?;
             "high speed"
         } else {
@@ -854,28 +1020,63 @@ impl Sdhci {
         self.command(index, self.card_address(block), Resp::R1, Some(mode))?;
 
         let ready = if read { INT_BUF_READ_READY } else { INT_BUF_WRITE_READY };
+        let ready_state = if read { PRSTATE_BREN } else { PRSTATE_BWEN };
+        let err_mask = self.error_mask();
         for b in 0..count {
             let mut status = 0;
-            self.wait_irq("buffer ready", 1000, |s| {
+            let r = self.wait_irq("buffer ready", 1000, |s| {
                 status = s.r32(INT_STATUS);
-                status & (ready | INT_ERROR) != 0
-            })?;
-            if status & INT_ERROR != 0 {
-                log::warn!("sdhcid: CMD{index} block {}: status {:#010x}", block + b as u64, status);
+                if status & err_mask != 0 {
+                    return true;
+                }
+                if s.is_esdhc {
+                    s.r32(PRESENT_STATE) & ready_state != 0
+                } else {
+                    status & ready != 0
+                }
+            });
+            if r.is_err() || status & err_mask != 0 {
+                log::warn!(
+                    "sdhcid: CMD{index} blk {block}+{b}/{count} buffer error: status={status:#010x}, state={:#010x}",
+                    self.r32(PRESENT_STATE)
+                );
                 self.w32(INT_STATUS, 0xFFFF_FFFF);
                 let _ = self.reset(RESET_CMD | RESET_DAT);
-                return Err(Error::new(EIO));
+                return Err(r.err().unwrap_or_else(|| Error::new(EIO)));
             }
             self.w32(INT_STATUS, ready);
             let words = unsafe { buf.add(b * BLOCK) } as *mut u32;
-            for w in 0..BLOCK / 4 {
-                unsafe {
-                    if read {
-                        ptr::write_unaligned(words.add(w), self.r32(BUFFER));
-                    } else {
-                        self.w32(BUFFER, ptr::read_unaligned(words.add(w)));
+            let total_words = BLOCK / 4;
+            let chunk_words = if self.is_esdhc { ESDHC_WML_WORDS } else { total_words };
+            let mut w = 0;
+            while w < total_words {
+                if self.is_esdhc && w > 0 {
+                    let mut err_status = 0;
+                    let wr = self.wait("esdhc fifo ready", 1000, |s| {
+                        err_status = s.r32(INT_STATUS);
+                        (err_status & err_mask != 0) || (s.r32(PRESENT_STATE) & ready_state != 0)
+                    });
+                    if wr.is_err() || err_status & err_mask != 0 {
+                        log::warn!(
+                            "sdhcid: CMD{index} blk {block}+{b}/{count} w={w} fifo fail: status={err_status:#010x}, state={:#010x}",
+                            self.r32(PRESENT_STATE)
+                        );
+                        self.w32(INT_STATUS, 0xFFFF_FFFF);
+                        let _ = self.reset(RESET_CMD | RESET_DAT);
+                        return Err(wr.err().unwrap_or_else(|| Error::new(EIO)));
                     }
                 }
+                let end = (w + chunk_words).min(total_words);
+                for idx in w..end {
+                    unsafe {
+                        if read {
+                            ptr::write_unaligned(words.add(idx), self.r32(BUFFER));
+                        } else {
+                            self.w32(BUFFER, ptr::read_unaligned(words.add(idx)));
+                        }
+                    }
+                }
+                w = end;
             }
         }
         self.wait_xfer_complete()
@@ -1759,12 +1960,14 @@ impl Sdhci {
         self.w16(BLOCK_SIZE, 64);
         self.w16(BLOCK_COUNT, 1);
         self.command(6, arg, Resp::R1, Some(XFER_BLOCK_COUNT_EN | XFER_READ))?;
+        let err_mask = self.error_mask();
         let mut status = 0;
         self.wait_irq("CMD6 status", 1000, |s| {
             status = s.r32(INT_STATUS);
-            status & (INT_BUF_READ_READY | INT_ERROR) != 0
+            (status & (INT_BUF_READ_READY | err_mask) != 0)
+                || (s.is_esdhc && (s.r32(PRESENT_STATE) & PRSTATE_BREN != 0))
         })?;
-        if status & INT_ERROR != 0 {
+        if status & err_mask != 0 {
             self.w32(INT_STATUS, 0xFFFF_FFFF);
             let _ = self.reset(RESET_CMD | RESET_DAT);
             return Err(Error::new(EIO));
@@ -1976,6 +2179,9 @@ mod tests {
             blocks: 0,
             dma: None,
             quirk_32bit: true,
+            quirk_write_delay: true,
+            is_esdhc: false,
+            esdhc_be: false,
             shadow_blksz_and_count: Cell::new(0),
             need_update_blk: Cell::new(false),
             shadow_cmd_and_mode: Cell::new(0),
@@ -2050,5 +2256,35 @@ mod tests {
         assert_eq!(addrs[1], (0xa000, 8192));
         assert_eq!(addrs[2], (0xc000, 8192));
         assert_eq!(addrs[3], (0xe000, 8192));
+    }
+
+    #[test]
+    fn test_esdhc_be_and_clock_dividers() {
+        assert_eq!(Sdhci::esdhc_clock_dividers(700_000_000, 50_000_000), (1, 6));
+        assert_eq!(Sdhci::esdhc_clock_dividers(700_000_000, 25_000_000), (1, 13));
+        assert_eq!(Sdhci::esdhc_clock_dividers(700_000_000, 400_000), (64, 13));
+
+        let mut mock_regs = [0u32; 64];
+        let sdhci = Sdhci {
+            irq: None,
+            base: mock_regs.as_mut_ptr() as *mut u8,
+            base_clock: 700_000_000,
+            version: 2,
+            rca: 0,
+            high_capacity: false,
+            blocks: 0,
+            dma: None,
+            quirk_32bit: true,
+            quirk_write_delay: false,
+            is_esdhc: true,
+            esdhc_be: true,
+            shadow_blksz_and_count: Cell::new(0),
+            need_update_blk: Cell::new(false),
+            shadow_cmd_and_mode: Cell::new(0),
+            func_block_sizes: [512; 8],
+        };
+        sdhci.w32(CLOCK_CONTROL, 0x000E_0168);
+        assert_eq!(mock_regs[CLOCK_CONTROL / 4], 0x6801_0E00);
+        assert_eq!(sdhci.sd_clock(), 50_000_000);
     }
 }
