@@ -475,6 +475,9 @@ impl<const N: usize> Xhci<N> {
             },
             XhciEndpCtlReq::Reset { no_clear_feature } => match ep_if_state {
                 EndpIfState::Init => {
+                    // Release port_states write guard before get_endp_status / reset_endpoint
+                    // / restart_endpoint lock the same entry (avoids self-deadlock).
+                    drop(port_state);
                     self.on_req_reset_device(port_num, endp_num, !no_clear_feature)
                         .await?
                 }
