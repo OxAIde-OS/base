@@ -421,6 +421,12 @@ fn intr_loop(mut intr_in: XhciEndpHandle, link_up: Arc<AtomicBool>) {
     }
 }
 
+fn set_nonblock(fd: std::os::fd::RawFd) {
+    if let Err(err) = syscall::fcntl(fd as usize, syscall::F_SETFL, syscall::O_NONBLOCK) {
+        log::warn!("cdcecmd: cannot set O_NONBLOCK on pipe fd {fd}: {err}");
+    }
+}
+
 fn daemon(daemon: daemon::Daemon) -> ! {
     const USAGE: &str = "usage: cdcecmd <scheme> <port> <interface>";
     let mut args = env::args().skip(1);
@@ -539,6 +545,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     }
 
     let (mut rx_wake_r, rx_wake_w) = std::io::pipe().expect("cdcecmd: create rx wake pipe");
+    // The event loop reads these pipes after an event; a second event for bytes that were already drained would
+    // otherwise block the whole loop (and the netstack write waiting on it) until the next frame/tick arrives.
+    set_nonblock(rx_wake_r.as_raw_fd());
+    set_nonblock(rx_wake_w.as_raw_fd());
     let rx_queue = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
     let rx_q = Arc::clone(&rx_queue);
     thread::Builder::new()
@@ -547,6 +557,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         .expect("cdcecmd: spawn rx thread");
 
     let (mut tick_r, mut tick_w) = std::io::pipe().expect("cdcecmd: create tick pipe");
+    set_nonblock(tick_r.as_raw_fd());
     thread::Builder::new()
         .name("cdcecmd-stats".into())
         .spawn(move || loop {
