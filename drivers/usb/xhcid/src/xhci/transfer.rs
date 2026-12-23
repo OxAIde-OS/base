@@ -106,6 +106,7 @@ impl<const N: usize> Xhci<N> {
             }
         };
         let event_trb = trbs.event_trb;
+        crate::req_track::set_stage("command: completed");
         let command_trb = trbs.src_trb.expect("Command completion event TRBs shall always have a valid pointer to a valid source command TRB");
 
         assert_eq!(
