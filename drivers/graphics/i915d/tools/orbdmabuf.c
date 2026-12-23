@@ -78,9 +78,13 @@ int main(void) {
         close(fd);
         printf("orbdmabuf: slot %d attached (fourcc %#x modifier %#llx stride %d)\n", i, fourcc, (unsigned long long)mod, stride);
     }
-    const char *vs = "attribute vec2 pos; varying vec2 uv; void main(){ uv = pos*0.5+0.5; gl_Position = vec4(pos,0.,1.); }";
+    const char *vs = "attribute vec2 pos; varying vec2 uv; void main(){ uv = pos*0.5+0.5; gl_Position = vec4(pos.x,-pos.y,0.,1.); }"; /* y flipped: the window path shows memory row 0 first */
     const char *fs = "precision mediump float; varying vec2 uv; uniform float t; void main(){ float bar = step(abs(uv.x - fract(t)), 0.02);"
-                     "gl_FragColor = vec4(uv.x*(1.0-bar), uv.y*(1.0-bar), 0.3+0.7*bar, 1.0); }";
+                     "vec4 c = vec4(uv.x*(1.0-bar), uv.y*(1.0-bar), 0.3+0.7*bar, 1.0);"
+                     "if (uv.x > 0.92 && uv.y > 0.92) c = vec4(1.0, 0.0, 0.0, 1.0); /* pure red: top-right */\n"
+                     "if (uv.x > 0.92 && uv.y < 0.08) c = vec4(0.0, 0.0, 1.0, 1.0); /* pure blue: bottom-right */\n"
+                     "if (uv.x < 0.08 && uv.y > 0.92) c = vec4(1.0, 1.0, 1.0, 1.0); /* white: top-left */\n"
+                     "gl_FragColor = c; }";
     prog = glCreateProgram();
     GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
     glShaderSource(v, 1, &vs, NULL); glCompileShader(v); glShaderSource(f, 1, &fs, NULL); glCompileShader(f);
