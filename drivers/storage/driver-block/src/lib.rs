@@ -311,8 +311,22 @@ impl<T: Disk> DiskScheme<T> {
         };
 
         let cap_id = inner.scheme_root().expect("failed to get this scheme root");
-        register_scheme_inner(&socket, &inner.scheme_name, cap_id)
-            .expect("failed to register disk scheme root");
+        // A previous instance for the same device (unplug and replug) may still be tearing its scheme down:
+        // retry on EEXIST for a few seconds instead of dying at once.
+        let mut attempts = 0;
+        loop {
+            match register_scheme_inner(&socket, &inner.scheme_name, cap_id) {
+                Ok(_) => break,
+                Err(err) if err.errno == syscall::EEXIST && attempts < 50 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(err) => {
+                    eprintln!("failed to register disk scheme root {}: {err}", inner.scheme_name);
+                    std::process::exit(1);
+                }
+            }
+        }
 
         if let Some(daemon) = daemon {
             daemon.ready();

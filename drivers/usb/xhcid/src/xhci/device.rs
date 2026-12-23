@@ -304,7 +304,18 @@ impl<const N: usize> Xhci<N> {
                 match child.kill() {
                     Ok(()) => {
                         debug!("killed driver process {} for port {}", child.id(), port_id);
-                        match child.try_wait() {
+                        // Reap the child: a killed but unreaped driver stays a zombie that keeps its scheme
+                        // (e.g. disk.usb-...-scsi) registered, so a re-plugged device's driver then failed with
+                        // EEXIST. Poll for up to 2 s instead of a single try_wait right after kill.
+                        let mut waited = child.try_wait();
+                        for _ in 0..200 {
+                            if !matches!(waited, Ok(None)) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            waited = child.try_wait();
+                        }
+                        match waited {
                             Ok(status_opt) => match status_opt {
                                 Some(status) => {
                                     debug!(
