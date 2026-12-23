@@ -105,6 +105,7 @@ impl<const N: usize> Xhci<N> {
     }
 
     fn spawn_drivers_for(&self, port: PortId, only_if: Option<u8>) -> Result<()> {
+        self.wait_for_zombies(port);
         // TODO: There should probably be a way to select alternate interfaces, and not just the
         // first one.
         // TODO: Now that there are some good error crates, I don't think errno.h error codes are
