@@ -106,6 +106,43 @@ impl<K: Hash + Eq, V: 'static> CHashMap<K, V> {
         let v = slot.write().unwrap_or_else(|e| e.into_inner()).take();
         v
     }
+
+    /// Detach `key` from the table immediately and wait up to `timeout` for
+    /// existing guards to drop. Uses `yield_now` to avoid timed kernel sleeps.
+    pub fn remove_timeout(&self, key: &K, timeout: std::time::Duration) -> RemoveResult<V> {
+        let Some(slot) = self.table.write().unwrap_or_else(|e| e.into_inner()).remove(key) else {
+            return RemoveResult::Missing;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match slot.try_write() {
+                Ok(mut guard) => {
+                    return match guard.take() {
+                        Some(v) => RemoveResult::Removed(v),
+                        None => RemoveResult::Missing,
+                    };
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    return match e.into_inner().take() {
+                        Some(v) => RemoveResult::Removed(v),
+                        None => RemoveResult::Missing,
+                    };
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return RemoveResult::Busy;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+}
+
+pub enum RemoveResult<V> {
+    Removed(V),
+    Missing,
+    Busy,
 }
 
 pub struct ReadGuard<'a, K, V: 'static> {

@@ -246,13 +246,24 @@ impl<const N: usize> Xhci<N> {
         self.restart_endpoint(port_num, endp_num).await?;
 
         if clear_feature {
+            let endp_addr = {
+                let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
+                if endp_num.get() == 0 {
+                    0u8
+                } else {
+                    port_state
+                        .get_endp_desc(endp_num)
+                        .ok_or(Error::new(EBADFD))?
+                        .address
+                }
+            };
             self.device_req_no_data(
                 port_num,
                 usb::Setup {
                     kind: 0b0000_0010, // endpoint recipient
                     request: 0x01,     // CLEAR_FEATURE
                     value: 0x00,       // ENDPOINT_HALT
-                    index: 0,          // TODO: interface num
+                    index: u16::from(endp_addr),
                     length: 0,
                 },
             )
@@ -261,52 +272,27 @@ impl<const N: usize> Xhci<N> {
         Ok(())
     }
     pub async fn restart_endpoint(&self, port_num: PortId, endp_num: EndpNum) -> Result<()> {
-        let mut port_state = self
-            .port_states
-            .get_mut(&port_num)
-            .ok_or(Error::new(EBADFD))?;
-        let slot = port_state.slot;
-
-        let mut endpoint_state = port_state
-            .endpoint_states
-            .get_mut(&endp_num)
-            .ok_or(Error::new(EBADFD))?;
-
-        let (has_streams, ring) = match &mut endpoint_state.transfer {
-            &mut RingOrStreams::Ring(ref mut ring) => (false, ring),
-            &mut RingOrStreams::Streams(ref mut arr) => {
-                (true, arr.rings.get_mut(&1).ok_or(Error::new(EBADFD))?)
-            }
-        };
-
-        let (cmd, cycle) = ring.next();
-        cmd.transfer_no_op(0, false, false, false, cycle);
-
-        let deque_ptr_and_cycle = ring.register();
-
-        let doorbell = if endp_num.get() != 0 {
-            let endp_desc = port_state
-                .dev_desc
-                .as_ref()
-                .unwrap()
-                .config_descs
-                .get(0)
-                .ok_or(Error::new(EIO))?
-                .interface_descs
-                .get(0)
-                .ok_or(Error::new(EIO))?
-                .endpoints
-                .get(endp_num.index().unwrap())
+        // Move the TR dequeue pointer past the failed TD before ringing the
+        // doorbell (xHCI 4.6.8/4.6.10). Ringing first re-executed the stalled
+        // TRB, producing an orphaned error event. Release the port_states
+        // guard before awaiting set_tr_deque_ptr, which re-locks port_states.
+        let deque_ptr_and_cycle = {
+            let mut port_state = self
+                .port_states
+                .get_mut(&port_num)
                 .ok_or(Error::new(EBADFD))?;
-
-            let stream_id = 1u16;
-
-            Self::endp_doorbell(endp_num, endp_desc, if has_streams { stream_id } else { 0 })
-        } else {
-            Self::def_control_endp_doorbell()
+            let endpoint_state = port_state
+                .endpoint_states
+                .get_mut(&endp_num)
+                .ok_or(Error::new(EBADFD))?;
+            let ring = match &mut endpoint_state.transfer {
+                RingOrStreams::Ring(ref mut ring) => ring,
+                RingOrStreams::Streams(ref mut arr) => {
+                    arr.rings.get_mut(&1).ok_or(Error::new(EBADFD))?
+                }
+            };
+            ring.register()
         };
-
-        self.dbs.lock().unwrap()[slot as usize].write(doorbell);
 
         self.set_tr_deque_ptr(port_num, endp_num, deque_ptr_and_cycle)
             .await?;
@@ -488,6 +474,8 @@ impl<const N: usize> Xhci<N> {
             XhciEndpCtlReq::Transfer { direction, count } => match ep_if_state {
                 state @ EndpIfState::Init => {
                     if direction == XhciEndpCtlDirection::NoData {
+                        // Drop the port_states guard before transfer() locks it again.
+                        drop(port_state);
                         // Yield the result directly because no bytes have to be sent or received
                         // beforehand.
                         let (completion_code, bytes_transferred, _, _) = self
@@ -689,28 +677,32 @@ impl<const N: usize> Xhci<N> {
         endp_num: EndpNum,
         buf: &mut [u8],
     ) -> Result<usize> {
-        let port_state = &mut self
-            .port_states
-            .get_mut(&port_num)
-            .ok_or(Error::new(EBADF))?;
+        let res: XhciEndpCtlRes = {
+            let mut port_state = self
+                .port_states
+                .get_mut(&port_num)
+                .ok_or(Error::new(EBADF))?;
 
-        let ep_if_state = &mut port_state
-            .endpoint_states
-            .get_mut(&endp_num)
-            .ok_or(Error::new(EBADF))?
-            .driver_if_state;
+            let ep_if_state = &mut port_state
+                .endpoint_states
+                .get_mut(&endp_num)
+                .ok_or(Error::new(EBADF))?
+                .driver_if_state;
 
-        let res: XhciEndpCtlRes = match ep_if_state {
-            &mut EndpIfState::Init => XhciEndpCtlRes::Idle,
+            match ep_if_state {
+                &mut EndpIfState::Init => XhciEndpCtlRes::Idle,
 
-            state @ &mut EndpIfState::WaitingForStatus => {
-                *state = EndpIfState::Init;
-                XhciEndpCtlRes::Status(self.get_endp_status(port_num, endp_num)?)
-            }
-            &mut EndpIfState::WaitingForDataPipe { .. } => XhciEndpCtlRes::Pending,
-            &mut EndpIfState::WaitingForTransferResult(status) => {
-                *ep_if_state = EndpIfState::Init;
-                XhciEndpCtlRes::TransferResult(status)
+                state @ &mut EndpIfState::WaitingForStatus => {
+                    *state = EndpIfState::Init;
+                    // Release port_states write guard before get_endp_status reads it.
+                    drop(port_state);
+                    XhciEndpCtlRes::Status(self.get_endp_status(port_num, endp_num)?)
+                }
+                &mut EndpIfState::WaitingForDataPipe { .. } => XhciEndpCtlRes::Pending,
+                &mut EndpIfState::WaitingForTransferResult(status) => {
+                    *ep_if_state = EndpIfState::Init;
+                    XhciEndpCtlRes::TransferResult(status)
+                }
             }
         };
 
