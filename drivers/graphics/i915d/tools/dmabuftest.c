@@ -10,6 +10,10 @@
  *
  *   x86_64-unknown-redox-gcc -O2 -o dmabuftest dmabuftest.c -lEGL -lGLESv2
  * Env: DMABUFTEST_STAGE=1 stops after stage 1.
+ *      DMABUFTEST_NOFINISH=1 implicit-sync experiment: A queues a long GPU job (thousands of
+ *      full-target draws, the last one writes the pattern) and exports/sends the buffer
+ *      WITHOUT glFinish (=2: with glFlush, so the job is submitted); B samples at once. Correct pixels = the consumer waited for the
+ *      producer (implicit sync); wrong pixels = no implicit sync, an explicit fence is needed.
  */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
@@ -26,6 +30,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define W 64
@@ -184,6 +189,7 @@ static int stage2_a(int sock) {
     PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC query = (void *)eglGetProcAddress("eglExportDMABUFImageQueryMESA");
     PFNEGLEXPORTDMABUFIMAGEMESAPROC export = (void *)eglGetProcAddress("eglExportDMABUFImageMESA");
     if (!create || !query || !export) { SAY("stage2: missing entry points (create=%p query=%p export=%p)", (void *)create, (void *)query, (void *)export); return 1; }
+    { int ready = 0; if (read(sock, &ready, sizeof ready) != sizeof ready || ready != 1) { SAY("stage2: B is not ready"); return 1; } }
     GLuint tex, fbo;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
@@ -193,11 +199,24 @@ static int stage2_a(int sock) {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { SAY("stage2: FBO incomplete"); return 1; }
     glViewport(0, 0, W, H);
+    int nofinish = getenv("DMABUFTEST_NOFINISH") != NULL;
+    if (nofinish) {
+        /* long job: dependent ALU loop per pixel, repeated; then the real pattern */
+        static const char *HEAVY_FS = "precision highp float; varying vec2 uv; uniform float z;"
+            "void main(){ float s = uv.x; for (int i = 0; i < 20000; i++) s = fract(s * 1.0001 + z + 0.0001); gl_FragColor = vec4(s * z, 1.0 - z, 1.0, 0.0); }";
+        GLuint hp = program(PAT_VS, HEAVY_FS);
+        glUseProgram(hp);
+        glUniform1f(glGetUniformLocation(hp, "z"), 0.5f);
+        for (int i = 0; i < 4000; i++) draw_quad(hp);
+    }
     draw_quad(program(PAT_VS, PAT_FS));
-    glFinish();
+    if (nofinish && atoi(getenv("DMABUFTEST_NOFINISH")) == 2) { glFlush(); SAY("stage2: NOFINISH=2: job submitted with glFlush only"); }
+    else if (nofinish) SAY("stage2: NOFINISH: job queued, no glFlush/glFinish");
+    else glFinish();
     EGLImageKHR img = create(dpy, ctx, EGL_GL_TEXTURE_2D_KHR, (EGLClientBuffer)(uintptr_t)tex, NULL);
     if (img == EGL_NO_IMAGE_KHR) { SAY("stage2: eglCreateImageKHR(GL_TEXTURE_2D) failed %#x", eglGetError()); return 1; }
     struct image_msg msg = { 0 };
+    { struct timespec ts = { 0, 0 }; clock_gettime(CLOCK_MONOTONIC, &ts); SAY("stage2: submitting at t=%ld.%03ld", (long)ts.tv_sec, ts.tv_nsec / 1000000); }
     EGLint fourcc, nplanes; EGLuint64KHR mod;
     if (!query(dpy, img, &fourcc, &nplanes, &mod)) { SAY("stage2: ExportDMABUFImageQuery failed %#x", eglGetError()); return 1; }
     int fd = -1;
@@ -215,9 +234,11 @@ static int stage2_b(int sock) {
     int ack = 0, fd;
     struct image_msg msg;
     EGLContext ctx;
-    if (recv_fd(sock, &fd, &msg, sizeof msg) || fd < 0 || !msg.stage_ok) { SAY("stage2: no fd/layout received"); write(sock, &ack, sizeof ack); return 1; }
     EGLDisplay dpy = open_egl(&ctx);
     if (dpy == EGL_NO_DISPLAY) { write(sock, &ack, sizeof ack); return 1; }
+    { int ready = 1; write(sock, &ready, sizeof ready); }
+    if (recv_fd(sock, &fd, &msg, sizeof msg) || fd < 0 || !msg.stage_ok) { SAY("stage2: no fd/layout received"); write(sock, &ack, sizeof ack); return 1; }
+    SAY("stage2: fd received, sampling at once");
     PFNEGLCREATEIMAGEKHRPROC create = (void *)eglGetProcAddress("eglCreateImageKHR");
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC target = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
     if (!create || !target) { SAY("stage2: missing create/target entry points"); write(sock, &ack, sizeof ack); return 1; }
