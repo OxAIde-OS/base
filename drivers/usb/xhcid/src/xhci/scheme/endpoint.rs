@@ -586,6 +586,15 @@ impl<const N: usize> Xhci<N> {
     }
     /// Back to `Init` after a failed data phase (see the callers).
     fn reset_endp_if_state(&self, port_num: PortId, endp_num: EndpNum) {
+        // Read the endpoint state BEFORE taking the port_states write guard (get_endp_status locks it too).
+        // A STALLed (Halted) endpoint is recovered by the client's Reset request (Reset Endpoint, Set TR
+        // Dequeue, CLEAR_FEATURE), which is the flow validated on the reader behind a hub: flushing first
+        // changed the endpoint state under that request (it then sees a non-Halted endpoint) and the
+        // next request hung. Only a failure that leaves the endpoint un-halted may leave stale TDs.
+        let halted = matches!(
+            self.get_endp_status(port_num, endp_num),
+            Ok(EndpointStatus::Halted)
+        );
         if let Some(mut port_state) = self.port_states.get_mut(&port_num) {
             if let Some(ep) = port_state.endpoint_states.get_mut(&endp_num) {
                 log::warn!(
@@ -593,7 +602,7 @@ impl<const N: usize> Xhci<N> {
                     ep.driver_if_state
                 );
                 ep.driver_if_state = EndpIfState::Init;
-                ep.flush_pending = true;
+                ep.flush_pending = !halted;
             }
         }
     }
