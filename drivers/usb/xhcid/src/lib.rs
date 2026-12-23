@@ -25,6 +25,7 @@
 pub extern crate plain;
 
 mod driver_interface;
+pub mod spawner;
 pub mod usb;
 
 pub use driver_interface::*;

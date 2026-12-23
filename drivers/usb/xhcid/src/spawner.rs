@@ -9,8 +9,9 @@
 //! reboot. A helper started while xhcid is still single-threaded, and which
 //! itself never has a second thread, can always fork safely.
 //!
-//! Enabled by `/etc/xhcid-spawner` (read once). The helper is this same binary
-//! run as `xhcid --spawner`, talking over stdin/stdout. If it can't be
+//! Enabled by a flag file (`/etc/xhcid-spawner` for xhcid, `/etc/dwc2d-spawner`
+//! for dwc2d; read once). Shared by both daemons. The helper is the same binary
+//! run as `<daemon> --spawner`, talking over stdin/stdout. If it can't be
 //! started or dies, spawning falls back to the in-process `Command::spawn`.
 
 use std::convert::TryInto;
@@ -60,11 +61,11 @@ struct Helper {
 
 static HELPER: OnceLock<Mutex<Option<Helper>>> = OnceLock::new();
 
-/// Start the helper if enabled. Call while xhcid has only one thread.
-pub fn init() {
-    let enabled = std::path::Path::new("/etc/xhcid-spawner").exists();
+/// Start the helper if `flag_file` exists. Call while the daemon has only one thread.
+pub fn init(flag_file: &str) {
+    let enabled = std::path::Path::new(flag_file).exists();
     if !enabled {
-        log::info!("driver spawning: in process (no /etc/xhcid-spawner)");
+        log::info!("driver spawning: in process (no {flag_file})");
         return;
     }
     let started = std::env::current_exe().and_then(|exe| {
@@ -158,7 +159,7 @@ pub fn spawn(command: &str, args: &[String]) -> io::Result<DriverProc> {
     Command::new(command).args(args).stdin(stdin).spawn().map(DriverProc::Local)
 }
 
-/// The helper: `xhcid --spawner`. Single threaded, serves requests until stdin closes.
+/// The helper: `<daemon> --spawner`. Single threaded, serves requests until stdin closes.
 pub fn run_helper() -> ! {
     let mut children: HashMap<u32, Child> = HashMap::new();
     let mut stdin = io::stdin().lock();
@@ -222,7 +223,7 @@ fn helper_spawn(mut body: &[u8]) -> io::Result<Child> {
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::inherit());
     // stdout is the reply channel: children must not inherit it; give them
-    // xhcid's stderr instead.
+    // the daemon's stderr instead.
     let out = io::stderr()
         .as_fd()
         .try_clone_to_owned()

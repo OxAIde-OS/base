@@ -47,8 +47,9 @@ mod dwc3;
 mod executor;
 mod chmap;
 mod req_track;
-mod spawner;
 mod stats;
+// Shared with dwc2d: lives in the interface crate.
+pub(crate) use xhcid_interface::spawner;
 mod intel_quirks;
 mod usb;
 mod xhci;
@@ -131,7 +132,7 @@ fn run<const N: usize>(
     pcid_handle: Option<PciFunctionHandle>,
 ) -> ! {
     // While still single-threaded (see spawner.rs).
-    spawner::init();
+    spawner::init("/etc/xhcid-spawner");
     let scheme_name = format!("usb.{}", name);
     let socket = Arc::new(Socket::create().expect("xhcid: failed to create usb scheme"));
 
