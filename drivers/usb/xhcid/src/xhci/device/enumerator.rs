@@ -427,13 +427,27 @@ impl<const N: usize> DeviceEnumerator<N> {
                             "Port {}: device detach timed out after 10 s, forcing port state cleanup",
                             port_id
                         );
-                        let _ = self.hci.port_states.remove_timeout(&port_id, Duration::ZERO);
-                        let slot = self.hci.active_slots.lock().unwrap().remove(&port_id);
-                        if let Some(slot) = slot {
-                            let _ = crate::executor::block_on_timeout(
-                                self.hci.disable_port_slot(slot),
-                                Duration::from_secs(5),
-                            );
+                        // The port and everything behind it (a hub's children), deepest first.
+                        let mut doomed: Vec<PortId> = self
+                            .hci
+                            .active_slots
+                            .lock()
+                            .unwrap()
+                            .keys()
+                            .filter(|p| **p != port_id && crate::xhci::device::is_descendant_of(**p, port_id))
+                            .copied()
+                            .collect();
+                        doomed.sort_by_key(|p| std::cmp::Reverse(p.hub_depth()));
+                        doomed.push(port_id);
+                        for p in doomed {
+                            let _ = self.hci.port_states.remove_timeout(&p, Duration::ZERO);
+                            let slot = self.hci.active_slots.lock().unwrap().remove(&p);
+                            if let Some(slot) = slot {
+                                let _ = crate::executor::block_on_timeout(
+                                    self.hci.disable_port_slot(slot),
+                                    Duration::from_secs(5),
+                                );
+                            }
                         }
                         Ok(true)
                     }
