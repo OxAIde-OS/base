@@ -4,7 +4,7 @@
  *   x86_64-unknown-redox-gcc -O2 -o orbdmabuf orbdmabuf.c -lorbital -lEGL -lGLESv2
  * Env: ORBDMABUF_FRAMES=n (default 600), ORBDMABUF_FINISH=0 to skip glFinish before the present
  *      (only safe where the GPU syncs implicitly; crocus/HSW does not), ORBDMABUF_FPS=n frame cap
- *      (default 60, 0 = uncapped), ORBDMABUF_W/H window size.
+ *      (default 60, 0 = uncapped), ORBDMABUF_W/H window size, ORBDMABUF_X/Y position (default centred).
  */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
@@ -44,7 +44,9 @@ int main(void) {
     int frames = getenv("ORBDMABUF_FRAMES") ? atoi(getenv("ORBDMABUF_FRAMES")) : 600;
     int finish = !(getenv("ORBDMABUF_FINISH") && !strcmp(getenv("ORBDMABUF_FINISH"), "0"));
     int fps = getenv("ORBDMABUF_FPS") ? atoi(getenv("ORBDMABUF_FPS")) : 60;
-    void *win = orb_window_new_flags(100, 100, W, H, "orbdmabuf", ORB_WINDOW_ASYNC);
+    int X = getenv("ORBDMABUF_X") ? atoi(getenv("ORBDMABUF_X")) : ((int)orb_display_width() - W) / 2;
+    int Y = getenv("ORBDMABUF_Y") ? atoi(getenv("ORBDMABUF_Y")) : ((int)orb_display_height() - H) / 2;
+    void *win = orb_window_new_flags(X, Y, W, H, "orbdmabuf", ORB_WINDOW_ASYNC);
     if (!win) { printf("orbdmabuf: no window\n"); return 1; }
     int winfd = orb_window_fd(win);
 
