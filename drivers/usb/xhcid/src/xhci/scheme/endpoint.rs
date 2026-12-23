@@ -242,17 +242,31 @@ impl<const N: usize> Xhci<N> {
         }
         // Change the endpoint state from anything, but most likely HALTED (otherwise resetting
         // would be quite meaningless), to stopped.
+        log::info!("port {port_num} endpoint {endp_num:?}: reset request: Reset Endpoint");
         self.reset_endpoint(port_num, endp_num, false).await?;
+        log::info!("port {port_num} endpoint {endp_num:?}: reset request: Set TR Dequeue");
         self.restart_endpoint(port_num, endp_num).await?;
+        log::info!("port {port_num} endpoint {endp_num:?}: reset request: endpoint restarted (clear_feature {clear_feature})");
 
         if clear_feature {
+            let endp_addr = {
+                let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
+                if endp_num.get() == 0 {
+                    0u8
+                } else {
+                    port_state
+                        .get_endp_desc(endp_num)
+                        .ok_or(Error::new(EBADFD))?
+                        .address
+                }
+            };
             self.device_req_no_data(
                 port_num,
                 usb::Setup {
                     kind: 0b0000_0010, // endpoint recipient
                     request: 0x01,     // CLEAR_FEATURE
                     value: 0x00,       // ENDPOINT_HALT
-                    index: 0,          // TODO: interface num
+                    index: u16::from(endp_addr),
                     length: 0,
                 },
             )
@@ -261,52 +275,27 @@ impl<const N: usize> Xhci<N> {
         Ok(())
     }
     pub async fn restart_endpoint(&self, port_num: PortId, endp_num: EndpNum) -> Result<()> {
-        let mut port_state = self
-            .port_states
-            .get_mut(&port_num)
-            .ok_or(Error::new(EBADFD))?;
-        let slot = port_state.slot;
-
-        let mut endpoint_state = port_state
-            .endpoint_states
-            .get_mut(&endp_num)
-            .ok_or(Error::new(EBADFD))?;
-
-        let (has_streams, ring) = match &mut endpoint_state.transfer {
-            &mut RingOrStreams::Ring(ref mut ring) => (false, ring),
-            &mut RingOrStreams::Streams(ref mut arr) => {
-                (true, arr.rings.get_mut(&1).ok_or(Error::new(EBADFD))?)
-            }
-        };
-
-        let (cmd, cycle) = ring.next();
-        cmd.transfer_no_op(0, false, false, false, cycle);
-
-        let deque_ptr_and_cycle = ring.register();
-
-        let doorbell = if endp_num.get() != 0 {
-            let endp_desc = port_state
-                .dev_desc
-                .as_ref()
-                .unwrap()
-                .config_descs
-                .get(0)
-                .ok_or(Error::new(EIO))?
-                .interface_descs
-                .get(0)
-                .ok_or(Error::new(EIO))?
-                .endpoints
-                .get(endp_num.index().unwrap())
+        // Move the TR dequeue pointer past the failed TD before ringing the
+        // doorbell (xHCI 4.6.8/4.6.10). Ringing first re-executed the stalled
+        // TRB, producing an orphaned error event. Release the port_states
+        // guard before awaiting set_tr_deque_ptr, which re-locks port_states.
+        let deque_ptr_and_cycle = {
+            let mut port_state = self
+                .port_states
+                .get_mut(&port_num)
                 .ok_or(Error::new(EBADFD))?;
-
-            let stream_id = 1u16;
-
-            Self::endp_doorbell(endp_num, endp_desc, if has_streams { stream_id } else { 0 })
-        } else {
-            Self::def_control_endp_doorbell()
+            let endpoint_state = port_state
+                .endpoint_states
+                .get_mut(&endp_num)
+                .ok_or(Error::new(EBADFD))?;
+            let ring = match &mut endpoint_state.transfer {
+                RingOrStreams::Ring(ref mut ring) => ring,
+                RingOrStreams::Streams(ref mut arr) => {
+                    arr.rings.get_mut(&1).ok_or(Error::new(EBADFD))?
+                }
+            };
+            ring.register()
         };
-
-        self.dbs.lock().unwrap()[slot as usize].write(doorbell);
 
         self.set_tr_deque_ptr(port_num, endp_num, deque_ptr_and_cycle)
             .await?;
@@ -351,12 +340,30 @@ impl<const N: usize> Xhci<N> {
             "port {port_num} endpoint {endp_num:?} before flush: {}",
             self.dump_endpoint(port_num, slot, dci)
         );
-        let (event_trb, command_trb) = self
-            .execute_command(|trb, cycle| trb.stop_endpoint(slot, dci, false, cycle))
-            .await;
-        if let Err(err) = handle_event_trb("STOP_ENDPOINT", &event_trb, &command_trb) {
-            // Context state error: it was already stopped.
-            log::debug!("stop endpoint: {err}");
+        // Set TR Dequeue Pointer is only valid in the Stopped (or Error) state, and which command gets there
+        // depends on where the endpoint is now (xHCI 4.6.9, 4.6.8): Stop Endpoint only works on a Running
+        // endpoint, a Halted one (e.g. after a bulk STALL) needs Reset Endpoint. Sending Stop to a Halted
+        // endpoint fails with Context State Error and the Set TR Dequeue then fails too, which left the next
+        // request stuck forever.
+        match self.get_endp_status(port_num, endp_num) {
+            Ok(EndpointStatus::Halted) | Ok(EndpointStatus::Error) => {
+                if let Err(err) = self.reset_endpoint(port_num, endp_num, false).await {
+                    log::warn!("port {port_num} endpoint {endp_num:?}: reset of halted endpoint failed: {err}");
+                }
+            }
+            Ok(EndpointStatus::Stopped) | Ok(EndpointStatus::Disabled) => {}
+            Ok(EndpointStatus::Enabled) | Err(_) => {
+                let (event_trb, command_trb) = self
+                    .execute_command(|trb, cycle| trb.stop_endpoint(slot, dci, false, cycle))
+                    .await;
+                if let Err(err) = handle_event_trb("STOP_ENDPOINT", &event_trb, &command_trb) {
+                    // Context state error: it was already stopped (or halted meanwhile).
+                    log::debug!("stop endpoint: {err}");
+                    if matches!(self.get_endp_status(port_num, endp_num), Ok(EndpointStatus::Halted) | Ok(EndpointStatus::Error)) {
+                        self.reset_endpoint(port_num, endp_num, false).await.ok();
+                    }
+                }
+            }
         }
         let deque = {
             let mut port_state = self
@@ -475,6 +482,9 @@ impl<const N: usize> Xhci<N> {
             },
             XhciEndpCtlReq::Reset { no_clear_feature } => match ep_if_state {
                 EndpIfState::Init => {
+                    // Release the port_states write guard before get_endp_status / reset_endpoint /
+                    // restart_endpoint lock the same entry (self-deadlock otherwise, base#12 pattern).
+                    drop(port_state);
                     self.on_req_reset_device(port_num, endp_num, !no_clear_feature)
                         .await?
                 }
@@ -485,6 +495,8 @@ impl<const N: usize> Xhci<N> {
             XhciEndpCtlReq::Transfer { direction, count } => match ep_if_state {
                 state @ EndpIfState::Init => {
                     if direction == XhciEndpCtlDirection::NoData {
+                        // Drop the port_states guard before transfer() locks it again.
+                        drop(port_state);
                         // Yield the result directly because no bytes have to be sent or received
                         // beforehand.
                         let (completion_code, bytes_transferred, _, _) = self
@@ -580,6 +592,15 @@ impl<const N: usize> Xhci<N> {
     }
     /// Back to `Init` after a failed data phase (see the callers).
     fn reset_endp_if_state(&self, port_num: PortId, endp_num: EndpNum) {
+        // Read the endpoint state BEFORE taking the port_states write guard (get_endp_status locks it too).
+        // A STALLed (Halted) endpoint is recovered by the client's Reset request (Reset Endpoint, Set TR
+        // Dequeue, CLEAR_FEATURE), which is the flow validated on the reader behind a hub: flushing first
+        // changed the endpoint state under that request (it then sees a non-Halted endpoint) and the
+        // next request hung. Only a failure that leaves the endpoint un-halted may leave stale TDs.
+        let halted = matches!(
+            self.get_endp_status(port_num, endp_num),
+            Ok(EndpointStatus::Halted)
+        );
         if let Some(mut port_state) = self.port_states.get_mut(&port_num) {
             if let Some(ep) = port_state.endpoint_states.get_mut(&endp_num) {
                 log::warn!(
@@ -587,7 +608,7 @@ impl<const N: usize> Xhci<N> {
                     ep.driver_if_state
                 );
                 ep.driver_if_state = EndpIfState::Init;
-                ep.flush_pending = true;
+                ep.flush_pending = !halted;
             }
         }
     }
@@ -699,28 +720,32 @@ impl<const N: usize> Xhci<N> {
         endp_num: EndpNum,
         buf: &mut [u8],
     ) -> Result<usize> {
-        let port_state = &mut self
-            .port_states
-            .get_mut(&port_num)
-            .ok_or(Error::new(EBADF))?;
+        let res: XhciEndpCtlRes = {
+            let mut port_state = self
+                .port_states
+                .get_mut(&port_num)
+                .ok_or(Error::new(EBADF))?;
 
-        let ep_if_state = &mut port_state
-            .endpoint_states
-            .get_mut(&endp_num)
-            .ok_or(Error::new(EBADF))?
-            .driver_if_state;
+            let ep_if_state = &mut port_state
+                .endpoint_states
+                .get_mut(&endp_num)
+                .ok_or(Error::new(EBADF))?
+                .driver_if_state;
 
-        let res: XhciEndpCtlRes = match ep_if_state {
-            &mut EndpIfState::Init => XhciEndpCtlRes::Idle,
+            match ep_if_state {
+                &mut EndpIfState::Init => XhciEndpCtlRes::Idle,
 
-            state @ &mut EndpIfState::WaitingForStatus => {
-                *state = EndpIfState::Init;
-                XhciEndpCtlRes::Status(self.get_endp_status(port_num, endp_num)?)
-            }
-            &mut EndpIfState::WaitingForDataPipe { .. } => XhciEndpCtlRes::Pending,
-            &mut EndpIfState::WaitingForTransferResult(status) => {
-                *ep_if_state = EndpIfState::Init;
-                XhciEndpCtlRes::TransferResult(status)
+                state @ &mut EndpIfState::WaitingForStatus => {
+                    *state = EndpIfState::Init;
+                    // Release port_states write guard before get_endp_status reads it.
+                    drop(port_state);
+                    XhciEndpCtlRes::Status(self.get_endp_status(port_num, endp_num)?)
+                }
+                &mut EndpIfState::WaitingForDataPipe { .. } => XhciEndpCtlRes::Pending,
+                &mut EndpIfState::WaitingForTransferResult(status) => {
+                    *ep_if_state = EndpIfState::Init;
+                    XhciEndpCtlRes::TransferResult(status)
+                }
             }
         };
 

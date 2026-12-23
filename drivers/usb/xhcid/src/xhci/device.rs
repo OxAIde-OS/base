@@ -159,7 +159,10 @@ impl<const N: usize> Xhci<N> {
     /// Undo a failed or abandoned attach: forget the port state and disable
     /// the slot.
     pub async fn release_failed_attach(&self, port_id: PortId, slot: u8) {
-        self.port_states.remove(&port_id);
+        self.active_slots.lock().unwrap().remove(&port_id);
+        let _ = self
+            .port_states
+            .remove_timeout(&port_id, std::time::Duration::from_secs(2));
         match self.disable_port_slot(slot).await {
             Ok(()) => debug!("Port {}: released slot {}", port_id, slot),
             Err(err) => warn!("Port {}: failed to disable slot {}: {}", port_id, slot, err),
@@ -214,6 +217,7 @@ impl<const N: usize> Xhci<N> {
                 .collect::<BTreeMap<_, _>>(),
             };
             self.port_states.insert(port_id, port_state);
+            self.active_slots.lock().unwrap().insert(port_id, slot);
             debug!("Got port states!");
 
             // Ensure correct packet size is used
@@ -287,66 +291,90 @@ impl<const N: usize> Xhci<N> {
         Ok(())
     }
 
+    /// Detach `port_id` and everything attached behind it (a hub's children), deepest first.
     pub async fn detach_device(&self, port_id: PortId) -> Result<bool> {
+        let mut children: Vec<PortId> = self
+            .active_slots
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|p| **p != port_id && is_descendant_of(**p, port_id))
+            .copied()
+            .collect();
+        children.sort_by_key(|p| std::cmp::Reverse(p.hub_depth()));
+        for child in children {
+            match self.detach_one(child).await {
+                Ok(true) => info!("Device on port {} (behind {}) was detached", child, port_id),
+                Ok(false) => (),
+                Err(err) => warn!("detaching port {} behind {} failed: {}", child, port_id, err),
+            }
+        }
+        self.detach_one(port_id).await
+    }
+
+    async fn detach_one(&self, port_id: PortId) -> Result<bool> {
         // Interfaces of this device waiting for the root filesystem's driver
         // config are gone with it. Left queued, a re-attached device (e.g.
         // after a warm reset) got its driver twice: two axged on one
         // AX88179, both broken, and the network was dead.
         self.pending_spawns.lock().unwrap().retain(|(p, _)| *p != port_id);
         self.free_dma_pool(port_id);
-        if let Some(children) = self.drivers.remove(&port_id) {
+        // Take the port out of port_states first: the IRQ reactor completes the transfer waiters of a port that is
+        // gone (sweep_dead_rings), which is what unblocks a driver stuck inside an xhcid request so that it can exit
+        // when it is killed below.
+        let drivers = self.drivers.remove(&port_id);
+        let tracked_slot = self.active_slots.lock().unwrap().remove(&port_id);
+        let slot_to_disable = match self
+            .port_states
+            .remove_timeout(&port_id, std::time::Duration::from_secs(2))
+        {
+            crate::chmap::RemoveResult::Removed(state) => Some(state.slot),
+            crate::chmap::RemoveResult::Busy => {
+                warn!(
+                    "port {}: port_states guard still held after 2 s; detached key and disabling slot {:?}",
+                    port_id, tracked_slot
+                );
+                tracked_slot
+            }
+            crate::chmap::RemoveResult::Missing => tracked_slot,
+        };
+        if let Some(children) = drivers {
+            let mut survivors = Vec::new();
             for mut child in children {
                 debug!("killing driver process {} for port {}", child.id(), port_id);
-                match child.kill() {
-                    Ok(()) => {
-                        debug!("killed driver process {} for port {}", child.id(), port_id);
-                        match child.try_wait() {
-                            Ok(status_opt) => match status_opt {
-                                Some(status) => {
-                                    debug!(
-                                        "driver process {} for port {} exited with status {}",
-                                        child.id(),
-                                        port_id,
-                                        status
-                                    );
-                                }
-                                None => {
-                                    //TODO: kill harder
-                                    warn!(
-                                        "driver process {} for port {} still running",
-                                        child.id(),
-                                        port_id
-                                    );
-                                }
-                            },
-                            Err(err) => {
-                                warn!(
-                                    "failed to wait for the driver process {} for port {}: {}",
-                                    child.id(),
-                                    port_id,
-                                    err
-                                );
-                            }
-                        }
+                if let Err(err) = child.kill() {
+                    warn!("failed to kill the driver process {} for port {}: {}", child.id(), port_id, err);
+                }
+                // Give the killed driver a moment to exit and reap it.
+                let waited = std::time::Instant::now();
+                let mut exited = child.try_wait();
+                while matches!(exited, Ok(None)) && waited.elapsed() < std::time::Duration::from_millis(1000) {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                    exited = child.try_wait();
+                }
+                match exited {
+                    Ok(Some(status)) => {
+                        debug!("driver process {} for port {} exited with status {}", child.id(), port_id, status);
+                    }
+                    Ok(None) => {
+                        warn!("driver process {} for port {} still running; waiting for it before the next driver", child.id(), port_id);
+                        survivors.push(child);
                     }
                     Err(err) => {
-                        warn!(
-                            "failed to kill the driver process {} for port {}: {}",
-                            child.id(),
-                            port_id,
-                            err
-                        );
+                        warn!("failed to wait for the driver process {} for port {}: {}", child.id(), port_id, err);
                     }
                 }
             }
+            if !survivors.is_empty() {
+                self.zombies.lock().unwrap().entry(port_id).or_default().extend(survivors);
+            }
         }
-
-        if let Some(state) = self.port_states.remove(&port_id) {
-            debug!("disabling port slot {} for port {}", state.slot, port_id);
-            let result = self.disable_port_slot(state.slot).await.and(Ok(true));
+        if let Some(slot) = slot_to_disable {
+            debug!("disabling port slot {} for port {}", slot, port_id);
+            let result = self.disable_port_slot(slot).await.and(Ok(true));
             debug!(
                 "disabled port slot {} for port {} with result: {:?}",
-                state.slot, port_id, result
+                slot, port_id, result
             );
             result
         } else {
@@ -355,6 +383,28 @@ impl<const N: usize> Xhci<N> {
                 port_id
             );
             Ok(false)
+        }
+    }
+
+    /// Wait (bounded) for killed drivers of `port_id` that had not exited yet, so a new driver on the same port
+    /// does not collide with the old one's scheme name ("File exists").
+    pub(super) fn wait_for_zombies(&self, port_id: PortId) {
+        let Some(mut list) = self.zombies.lock().unwrap().remove(&port_id) else { return };
+        let start = std::time::Instant::now();
+        list.retain_mut(|c| loop {
+            match c.try_wait() {
+                Ok(None) if start.elapsed() < std::time::Duration::from_secs(2) => {
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    warn!("port {}: old driver process {} is still alive after 2 s", port_id, c.id());
+                    break true;
+                }
+                _ => break false,
+            }
+        });
+        if !list.is_empty() {
+            self.zombies.lock().unwrap().insert(port_id, list);
         }
     }
 }
@@ -368,4 +418,14 @@ pub fn start_device_enumerator<const N: usize>(hci: &Arc<Xhci<N>>) {
         debug!("Started Device Enumerator");
         DeviceEnumerator::new(hci_clone).run();
     }));
+}
+
+/// True when `p` sits below `anc` (same root port, route string extends `anc`'s).
+pub(crate) fn is_descendant_of(p: PortId, anc: PortId) -> bool {
+    if p.root_hub_port_num != anc.root_hub_port_num {
+        return false;
+    }
+    let depth = u32::from(anc.hub_depth());
+    let mask = if depth == 0 { 0 } else { (1u32 << (4 * depth)) - 1 };
+    p.route_string & mask == anc.route_string && p.hub_depth() > anc.hub_depth()
 }

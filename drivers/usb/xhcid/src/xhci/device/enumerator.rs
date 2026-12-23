@@ -417,7 +417,41 @@ impl<const N: usize> DeviceEnumerator<N> {
                     port_id,
                     self.hci.get_pls(port_id)
                 );
-                let result = crate::executor::block_on(self.hci.detach_device(port_id));
+                let result = match crate::executor::block_on_timeout(
+                    self.hci.detach_device(port_id),
+                    Duration::from_secs(10),
+                ) {
+                    Some(result) => result,
+                    None => {
+                        log::error!(
+                            "Port {}: device detach timed out after 10 s, forcing port state cleanup",
+                            port_id
+                        );
+                        // The port and everything behind it (a hub's children), deepest first.
+                        let mut doomed: Vec<PortId> = self
+                            .hci
+                            .active_slots
+                            .lock()
+                            .unwrap()
+                            .keys()
+                            .filter(|p| **p != port_id && crate::xhci::device::is_descendant_of(**p, port_id))
+                            .copied()
+                            .collect();
+                        doomed.sort_by_key(|p| std::cmp::Reverse(p.hub_depth()));
+                        doomed.push(port_id);
+                        for p in doomed {
+                            let _ = self.hci.port_states.remove_timeout(&p, Duration::ZERO);
+                            let slot = self.hci.active_slots.lock().unwrap().remove(&p);
+                            if let Some(slot) = slot {
+                                let _ = crate::executor::block_on_timeout(
+                                    self.hci.disable_port_slot(slot),
+                                    Duration::from_secs(5),
+                                );
+                            }
+                        }
+                        Ok(true)
+                    }
+                };
                 match result {
                     Ok(was_connected) => {
                         if was_connected {
