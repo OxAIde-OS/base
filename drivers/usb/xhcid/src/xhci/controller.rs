@@ -233,6 +233,7 @@ impl<const N: usize> Xhci<N> {
             xfer_seq: Mutex::new(std::collections::HashMap::new()),
             control_locks: Mutex::new(std::collections::HashMap::new()),
             attaching_slots: Mutex::new(std::collections::HashMap::new()),
+            active_slots: Mutex::new(std::collections::HashMap::new()),
         };
 
         xhci.init(max_slots)?;

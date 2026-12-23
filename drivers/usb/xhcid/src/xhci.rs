@@ -160,6 +160,9 @@ pub struct Xhci<const N: usize> {
     /// slot from here; otherwise each hung attach leaked a slot until Enable
     /// Slot failed with "No Slots Available" (SP3 Type Cover replugs).
     pub(crate) attaching_slots: Mutex<std::collections::HashMap<PortId, u8>>,
+    /// Slot IDs for ports currently in `port_states`, so `detach_device` can
+    /// still disable the xHC slot if a stuck guard prevents `port_states.remove`.
+    pub(crate) active_slots: Mutex<std::collections::HashMap<PortId, u8>>,
 }
 
 unsafe impl<const N: usize> Send for Xhci<N> {}
