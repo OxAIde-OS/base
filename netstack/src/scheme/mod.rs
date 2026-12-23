@@ -177,9 +177,12 @@ impl Smolnetd {
 
     /// `fd` = the adapter whose scheme fired (None: unknown, read every adapter).
     pub fn on_network_scheme_event(&mut self, fd: Option<usize>) -> Result<()> {
-        match fd.and_then(|fd| self.adapters.name_of_fd(fd)) {
-            Some(name) => self.router_device.get_mut().pending.push(name),
-            None => self.router_device.get_mut().sweep = true,
+        if fd.is_some() && fd == self.adapters.wake_fd() {
+            // An adapter's reader or writer (or an opener) has a result.
+            self.on_adapter_wake();
+        } else {
+            // (The startup pass: look at every adapter.)
+            self.router_device.get_mut().sweep = true;
         }
         self.poll()?;
         Ok(())

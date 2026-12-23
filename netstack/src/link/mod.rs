@@ -1,4 +1,5 @@
 pub mod ethernet;
+pub mod io;
 pub mod loopback;
 
 use std::rc::Rc;
@@ -34,20 +35,24 @@ pub trait LinkDevice {
         false
     }
 
-    /// A network event (or the periodic sweep) named this device: the driver may hold frames again, so the next
-    /// `recv()` has to ask it even if the last read left it drained.
-    fn rearm(&mut self) {}
-
     fn mac_address(&self) -> Option<EthernetAddress>;
     fn set_mac_address(&mut self, addr: EthernetAddress);
 
     fn ip_address(&self) -> Option<IpCidr>;
     fn set_ip_address(&mut self, addr: IpCidr);
 
-    /// The device keeps failing reads or writes (its driver is gone or
-    /// wedged): netstack drops it.
-    fn failed(&self) -> bool {
-        false
+    /// The device keeps failing reads or writes, or its driver stopped answering (gone or wedged): netstack drops
+    /// it. The reason, if so.
+    fn failure(&self) -> Option<String> {
+        None
+    }
+
+    /// Ask the adapter's worker to re-read the link state (the result shows in `link_state` later).
+    fn request_link(&self) {}
+
+    /// Last link state the worker read: None = not yet, Some(None) = unusable, Some(Some(up)).
+    fn link_state(&self) -> Option<Option<bool>> {
+        None
     }
 }
 

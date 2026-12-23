@@ -71,13 +71,12 @@ impl Router {
                 break;
             }
 
-            // A remote device costs a scheme round trip per read: only read it when a network event
-            // named it or on a sweep.
-            if dev.is_remote() && !self.sweep && !self.pending.iter().any(|n| n == dev.name()) {
+            // A remote device is looked at when an event named it, on a sweep (ARP timers), or when its reader has
+            // finished a batch (the wake-up that brings us here has no name).
+            let named = !dev.is_remote() || self.sweep || self.pending.iter().any(|n| n == dev.name());
+            if !named && !dev.can_recv() {
                 continue;
             }
-            // The event is the "driver has frames" signal: let recv() read it again.
-            dev.rearm();
 
             loop {
                 if self.rx_buffer.is_full() {
