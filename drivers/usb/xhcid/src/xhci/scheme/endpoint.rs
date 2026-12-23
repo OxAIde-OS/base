@@ -242,8 +242,11 @@ impl<const N: usize> Xhci<N> {
         }
         // Change the endpoint state from anything, but most likely HALTED (otherwise resetting
         // would be quite meaningless), to stopped.
+        log::info!("port {port_num} endpoint {endp_num:?}: reset request: Reset Endpoint");
         self.reset_endpoint(port_num, endp_num, false).await?;
+        log::info!("port {port_num} endpoint {endp_num:?}: reset request: Set TR Dequeue");
         self.restart_endpoint(port_num, endp_num).await?;
+        log::info!("port {port_num} endpoint {endp_num:?}: reset request: endpoint restarted (clear_feature {clear_feature})");
 
         if clear_feature {
             let endp_addr = {
@@ -479,6 +482,9 @@ impl<const N: usize> Xhci<N> {
             },
             XhciEndpCtlReq::Reset { no_clear_feature } => match ep_if_state {
                 EndpIfState::Init => {
+                    // Release the port_states write guard before get_endp_status / reset_endpoint /
+                    // restart_endpoint lock the same entry (self-deadlock otherwise, base#12 pattern).
+                    drop(port_state);
                     self.on_req_reset_device(port_num, endp_num, !no_clear_feature)
                         .await?
                 }
