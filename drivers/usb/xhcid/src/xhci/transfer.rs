@@ -263,12 +263,23 @@ impl<const N: usize> Xhci<N> {
             .get(&port_num)
             .ok_or(Error::new(EBADFD))?
             .slot;
-        let (event_trb, command_trb) = self
-            .execute_command(|trb, cycle| trb.stop_endpoint(slot, EP0_DCI, false, cycle))
-            .await;
-        if let Err(err) = handle_event_trb("STOP_ENDPOINT", &event_trb, &command_trb) {
-            // Context state error: the endpoint had already stopped or halted.
-            debug!("stop control endpoint: {err}");
+        // Stop Endpoint is only valid on a Running endpoint (xHCI 4.6.9); a Halted one (context state 2) answers
+        // with a Context State Error and Set TR Dequeue Pointer then fails too. A Halted endpoint needs Reset
+        // Endpoint first (4.6.8), which leaves it Stopped.
+        let halted = matches!(
+            self.get_endp_status(port_num, EndpNum::new(0)),
+            Ok(crate::driver_interface::EndpointStatus::Halted)
+        );
+        let (event_trb, command_trb) = if halted {
+            self.execute_command(|trb, cycle| trb.reset_endpoint(slot, EP0_DCI, false, cycle))
+                .await
+        } else {
+            self.execute_command(|trb, cycle| trb.stop_endpoint(slot, EP0_DCI, false, cycle))
+                .await
+        };
+        if let Err(err) = handle_event_trb(if halted { "RESET_ENDPOINT" } else { "STOP_ENDPOINT" }, &event_trb, &command_trb) {
+            // Context state error: the endpoint was in another state than assumed (e.g. it stopped meanwhile).
+            debug!("stopping the control endpoint: {err}");
         }
         let deque_ptr_and_cycle = {
             let mut port_state = self.port_state_mut(port_num)?;
