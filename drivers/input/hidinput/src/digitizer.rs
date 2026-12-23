@@ -312,3 +312,85 @@ impl Gesture {
         out
     }
 }
+
+#[cfg(test)]
+mod gesture_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn contacts(list: &[(i32, i32, bool)]) -> [Contact; MAX_CONTACTS] {
+        let mut c = [Contact::default(); MAX_CONTACTS];
+        for (i, &(x, y, tip)) in list.iter().enumerate() {
+            c[i] = Contact { x, y, tip };
+        }
+        c
+    }
+
+    #[test]
+    fn touchpad_two_fingers_scroll_and_hold_pointer() {
+        let mut g = Gesture::new();
+        let t = Instant::now();
+        // one finger: pointer moves, no scroll
+        let o = g.update(&contacts(&[(1000, 5000, true)]), false, t);
+        assert!(!o.hold_pointer && o.scroll == 0);
+        // second finger lands: scroll starts (no delta yet), pointer held
+        let o = g.update(&contacts(&[(1000, 5000, true), (2000, 5000, true)]), false, t);
+        assert!(o.hold_pointer && o.scroll == 0);
+        // both fingers move up by 3 notches: scroll negative (wheel down), pointer held
+        let o = g.update(&contacts(&[(1000, 500, true), (2000, 500, true)]), false, t);
+        assert!(o.hold_pointer);
+        assert_eq!(o.scroll, -3);
+        // fingers move down by 1 notch
+        let o = g.update(&contacts(&[(1000, 2000, true), (2000, 2000, true)]), false, t);
+        assert_eq!(o.scroll, 1);
+        // lifting: pointer still held for one report, then free
+        let o = g.update(&contacts(&[(1000, 2000, true), (2000, 2000, false)]), false, t);
+        assert!(o.hold_pointer);
+        let o = g.update(&contacts(&[(1000, 2000, false)]), false, t);
+        assert!(!o.hold_pointer);
+    }
+
+    #[test]
+    fn touchscreen_tap_clicks() {
+        let mut g = Gesture::new();
+        let t = Instant::now();
+        let o = g.update(&contacts(&[(30000, 30000, true)]), true, t);
+        assert!(!o.tap && !o.left_down && !o.hold_pointer);
+        let o = g.update(&contacts(&[(30010, 30010, false)]), true, t + Duration::from_millis(80));
+        assert!(o.tap && !o.left_down);
+    }
+
+    #[test]
+    fn touchscreen_quick_drag_scrolls() {
+        let mut g = Gesture::new();
+        let t = Instant::now();
+        g.update(&contacts(&[(30000, 40000, true)]), true, t);
+        // moves up by 3000 within 100 ms: scrolling, 2 notches down (-2) on the first report
+        let o = g.update(&contacts(&[(30000, 37000, true)]), true, t + Duration::from_millis(100));
+        assert!(o.hold_pointer && !o.left_down && !o.tap);
+        assert_eq!(o.scroll, -2);
+        let o = g.update(&contacts(&[(30000, 35000, true)]), true, t + Duration::from_millis(150));
+        assert!(o.hold_pointer);
+        // 2000 px more plus the 600 px left over from the first report = 2 more notches
+        assert_eq!(o.scroll, -2);
+        // lift: no click
+        let o = g.update(&contacts(&[(30000, 35000, false)]), true, t + Duration::from_millis(200));
+        assert!(!o.tap && !o.left_down);
+    }
+
+    #[test]
+    fn touchscreen_hold_then_drag_drags() {
+        let mut g = Gesture::new();
+        let t = Instant::now();
+        g.update(&contacts(&[(30000, 30000, true)]), true, t);
+        let o = g.update(&contacts(&[(30000, 30000, true)]), true, t + Duration::from_millis(300));
+        assert!(o.hold_pointer && !o.left_down);
+        // after the hold time the first big move presses the button, pointer follows afterwards
+        let o = g.update(&contacts(&[(33000, 30000, true)]), true, t + Duration::from_millis(600));
+        assert!(o.left_down && !o.hold_pointer);
+        let o = g.update(&contacts(&[(36000, 30000, true)]), true, t + Duration::from_millis(650));
+        assert!(o.left_down && !o.hold_pointer);
+        let o = g.update(&contacts(&[(36000, 30000, false)]), true, t + Duration::from_millis(700));
+        assert!(!o.left_down);
+    }
+}
