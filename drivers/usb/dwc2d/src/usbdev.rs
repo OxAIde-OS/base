@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::TryFrom;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -10,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use xhcid_interface::smallvec::SmallVec;
+use xhcid_interface::spawner;
 use xhcid_interface::{
     ConfDesc, DevDesc, EndpDesc, EndpointStatus, IfDesc, PortId, PortState, PortTransferStatus, UnknownDesc,
 };
@@ -47,7 +47,7 @@ pub struct Dev {
     pub config_value: u8,
     pub eps: HashMap<u8, Ep>,
     pub gone: AtomicBool,
-    pub children: Vec<Child>,
+    pub children: Vec<spawner::DriverProc>,
 }
 
 impl Dev {
@@ -523,7 +523,7 @@ fn load_drivers_config() -> Vec<DriverConfig> {
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Start the class drivers matching each interface (alternate setting 0) of the first configuration.
-pub fn spawn_drivers(scheme: &str, port: PortId, dev: &DevDesc) -> Vec<Child> {
+pub fn spawn_drivers(scheme: &str, port: PortId, dev: &DevDesc) -> Vec<spawner::DriverProc> {
     let drivers = load_drivers_config();
     let mut children = Vec::new();
     let Some(conf) = dev.config_descs.first() else { return children };
@@ -558,8 +558,7 @@ pub fn spawn_drivers(scheme: &str, port: PortId, dev: &DevDesc) -> Vec<Child> {
             })
             .collect();
         let _g = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let stdin = std::fs::File::open("/scheme/null").map(Stdio::from).unwrap_or_else(|_| Stdio::inherit());
-        match Command::new(&cmd).args(&args).stdin(stdin).spawn() {
+        match spawner::spawn(&cmd, &args) {
             Ok(c) => children.push(c),
             Err(err) => log::warn!("dwc2: failed to spawn {cmd}: {err}"),
         }

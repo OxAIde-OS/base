@@ -30,6 +30,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
     log::info!("dwc2d: {} at {:#x}", device.path, phys);
 
+    // While still single-threaded: start the driver-spawning helper (see xhcid's spawner.rs).
+    xhcid_interface::spawner::init("/etc/dwc2d-spawner");
+
     let base = unsafe { device.map_reg(0) }.expect("dwc2d: map registers");
     let mut hw = hw::Hw::new(base);
     if let Err(err) = hw.init() {
@@ -56,6 +59,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 }
 
 fn main() {
+    // Driver-spawning helper (see xhcid's spawner.rs); must run before anything else.
+    if std::env::args().nth(1).as_deref() == Some("--spawner") {
+        xhcid_interface::spawner::run_helper();
+    }
     common::init();
     daemon::Daemon::new(daemon);
 }
