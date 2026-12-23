@@ -195,6 +195,8 @@ pub struct HidInput {
     pub handler: ReportHandler,
     report_collections: HashMap<(Option<u8>, u32), Vec<Collection>>,
     pub digitizer_map: digitizer::DigitizerMap,
+    contacts: [digitizer::Contact; digitizer::MAX_CONTACTS],
+    gesture: digitizer::Gesture,
     left_shift: bool,
     right_shift: bool,
     last_mouse_pos: (i32, i32),
@@ -232,6 +234,8 @@ impl HidInput {
             handler,
             report_collections,
             digitizer_map,
+            contacts: [digitizer::Contact::default(); digitizer::MAX_CONTACTS],
+            gesture: digitizer::Gesture::new(),
             left_shift: false,
             right_shift: false,
             last_mouse_pos: (0, 0),
@@ -255,6 +259,8 @@ impl HidInput {
         let handler = &mut self.handler;
         let report_collections = &self.report_collections;
         let digitizer_map = &self.digitizer_map;
+        let contacts = &mut self.contacts;
+        let gesture = &mut self.gesture;
         let gamepad_state = &mut self.gamepad_state;
         let last_report = &mut self.last_report;
         let mut left_shift = self.left_shift;
@@ -288,6 +294,14 @@ impl HidInput {
         }
         for event in events {
             let field_key = (event.report_id, event.field_id);
+            if let Some(&(slot, kind)) = digitizer_map.slot_fields.get(&field_key) {
+                // Track every contact for the scroll gestures (below), whether or not it also moves the pointer.
+                match kind {
+                    0 => contacts[slot].x = digitizer_map.scale_abs(&field_key, event.value),
+                    1 => contacts[slot].y = digitizer_map.scale_abs(&field_key, event.value),
+                    _ => contacts[slot].tip = event.value != 0,
+                }
+            }
             if digitizer_map.is_secondary(&field_key) {
                 // Orbital has no multitouch; follow the first finger only.
                 continue;
@@ -517,6 +531,23 @@ impl HidInput {
             }
         }
 
+        let mut tap = false;
+        let mut gesture_scroll = 0;
+        if digitizer_map.is_digitizer && !digitizer_map.slot_fields.is_empty() {
+            let is_touchscreen = !digitizer_map.tip_click.is_empty();
+            let out = gesture.update(contacts, is_touchscreen, std::time::Instant::now());
+            if out.hold_pointer {
+                mouse_pos = last_mouse_pos;
+            }
+            if is_touchscreen {
+                // The tip switch alone no longer clicks: a tap, or hold-then-drag, does (see Gesture).
+                buttons[0] = out.left_down;
+                tap = out.tap;
+            }
+            gesture_scroll = out.scroll;
+        }
+        scroll_y += gesture_scroll;
+
         if mouse_pos != last_mouse_pos {
             last_mouse_pos = mouse_pos;
 
@@ -559,6 +590,15 @@ impl HidInput {
                 Ok(_) => (),
                 Err(err) => {
                     log::warn!("failed to send scroll event to orbital: {}", err);
+                }
+            }
+        }
+
+        if tap {
+            for left in [true, false] {
+                let button_event = orbclient::event::ButtonEvent { left, right: buttons[1], middle: buttons[2] };
+                if let Err(err) = display.write_event(button_event.to_event()) {
+                    log::warn!("failed to send tap to orbital: {}", err);
                 }
             }
         }

@@ -47,6 +47,8 @@ pub struct DigitizerMap {
     pub abs_ranges: HashMap<FieldKey, (i64, i64)>,
     /// Role of fields inside Finger collections.
     pub roles: HashMap<FieldKey, FieldRole>,
+    /// (contact slot, 0 = X / 1 = Y / 2 = Tip Switch) of every field inside a Finger collection, for gestures.
+    pub slot_fields: HashMap<FieldKey, (usize, u8)>,
     /// True if the device has any touch screen / pen / finger collection.
     pub is_digitizer: bool,
 }
@@ -63,6 +65,7 @@ impl DigitizerMap {
     pub fn new(descriptor: &ReportDescriptor) -> Self {
         let mut abs_ranges = HashMap::new();
         let mut roles = HashMap::new();
+        let mut slot_fields = HashMap::new();
         let mut is_digitizer = false;
         let mut tip_click = std::collections::HashSet::new();
 
@@ -71,9 +74,9 @@ impl DigitizerMap {
             // Within one report, fields appear in descriptor order, so the
             // first X, Y and Tip Switch inside a Finger collection belong to
             // the first contact slot.
-            let mut seen_x = false;
-            let mut seen_y = false;
-            let mut seen_tip = false;
+            let mut seen_x = 0usize;
+            let mut seen_y = 0usize;
+            let mut seen_tip = 0usize;
 
             for field in report.fields() {
                 let key = (report_id, u32::from(field.id()));
@@ -108,18 +111,21 @@ impl DigitizerMap {
                 }
                 is_digitizer = true;
 
-                let seen = match (page, usage) {
-                    (PAGE_GENERIC_DESKTOP, USAGE_X) => &mut seen_x,
-                    (PAGE_GENERIC_DESKTOP, USAGE_Y) => &mut seen_y,
-                    (PAGE_DIGITIZER, DIG_TIP_SWITCH) => &mut seen_tip,
+                let (seen, kind) = match (page, usage) {
+                    (PAGE_GENERIC_DESKTOP, USAGE_X) => (&mut seen_x, 0u8),
+                    (PAGE_GENERIC_DESKTOP, USAGE_Y) => (&mut seen_y, 1u8),
+                    (PAGE_DIGITIZER, DIG_TIP_SWITCH) => (&mut seen_tip, 2u8),
                     _ => continue,
                 };
-                let role = if *seen {
+                let role = if *seen > 0 {
                     FieldRole::SecondaryContact
                 } else {
                     FieldRole::Primary
                 };
-                *seen = true;
+                if *seen < MAX_CONTACTS {
+                    slot_fields.insert(key, (*seen, kind));
+                }
+                *seen += 1;
                 roles.insert(key, role);
             }
         }
@@ -135,6 +141,7 @@ impl DigitizerMap {
         Self {
             abs_ranges,
             roles,
+            slot_fields,
             is_digitizer,
             tip_click,
         }
@@ -150,5 +157,158 @@ impl DigitizerMap {
         let (min, max) = self.abs_ranges.get(key).copied().unwrap_or((0, 32767));
         let clamped = value.clamp(min, max);
         (((clamped - min) * 65535) / (max - min)) as i32
+    }
+}
+
+pub const MAX_CONTACTS: usize = 10;
+
+/// Last known state of one contact slot (position scaled to 0..=65535).
+#[derive(Clone, Copy, Default)]
+pub struct Contact {
+    pub x: i32,
+    pub y: i32,
+    pub tip: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TouchState {
+    Idle,
+    /// Finger down, not moved yet: a tap (click) or the start of a scroll or drag.
+    Pending,
+    Scrolling,
+    Dragging,
+}
+
+/// Scroll gestures. Orbital has no multitouch or touch events, so:
+/// - touchpad: two fingers down scroll (the pointer stays put);
+/// - touch screen: a quick drag with one finger scrolls, a tap clicks, and holding still for HOLD_MS before
+///   moving drags (left button down at the touch point), so window moves and selections still work.
+pub struct Gesture {
+    state: TouchState,
+    down_at: Option<std::time::Instant>,
+    start: (i32, i32),
+    prev_y: Option<i32>,
+    accum: i32,
+    pad_scrolling: bool,
+}
+
+pub struct GestureOut {
+    /// Keep the pointer where it is (it is being used as a scroll gesture, not to point).
+    pub hold_pointer: bool,
+    /// Scroll notches to send (positive = up, like a wheel).
+    pub scroll: i32,
+    /// Touch screen: state of the left button the gesture wants.
+    pub left_down: bool,
+    /// Touch screen: a tap happened, send a press and a release.
+    pub tap: bool,
+}
+
+const PAD_NOTCH: i32 = 1500;
+const TS_NOTCH: i32 = 1200;
+const TS_MOVE: i32 = 1500;
+const HOLD_MS: u128 = 400;
+
+impl Gesture {
+    pub fn new() -> Self {
+        Gesture {
+            state: TouchState::Idle,
+            down_at: None,
+            start: (0, 0),
+            prev_y: None,
+            accum: 0,
+            pad_scrolling: false,
+        }
+    }
+
+    fn take_notches(&mut self, delta: i32, notch: i32) -> i32 {
+        self.accum += delta;
+        let n = self.accum / notch;
+        self.accum -= n * notch;
+        n
+    }
+
+    pub fn update(
+        &mut self,
+        contacts: &[Contact; MAX_CONTACTS],
+        is_touchscreen: bool,
+        now: std::time::Instant,
+    ) -> GestureOut {
+        let mut out = GestureOut { hold_pointer: false, scroll: 0, left_down: false, tap: false };
+        if !is_touchscreen {
+            let down: Vec<&Contact> = contacts.iter().filter(|c| c.tip).collect();
+            if down.len() >= 2 {
+                let mean = (down.iter().map(|c| i64::from(c.y)).sum::<i64>() / down.len() as i64) as i32;
+                if self.pad_scrolling {
+                    if let Some(prev) = self.prev_y {
+                        out.scroll = self.take_notches(mean - prev, PAD_NOTCH);
+                    }
+                }
+                self.pad_scrolling = true;
+                self.prev_y = Some(mean);
+                out.hold_pointer = true;
+            } else if self.pad_scrolling {
+                // The last report of the gesture: the fingers lift one after the other, keep the pointer.
+                self.pad_scrolling = false;
+                self.prev_y = None;
+                self.accum = 0;
+                out.hold_pointer = true;
+            }
+            return out;
+        }
+
+        let c = contacts[0];
+        match self.state {
+            TouchState::Idle => {
+                if c.tip {
+                    self.state = TouchState::Pending;
+                    self.down_at = Some(now);
+                    self.start = (c.x, c.y);
+                    self.prev_y = Some(c.y);
+                    self.accum = 0;
+                }
+            }
+            TouchState::Pending => {
+                if !c.tip {
+                    self.state = TouchState::Idle;
+                    out.tap = true;
+                    out.hold_pointer = true;
+                } else {
+                    let moved = (c.x - self.start.0).abs().max((c.y - self.start.1).abs()) > TS_MOVE;
+                    out.hold_pointer = true;
+                    if moved {
+                        let held = self.down_at.map(|t| now.duration_since(t).as_millis()).unwrap_or(0);
+                        if held >= HOLD_MS {
+                            self.state = TouchState::Dragging;
+                            out.left_down = true;
+                            out.hold_pointer = false;
+                        } else {
+                            self.state = TouchState::Scrolling;
+                            self.prev_y = Some(c.y);
+                            out.scroll = self.take_notches(c.y - self.start.1, TS_NOTCH);
+                            self.prev_y = Some(c.y);
+                        }
+                    }
+                }
+            }
+            TouchState::Scrolling => {
+                if !c.tip {
+                    self.state = TouchState::Idle;
+                    out.hold_pointer = true;
+                } else {
+                    let prev = self.prev_y.unwrap_or(c.y);
+                    out.scroll = self.take_notches(c.y - prev, TS_NOTCH);
+                    self.prev_y = Some(c.y);
+                    out.hold_pointer = true;
+                }
+            }
+            TouchState::Dragging => {
+                if !c.tip {
+                    self.state = TouchState::Idle;
+                } else {
+                    out.left_down = true;
+                }
+            }
+        }
+        out
     }
 }
