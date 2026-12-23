@@ -17,9 +17,9 @@ libredox = { workspace = true, features = ["mkns"] }
 anyhow.workspace = true
 redox-scheme.workspace = true
 scheme-utils = { path = "../scheme-utils" }
-
-[dependencies.log]
-workspace = true
+plain.workspace = true
+log.workspace = true
+libc.workspace = true
 
 [dependencies.smoltcp]
 version = "0.14"
