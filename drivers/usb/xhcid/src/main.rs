@@ -234,11 +234,30 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
             log::info!("xhcid: {} dr_mode {:?}: not a host controller, exiting", device.path, mode);
             std::process::exit(0);
         }
-        // First bring-up: show what the firmware left in the OTG block (offsets unverified).
+        // Cadence USBSS OTG block (register map from the controller documentation / U-Boot
+        // drd.h facts): DID 0x0, RID 0x4, CAPABILITIES 0x8, CMD 0x10, STS 0x14, STATE 0x18.
+        // Firmware (U-Boot `usb start`) may or may not have left the host side running, so
+        // request it: CMD.HOST_BUS_REQ (bit 1) with the OTG state machine disabled (bit 3),
+        // then wait for STS.XHCI_READY (bit 26).
         if let Ok(otg) = unsafe { device.map_reg(0) } {
-            for off in (0..0x40usize).step_by(4) {
-                let v = unsafe { std::ptr::read_volatile(otg.add(off) as *const u32) };
-                log::info!("xhcid: cdns otg[{off:#04x}] = {v:#010x}");
+            let rd = |off: usize| unsafe { std::ptr::read_volatile(otg.add(off) as *const u32) };
+            log::info!(
+                "xhcid: cdns otg DID {:#010x} RID {:#010x} CAP {:#010x} CMD {:#010x} STS {:#010x} STATE {:#010x}",
+                rd(0x0), rd(0x4), rd(0x8), rd(0x10), rd(0x14), rd(0x18)
+            );
+            const STS_XHCI_READY: u32 = 1 << 26;
+            if rd(0x14) & STS_XHCI_READY == 0 {
+                unsafe { std::ptr::write_volatile(otg.add(0x10) as *mut u32, (1 << 1) | (1 << 3)) };
+                for _ in 0..1000 {
+                    if rd(0x14) & STS_XHCI_READY != 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                log::info!(
+                    "xhcid: cdns host requested: CMD {:#010x} STS {:#010x} (xhci ready: {})",
+                    rd(0x10), rd(0x14), rd(0x14) & STS_XHCI_READY != 0
+                );
             }
         }
     }
