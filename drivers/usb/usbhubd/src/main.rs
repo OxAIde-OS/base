@@ -250,6 +250,28 @@ fn main() {
                 log::info!("port {} status {:X?}", port, port_sts);
             }
 
+            // A connection change since the last poll: acknowledge it (it was never cleared, so it stayed set),
+            // and if the device we attached is now connected again, it was unplugged and replugged between two
+            // polls (or the link dropped): detach the old one first so its driver and schemes are torn down.
+            let connection_changed = match port_sts {
+                usb::HubPortStatus::V3(s) => s.contains(usb::HubPortStatusV3::CONNECTION_CHANGED),
+                usb::HubPortStatus::V2(s) => s.contains(usb::HubPortStatusV2::CONNECTION_CHANGED),
+            };
+            if connection_changed {
+                let _ = handle.device_request(
+                    PortReqTy::Class,
+                    PortReqRecipient::Other,
+                    usb::SetupReq::ClearFeature as u8,
+                    usb::HubPortFeature::CPortConnection as u16,
+                    u16::from(port),
+                    DeviceReqData::NoData,
+                );
+                if state.attached && port_sts.is_connected() {
+                    log::info!("port {port}: connection changed while attached, detaching the old device");
+                    state.ensure_attached(false);
+                }
+            }
+
             // Ensure port is powered on
             if !port_sts.is_powered() {
                 log::info!("power on port {port}");
