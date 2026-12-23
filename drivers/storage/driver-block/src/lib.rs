@@ -310,9 +310,38 @@ impl<T: Disk> DiskScheme<T> {
             handles: HandleMap::new(),
         };
 
-        let cap_id = inner.scheme_root().expect("failed to get this scheme root");
-        register_scheme_inner(&socket, &inner.scheme_name, cap_id)
-            .expect("failed to register disk scheme root");
+        // A previous instance for the same device (unplug and replug) can leave its scheme registered: the dead
+        // scheme stays in the namespace while another process still holds a handle on it (a disk scanner or
+        // mounter opened it). Retry for a moment, then fall back to a numbered name (disk.xxx.1, .2, ...) so
+        // the replugged device still appears instead of the driver dying with EEXIST.
+        let base_name = inner.scheme_name.clone();
+        let mut attempts = 0;
+        let mut suffix = 0;
+        loop {
+            // register_scheme_inner consumes the root capability (it is closed even when the registration fails),
+            // so every attempt needs its own fresh root handle: reusing one left the numbered fallback's root
+            // handle dead (EBADF on ls and open).
+            let cap_id = inner.scheme_root().expect("failed to get this scheme root");
+            match register_scheme_inner(&socket, &inner.scheme_name, cap_id) {
+                Ok(_) => break,
+                Err(err) if err.errno == syscall::EEXIST && attempts < 20 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(err) if err.errno == syscall::EEXIST && suffix < 32 => {
+                    suffix += 1;
+                    inner.scheme_name = format!("{base_name}.{suffix}");
+                }
+                Err(err) => {
+                    eprintln!("failed to register disk scheme root {}: {err}", inner.scheme_name);
+                    std::process::exit(1);
+                }
+            }
+        }
+        if suffix > 0 {
+            eprintln!("disk scheme {base_name} is still held by a previous instance, registered as {}", inner.scheme_name);
+        }
+
 
         if let Some(daemon) = daemon {
             daemon.ready();
