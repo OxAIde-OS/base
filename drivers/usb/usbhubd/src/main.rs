@@ -211,8 +211,25 @@ fn main() {
     // Address Device failed with a transaction error (Ultra96-V2 USB2744).
     let mut default_address_owner: Option<usize> = None;
 
+    // A failed hub request (e.g. xhcid's ep0 deadline) must not kill the
+    // monitor: warn, skip the port this round and try again. If nothing has
+    // succeeded for HUB_DEAD_AFTER, or the device is gone, exit (xhcid
+    // respawns usbhubd when the hub is attached again).
+    const HUB_DEAD_AFTER: time::Duration = time::Duration::from_secs(10);
+    let mut last_ok = time::Instant::now();
+    // True when the error means the hub is gone.
+    let request_failed = |port: u8, what: &str, err: &xhcid_interface::XhciClientHandleError| -> bool {
+        log::warn!("{}: port {port}: {what} failed: {err}; skipping the port this round", port_id);
+        let gone = matches!(err, xhcid_interface::XhciClientHandleError::IoError(e) if e.raw_os_error() == Some(19));
+        if gone {
+            log::error!("{}: hub is gone, exiting", port_id);
+        }
+        gone
+    };
+
     //TODO: use change flags?
     loop {
+        let mut round_ok = false;
         for port in 1..=ports {
             let port_idx: usize = port.checked_sub(1).unwrap().into();
             let owner_busy = default_address_owner.is_some_and(|o| o != port_idx);
@@ -220,7 +237,7 @@ fn main() {
 
             let port_sts = if usb_3 {
                 let mut port_sts = usb::HubPortStatusV3::default();
-                handle
+                let res = handle
                     .device_request(
                         PortReqTy::Class,
                         PortReqRecipient::Other,
@@ -228,12 +245,18 @@ fn main() {
                         0,
                         u16::from(port),
                         DeviceReqData::In(unsafe { plain::as_mut_bytes(&mut port_sts) }),
-                    )
-                    .expect("Failed to retrieve port status");
+                    );
+                if let Err(err) = res {
+                    if request_failed(port, "GET_STATUS", &err) {
+                        return;
+                    }
+                    continue;
+                }
+                round_ok = true;
                 usb::HubPortStatus::V3(port_sts)
             } else {
                 let mut port_sts = usb::HubPortStatusV2::default();
-                handle
+                let res = handle
                     .device_request(
                         PortReqTy::Class,
                         PortReqRecipient::Other,
@@ -241,8 +264,14 @@ fn main() {
                         0,
                         u16::from(port),
                         DeviceReqData::In(unsafe { plain::as_mut_bytes(&mut port_sts) }),
-                    )
-                    .expect("Failed to retrieve port status");
+                    );
+                if let Err(err) = res {
+                    if request_failed(port, "GET_STATUS", &err) {
+                        return;
+                    }
+                    continue;
+                }
+                round_ok = true;
                 usb::HubPortStatus::V2(port_sts)
             };
             if state.port_sts != port_sts {
@@ -253,16 +282,19 @@ fn main() {
             // Ensure port is powered on
             if !port_sts.is_powered() {
                 log::info!("power on port {port}");
-                handle
-                    .device_request(
-                        PortReqTy::Class,
-                        PortReqRecipient::Other,
-                        usb::SetupReq::SetFeature as u8,
-                        usb::HubPortFeature::PortPower as u16,
-                        u16::from(port),
-                        DeviceReqData::NoData,
-                    )
-                    .expect("Failed to set port power");
+                if let Err(err) = handle.device_request(
+                    PortReqTy::Class,
+                    PortReqRecipient::Other,
+                    usb::SetupReq::SetFeature as u8,
+                    usb::HubPortFeature::PortPower as u16,
+                    u16::from(port),
+                    DeviceReqData::NoData,
+                ) {
+                    if request_failed(port, "SET_FEATURE(PORT_POWER)", &err) {
+                        return;
+                    }
+                    continue;
+                }
                 state.ensure_attached(false);
                 continue;
             }
@@ -292,16 +324,21 @@ fn main() {
                 }
                 default_address_owner = Some(port_idx);
                 log::info!("reset port {port}");
-                handle
-                    .device_request(
-                        PortReqTy::Class,
-                        PortReqRecipient::Other,
-                        usb::SetupReq::SetFeature as u8,
-                        usb::HubPortFeature::PortReset as u16,
-                        u16::from(port),
-                        DeviceReqData::NoData,
-                    )
-                    .expect("Failed to set port enable");
+                if let Err(err) = handle.device_request(
+                    PortReqTy::Class,
+                    PortReqRecipient::Other,
+                    usb::SetupReq::SetFeature as u8,
+                    usb::HubPortFeature::PortReset as u16,
+                    u16::from(port),
+                    DeviceReqData::NoData,
+                ) {
+                    // The reset never started: don't hold the default address.
+                    default_address_owner = None;
+                    if request_failed(port, "SET_FEATURE(PORT_RESET)", &err) {
+                        return;
+                    }
+                    continue;
+                }
                 state.ensure_attached(false);
                 continue;
             }
@@ -324,6 +361,13 @@ fn main() {
             if state.settled() && default_address_owner == Some(port_idx) {
                 default_address_owner = None;
             }
+        }
+
+        if round_ok {
+            last_ok = time::Instant::now();
+        } else if last_ok.elapsed() >= HUB_DEAD_AFTER {
+            log::error!("{}: no hub request succeeded for {:?}, exiting", port_id, HUB_DEAD_AFTER);
+            std::process::exit(1);
         }
 
         //TODO: use interrupts or poll faster?
