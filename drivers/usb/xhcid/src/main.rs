@@ -208,11 +208,49 @@ const SCHEME_WORKERS: usize = 32;
 /// `generic-xhci`, or a Synopsys DWC3 core that is first put into host mode.
 fn platform_daemon(daemon: daemon::Daemon) -> ! {
     let device = dt_interface::DtDevice::from_env().expect("xhcid: no HWD_DT_PATH");
-    let phys = device.regs.first().map(|r| r.0).unwrap_or(0);
+    // Cadence USB3 (TI J721E: `cdns,usb3`): regs are "otg", "xhci", "dev"; the xHCI registers are
+    // reg 1. Only the host-mode node is used (the AI-64's usb0 is peripheral-only and unpowered).
+    let is_cdns = device.compatible.iter().any(|c| c == "cdns,usb3");
+    let xhci_reg = if is_cdns { 1 } else { 0 };
+    let phys = device.regs.get(xhci_reg).map(|r| r.0).unwrap_or(0);
     let name = format!("platform-{phys:x}_xhci");
     common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
 
-    let address = unsafe { device.map_reg(0) }.expect("xhcid: map registers") as usize;
+    if is_cdns {
+        let mode = dt_interface::read_dtb()
+            .ok()
+            .and_then(|dtb| {
+                let tree = dt_interface::Tree::parse(&dtb).ok()?;
+                let node = tree.find_path(&device.path)?;
+                Some(
+                    tree.strings(node, "dr_mode")
+                        .first()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        if mode != "host" && mode != "otg" {
+            log::info!("xhcid: {} dr_mode {:?}: not a host controller, exiting", device.path, mode);
+            std::process::exit(0);
+        }
+        // First bring-up: show what the firmware left in the OTG block (offsets unverified).
+        if let Ok(otg) = unsafe { device.map_reg(0) } {
+            for off in (0..0x40usize).step_by(4) {
+                let v = unsafe { std::ptr::read_volatile(otg.add(off) as *const u32) };
+                log::info!("xhcid: cdns otg[{off:#04x}] = {v:#010x}");
+            }
+        }
+    }
+
+    let address = unsafe { device.map_reg(xhci_reg) }.expect("xhcid: map registers") as usize;
+    if is_cdns {
+        let caplen = unsafe { std::ptr::read_volatile(address as *const u32) };
+        let usbsts_off = (caplen & 0xff) as usize;
+        let sts = unsafe { std::ptr::read_volatile((address + usbsts_off + 4) as *const u32) };
+        let cmd = unsafe { std::ptr::read_volatile((address + usbsts_off) as *const u32) };
+        log::info!("xhcid: cdns xhci cap {caplen:#010x} USBCMD {cmd:#010x} USBSTS {sts:#010x}");
+    }
     let is_fsl_dwc3 = device
         .compatible
         .iter()
