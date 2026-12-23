@@ -29,9 +29,11 @@ int main(void) {
     EGLint ma, mi;
     if (!eglInitialize(dpy, &ma, &mi)) { printf("eglwin: eglInitialize %#x\n", eglGetError()); return 1; }
     eglBindAPI(EGL_OPENGL_ES_API);
-    EGLint ca[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE };
+    EGLint ca[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, geti("EGLWIN_ALPHA", 8), EGL_NONE };
     EGLConfig cfg; EGLint n = 0;
     if (!eglChooseConfig(dpy, ca, &cfg, 1, &n) || n < 1) { printf("eglwin: no window config %#x\n", eglGetError()); return 1; }
+    { EGLint r, g, b, a; eglGetConfigAttrib(dpy, cfg, EGL_RED_SIZE, &r); eglGetConfigAttrib(dpy, cfg, EGL_GREEN_SIZE, &g); eglGetConfigAttrib(dpy, cfg, EGL_BLUE_SIZE, &b); eglGetConfigAttrib(dpy, cfg, EGL_ALPHA_SIZE, &a); printf("eglwin: config R%d G%d B%d A%d\n", r, g, b, a); }
     EGLSurface surf = eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)(intptr_t)orb_window_fd(win), NULL);
     if (surf == EGL_NO_SURFACE) { printf("eglwin: eglCreateWindowSurface %#x\n", eglGetError()); return 1; }
     EGLint xa[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
@@ -56,6 +58,11 @@ int main(void) {
         glUseProgram(p); glUniform1f(ut, i / 120.0f);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad); glEnableVertexAttribArray(0);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (i == 2) { /* what the GPU really wrote: bottom-right (blue) and top-right (red) corners */
+            GLubyte px[4];
+            glReadPixels(W - 10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px); printf("eglwin: bottom-right px %u %u %u %u (want 0 0 255 255)\n", px[0], px[1], px[2], px[3]);
+            glReadPixels(W - 10, H - 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px); printf("eglwin: top-right px %u %u %u %u (want 255 0 0 255)\n", px[0], px[1], px[2], px[3]);
+        }
         eglSwapBuffers(dpy, surf);
         double now = now_ms();
         if (now - tlast >= 1000) { printf("eglwin: %.1f fps\n", (i + 1 - nl) * 1000.0 / (now - tlast)); tlast = now; nl = i + 1; }
