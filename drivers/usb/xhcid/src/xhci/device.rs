@@ -320,7 +320,14 @@ impl<const N: usize> Xhci<N> {
                 match child.kill() {
                     Ok(()) => {
                         debug!("killed driver process {} for port {}", child.id(), port_id);
-                        match child.try_wait() {
+                        // Give the killed driver a moment to exit and reap it.
+                        let waited = std::time::Instant::now();
+                        let mut exited = child.try_wait();
+                        while matches!(exited, Ok(None)) && waited.elapsed() < std::time::Duration::from_millis(500) {
+                            thread::sleep(std::time::Duration::from_millis(10));
+                            exited = child.try_wait();
+                        }
+                        match exited {
                             Ok(status_opt) => match status_opt {
                                 Some(status) => {
                                     debug!(
@@ -406,7 +413,7 @@ pub fn start_device_enumerator<const N: usize>(hci: &Arc<Xhci<N>>) {
 }
 
 /// True when `p` sits below `anc` (same root port, route string extends `anc`'s).
-fn is_descendant_of(p: PortId, anc: PortId) -> bool {
+pub(crate) fn is_descendant_of(p: PortId, anc: PortId) -> bool {
     if p.root_hub_port_num != anc.root_hub_port_num {
         return false;
     }
