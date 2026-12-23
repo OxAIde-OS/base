@@ -5,7 +5,7 @@ use std::{cmp, fmt};
 use common::dma::Dma;
 use common::io::Io;
 use log::{debug, error, trace, warn};
-use syscall::{Error, Result, EBADF, EBADFD, EINVAL, EIO, ENOSYS};
+use syscall::{Error, Result, EBADF, EBADFD, EINVAL, EIO, ENOSYS, ETIMEDOUT};
 
 use self::irq_reactor::{EventDoorbell, RingId};
 use self::trb::{TransferKind, Trb, TrbCompletionCode, TrbType};
@@ -38,6 +38,9 @@ impl<'a, T> fmt::Debug for DmaSliceDbg<'a, T> {
             .finish()
     }
 }
+
+/// How long a control transfer may take before it is aborted.
+const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl<const N: usize> Xhci<N> {
     /// Set Command Abort (CRCR.CA) if the command ring is running (xHCI
@@ -197,7 +200,29 @@ impl<const N: usize> Xhci<N> {
         };
 
         crate::req_track::set_stage("control: submitted, waiting for completion event");
-        let trbs = future.await;
+        // A device that NAKs the data or status stage forever must not block this client and the port's control
+        // lock for good (seen with a card reader that NAKed a redundant CLEAR_FEATURE): like Linux
+        // (USB_CTRL_SET_TIMEOUT), give up after 5 s, stop the endpoint, drop the TD and report a timeout.
+        let trbs = match with_deadline(future, CONTROL_TIMEOUT).await {
+            Ok(trbs) => trbs,
+            Err(future) => {
+                warn!(
+                    "{} {}: control transfer did not complete in {} s, aborting it",
+                    name,
+                    port_num,
+                    CONTROL_TIMEOUT.as_secs()
+                );
+                crate::req_track::set_stage("control: timed out, aborting ep0");
+                if let Err(err) = self.abort_ep0(port_num).await {
+                    log::error!("port {}: aborting the control endpoint failed: {}", port_num, err);
+                }
+                // The Stop Endpoint normally completes the pending TD with a Stopped event; wait briefly for that
+                // so the waiter is gone. If it never comes, the stale waiter is dropped (a later event for those
+                // TRBs finds no owner and is discarded by the reactor).
+                let _ = with_deadline(future, std::time::Duration::from_secs(1)).await;
+                return Err(Error::new(ETIMEDOUT));
+            }
+        };
         crate::req_track::set_stage("control: completed");
         let event_trb = trbs.event_trb;
         let status_trb = trbs.src_trb.ok_or(Error::new(EIO))?;
@@ -227,6 +252,40 @@ impl<const N: usize> Xhci<N> {
         //self.event_handler_finished();
 
         Ok(event_trb)
+    }
+
+    /// Stop the default control endpoint (DCI 1) after a timed-out request and move its dequeue pointer past the
+    /// abandoned TD (xHCI 1.2 sections 4.6.9 and 4.6.10), so the next request starts on a clean ring.
+    async fn abort_ep0(&self, port_num: PortId) -> Result<()> {
+        const EP0_DCI: u8 = 1;
+        let slot = self
+            .port_states
+            .get(&port_num)
+            .ok_or(Error::new(EBADFD))?
+            .slot;
+        let (event_trb, command_trb) = self
+            .execute_command(|trb, cycle| trb.stop_endpoint(slot, EP0_DCI, false, cycle))
+            .await;
+        if let Err(err) = handle_event_trb("STOP_ENDPOINT", &event_trb, &command_trb) {
+            // Context state error: the endpoint had already stopped or halted.
+            debug!("stop control endpoint: {err}");
+        }
+        let deque_ptr_and_cycle = {
+            let mut port_state = self.port_state_mut(port_num)?;
+            let endpoint_state = port_state
+                .endpoint_states
+                .get_mut(&EndpNum::new(0))
+                .ok_or(Error::new(EIO))?;
+            endpoint_state.ring().ok_or(Error::new(EIO))?.register()
+        };
+        let (event_trb, command_trb) = self
+            .execute_command(|trb, cycle| {
+                trb.set_tr_deque_ptr(deque_ptr_and_cycle, cycle, StreamContextType::SecondaryRing, 0, EP0_DCI, slot)
+            })
+            .await;
+        handle_event_trb("SET_TR_DEQUEUE_PTR", &event_trb, &command_trb)?;
+        log::info!("port {}: control endpoint aborted and recovered", port_num);
+        Ok(())
     }
 
     /// Reset a halted default control endpoint (DCI 1) and move its dequeue
