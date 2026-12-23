@@ -81,8 +81,15 @@ struct SchemeRegister {
 impl SchemeRegister {
     fn register(&self, fd: FdGuard) -> Result<()> {
         let mut ns = self.target_namespace.borrow_mut();
-        if ns.schemes.contains_key(&self.scheme_name) {
-            return Err(Error::new(EEXIST));
+        if let Some(existing) = ns.schemes.get(&self.scheme_name) {
+            // A scheme whose handler died stays in the namespace until someone removes it, which blocked
+            // re-registering the same name (an unplugged and replugged USB disk got EEXIST for good). The kernel
+            // refuses every call on such a scheme with ENODEV: probe it and replace it if it is dead.
+            let mut stat = Stat::default();
+            if !matches!(existing.fstat(&mut stat), Err(ref err) if err.errno == ENODEV) {
+                return Err(Error::new(EEXIST));
+            }
+            warn!("scheme {} is dead, replacing it", self.scheme_name);
         }
         ns.schemes.insert(self.scheme_name.clone(), Arc::new(fd));
         Ok(())

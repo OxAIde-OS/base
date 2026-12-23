@@ -310,7 +310,6 @@ impl<T: Disk> DiskScheme<T> {
             handles: HandleMap::new(),
         };
 
-        let cap_id = inner.scheme_root().expect("failed to get this scheme root");
         // A previous instance for the same device (unplug and replug) can leave its scheme registered: the dead
         // scheme stays in the namespace while another process still holds a handle on it (a disk scanner or
         // mounter opened it). Retry for a moment, then fall back to a numbered name (disk.xxx.1, .2, ...) so
@@ -319,6 +318,10 @@ impl<T: Disk> DiskScheme<T> {
         let mut attempts = 0;
         let mut suffix = 0;
         loop {
+            // register_scheme_inner consumes the root capability (it is closed even when the registration fails),
+            // so every attempt needs its own fresh root handle: reusing one left the numbered fallback's root
+            // handle dead (EBADF on ls and open).
+            let cap_id = inner.scheme_root().expect("failed to get this scheme root");
             match register_scheme_inner(&socket, &inner.scheme_name, cap_id) {
                 Ok(_) => break,
                 Err(err) if err.errno == syscall::EEXIST && attempts < 20 => {
