@@ -337,12 +337,30 @@ impl<const N: usize> Xhci<N> {
             "port {port_num} endpoint {endp_num:?} before flush: {}",
             self.dump_endpoint(port_num, slot, dci)
         );
-        let (event_trb, command_trb) = self
-            .execute_command(|trb, cycle| trb.stop_endpoint(slot, dci, false, cycle))
-            .await;
-        if let Err(err) = handle_event_trb("STOP_ENDPOINT", &event_trb, &command_trb) {
-            // Context state error: it was already stopped.
-            log::debug!("stop endpoint: {err}");
+        // Set TR Dequeue Pointer is only valid in the Stopped (or Error) state, and which command gets there
+        // depends on where the endpoint is now (xHCI 4.6.9, 4.6.8): Stop Endpoint only works on a Running
+        // endpoint, a Halted one (e.g. after a bulk STALL) needs Reset Endpoint. Sending Stop to a Halted
+        // endpoint fails with Context State Error and the Set TR Dequeue then fails too, which left the next
+        // request stuck forever.
+        match self.get_endp_status(port_num, endp_num) {
+            Ok(EndpointStatus::Halted) | Ok(EndpointStatus::Error) => {
+                if let Err(err) = self.reset_endpoint(port_num, endp_num, false).await {
+                    log::warn!("port {port_num} endpoint {endp_num:?}: reset of halted endpoint failed: {err}");
+                }
+            }
+            Ok(EndpointStatus::Stopped) | Ok(EndpointStatus::Disabled) => {}
+            Ok(EndpointStatus::Enabled) | Err(_) => {
+                let (event_trb, command_trb) = self
+                    .execute_command(|trb, cycle| trb.stop_endpoint(slot, dci, false, cycle))
+                    .await;
+                if let Err(err) = handle_event_trb("STOP_ENDPOINT", &event_trb, &command_trb) {
+                    // Context state error: it was already stopped (or halted meanwhile).
+                    log::debug!("stop endpoint: {err}");
+                    if matches!(self.get_endp_status(port_num, endp_num), Ok(EndpointStatus::Halted) | Ok(EndpointStatus::Error)) {
+                        self.reset_endpoint(port_num, endp_num, false).await.ok();
+                    }
+                }
+            }
         }
         let deque = {
             let mut port_state = self
