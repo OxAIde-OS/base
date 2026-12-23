@@ -319,60 +319,10 @@ impl<const N: usize> Xhci<N> {
         // AX88179, both broken, and the network was dead.
         self.pending_spawns.lock().unwrap().retain(|(p, _)| *p != port_id);
         self.free_dma_pool(port_id);
-        if let Some(children) = self.drivers.remove(&port_id) {
-            for mut child in children {
-                debug!("killing driver process {} for port {}", child.id(), port_id);
-                match child.kill() {
-                    Ok(()) => {
-                        debug!("killed driver process {} for port {}", child.id(), port_id);
-                        // Give the killed driver a moment to exit and reap it.
-                        let waited = std::time::Instant::now();
-                        let mut exited = child.try_wait();
-                        while matches!(exited, Ok(None)) && waited.elapsed() < std::time::Duration::from_millis(500) {
-                            thread::sleep(std::time::Duration::from_millis(10));
-                            exited = child.try_wait();
-                        }
-                        match exited {
-                            Ok(status_opt) => match status_opt {
-                                Some(status) => {
-                                    debug!(
-                                        "driver process {} for port {} exited with status {}",
-                                        child.id(),
-                                        port_id,
-                                        status
-                                    );
-                                }
-                                None => {
-                                    //TODO: kill harder
-                                    warn!(
-                                        "driver process {} for port {} still running",
-                                        child.id(),
-                                        port_id
-                                    );
-                                }
-                            },
-                            Err(err) => {
-                                warn!(
-                                    "failed to wait for the driver process {} for port {}: {}",
-                                    child.id(),
-                                    port_id,
-                                    err
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warn!(
-                            "failed to kill the driver process {} for port {}: {}",
-                            child.id(),
-                            port_id,
-                            err
-                        );
-                    }
-                }
-            }
-        }
-
+        // Take the port out of port_states first: the IRQ reactor completes the transfer waiters of a port that is
+        // gone (sweep_dead_rings), which is what unblocks a driver stuck inside an xhcid request so that it can exit
+        // when it is killed below.
+        let drivers = self.drivers.remove(&port_id);
         let tracked_slot = self.active_slots.lock().unwrap().remove(&port_id);
         let slot_to_disable = match self
             .port_states
@@ -388,6 +338,37 @@ impl<const N: usize> Xhci<N> {
             }
             crate::chmap::RemoveResult::Missing => tracked_slot,
         };
+        if let Some(children) = drivers {
+            let mut survivors = Vec::new();
+            for mut child in children {
+                debug!("killing driver process {} for port {}", child.id(), port_id);
+                if let Err(err) = child.kill() {
+                    warn!("failed to kill the driver process {} for port {}: {}", child.id(), port_id, err);
+                }
+                // Give the killed driver a moment to exit and reap it.
+                let waited = std::time::Instant::now();
+                let mut exited = child.try_wait();
+                while matches!(exited, Ok(None)) && waited.elapsed() < std::time::Duration::from_millis(1000) {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                    exited = child.try_wait();
+                }
+                match exited {
+                    Ok(Some(status)) => {
+                        debug!("driver process {} for port {} exited with status {}", child.id(), port_id, status);
+                    }
+                    Ok(None) => {
+                        warn!("driver process {} for port {} still running; waiting for it before the next driver", child.id(), port_id);
+                        survivors.push(child);
+                    }
+                    Err(err) => {
+                        warn!("failed to wait for the driver process {} for port {}: {}", child.id(), port_id, err);
+                    }
+                }
+            }
+            if !survivors.is_empty() {
+                self.zombies.lock().unwrap().entry(port_id).or_default().extend(survivors);
+            }
+        }
         if let Some(slot) = slot_to_disable {
             debug!("disabling port slot {} for port {}", slot, port_id);
             let result = self.disable_port_slot(slot).await.and(Ok(true));
@@ -402,6 +383,28 @@ impl<const N: usize> Xhci<N> {
                 port_id
             );
             Ok(false)
+        }
+    }
+
+    /// Wait (bounded) for killed drivers of `port_id` that had not exited yet, so a new driver on the same port
+    /// does not collide with the old one's scheme name ("File exists").
+    pub(super) fn wait_for_zombies(&self, port_id: PortId) {
+        let Some(mut list) = self.zombies.lock().unwrap().remove(&port_id) else { return };
+        let start = std::time::Instant::now();
+        list.retain_mut(|c| loop {
+            match c.try_wait() {
+                Ok(None) if start.elapsed() < std::time::Duration::from_secs(2) => {
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    warn!("port {}: old driver process {} is still alive after 2 s", port_id, c.id());
+                    break true;
+                }
+                _ => break false,
+            }
+        });
+        if !list.is_empty() {
+            self.zombies.lock().unwrap().insert(port_id, list);
         }
     }
 }

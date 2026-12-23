@@ -218,6 +218,7 @@ impl<const N: usize> Xhci<N> {
             next_handle: AtomicUsize::new(0),
             port_states: CHashMap::with_capacity(256),
             drivers: CHashMap::new(),
+            zombies: Mutex::new(std::collections::HashMap::new()),
             scheme_name,
 
             interrupt_method,

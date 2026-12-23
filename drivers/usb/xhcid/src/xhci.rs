@@ -124,6 +124,8 @@ pub struct Xhci<const N: usize> {
     next_handle: AtomicUsize,
     port_states: CHashMap<PortId, PortState<N>>,
     drivers: CHashMap<PortId, Vec<crate::spawner::DriverProc>>,
+    /// Killed drivers that had not exited yet when their port was detached.
+    zombies: Mutex<std::collections::HashMap<PortId, Vec<crate::spawner::DriverProc>>>,
     scheme_name: String,
 
     interrupt_method: InterruptMethod,
