@@ -291,7 +291,28 @@ impl<const N: usize> Xhci<N> {
         Ok(())
     }
 
+    /// Detach `port_id` and everything attached behind it (a hub's children), deepest first.
     pub async fn detach_device(&self, port_id: PortId) -> Result<bool> {
+        let mut children: Vec<PortId> = self
+            .active_slots
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|p| **p != port_id && is_descendant_of(**p, port_id))
+            .copied()
+            .collect();
+        children.sort_by_key(|p| std::cmp::Reverse(p.hub_depth()));
+        for child in children {
+            match self.detach_one(child).await {
+                Ok(true) => info!("Device on port {} (behind {}) was detached", child, port_id),
+                Ok(false) => (),
+                Err(err) => warn!("detaching port {} behind {} failed: {}", child, port_id, err),
+            }
+        }
+        self.detach_one(port_id).await
+    }
+
+    async fn detach_one(&self, port_id: PortId) -> Result<bool> {
         self.free_dma_pool(port_id);
         if let Some(children) = self.drivers.remove(&port_id) {
             for mut child in children {
@@ -382,4 +403,14 @@ pub fn start_device_enumerator<const N: usize>(hci: &Arc<Xhci<N>>) {
         debug!("Started Device Enumerator");
         DeviceEnumerator::new(hci_clone).run();
     }));
+}
+
+/// True when `p` sits below `anc` (same root port, route string extends `anc`'s).
+fn is_descendant_of(p: PortId, anc: PortId) -> bool {
+    if p.root_hub_port_num != anc.root_hub_port_num {
+        return false;
+    }
+    let depth = u32::from(anc.hub_depth());
+    let mask = if depth == 0 { 0 } else { (1u32 << (4 * depth)) - 1 };
+    p.route_string & mask == anc.route_string && p.hub_depth() > anc.hub_depth()
 }
