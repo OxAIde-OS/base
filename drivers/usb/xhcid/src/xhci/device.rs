@@ -159,7 +159,10 @@ impl<const N: usize> Xhci<N> {
     /// Undo a failed or abandoned attach: forget the port state and disable
     /// the slot.
     pub async fn release_failed_attach(&self, port_id: PortId, slot: u8) {
-        self.port_states.remove(&port_id);
+        self.active_slots.lock().unwrap().remove(&port_id);
+        let _ = self
+            .port_states
+            .remove_timeout(&port_id, std::time::Duration::from_secs(2));
         match self.disable_port_slot(slot).await {
             Ok(()) => debug!("Port {}: released slot {}", port_id, slot),
             Err(err) => warn!("Port {}: failed to disable slot {}: {}", port_id, slot, err),
@@ -214,6 +217,7 @@ impl<const N: usize> Xhci<N> {
                 .collect::<BTreeMap<_, _>>(),
             };
             self.port_states.insert(port_id, port_state);
+            self.active_slots.lock().unwrap().insert(port_id, slot);
             debug!("Got port states!");
 
             // Ensure correct packet size is used
@@ -341,12 +345,27 @@ impl<const N: usize> Xhci<N> {
             }
         }
 
-        if let Some(state) = self.port_states.remove(&port_id) {
-            debug!("disabling port slot {} for port {}", state.slot, port_id);
-            let result = self.disable_port_slot(state.slot).await.and(Ok(true));
+        let tracked_slot = self.active_slots.lock().unwrap().remove(&port_id);
+        let slot_to_disable = match self
+            .port_states
+            .remove_timeout(&port_id, std::time::Duration::from_secs(2))
+        {
+            crate::chmap::RemoveResult::Removed(state) => Some(state.slot),
+            crate::chmap::RemoveResult::Busy => {
+                warn!(
+                    "port {}: port_states guard still held after 2 s; detached key and disabling slot {:?}",
+                    port_id, tracked_slot
+                );
+                tracked_slot
+            }
+            crate::chmap::RemoveResult::Missing => tracked_slot,
+        };
+        if let Some(slot) = slot_to_disable {
+            debug!("disabling port slot {} for port {}", slot, port_id);
+            let result = self.disable_port_slot(slot).await.and(Ok(true));
             debug!(
                 "disabled port slot {} for port {} with result: {:?}",
-                state.slot, port_id, result
+                slot, port_id, result
             );
             result
         } else {

@@ -182,6 +182,7 @@ impl<const N: usize> IrqReactor<N> {
             // Pick up newly registered waiters even when no new event arrives,
             // so one whose completion was already buffered isn't left waiting.
             self.handle_requests();
+            self.sweep_dead_rings();
 
             let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
 
@@ -298,6 +299,7 @@ impl<const N: usize> IrqReactor<N> {
             }
 
             self.handle_requests();
+            self.sweep_dead_rings();
             {
                 let mut event_ring = hci_clone.primary_event_ring.lock().unwrap();
                 loop {
@@ -485,6 +487,35 @@ impl<const N: usize> IrqReactor<N> {
             .erdp_high
             .write((dequeue_pointer >> 32) as u32);
     }
+    fn sweep_dead_rings(&mut self) {
+        let mut index = 0;
+        while index < self.states.len() {
+            let dead = match self.states[index].kind {
+                StateKind::Transfer { ring_id, .. } => {
+                    // Use contains_key (table lock only) so the reactor never
+                    // blocks behind a worker thread holding a port_states guard.
+                    !self.hci.port_states.contains_key(&ring_id.port)
+                }
+                _ => false,
+            };
+            if dead {
+                let state = self.states.remove(index);
+                log::debug!("Completing transfer waiter for detached port: {:?}", state.kind);
+                state.finish(Some(NextEventTrb {
+                    event_trb: Trb {
+                        data_low: common::io::Mmio::new(0),
+                        data_high: common::io::Mmio::new(0),
+                        status: common::io::Mmio::new(0),
+                        control: common::io::Mmio::new(0),
+                    },
+                    src_trb: None,
+                }));
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     fn handle_requests(&mut self) {
         let new: Vec<State> = self
             .irq_receiver
