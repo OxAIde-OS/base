@@ -8,6 +8,8 @@
 //! |--------------------|---------------------------------------------------|-----------------------------------------------------|
 //! | `version`          | firmware description and ABI                      | -                                                   |
 //! | `dev/<id>`         | `programmed=<0 auto-off/1 retention/2 on> hw=<0 off/1 on/2 trans>` | `on`, `off`, `retention`           |
+//! | `host`             | `host=<TI-SCI host id of this client>`            | -                                                   |
+//! | `rm/<dev>/<subtype>` | `start=<first> num=<count>` (Resource Manager range of the device's subtype assigned to this host; read-only) | - |
 //! | `clk/<dev>/<clk>`  | `rate=<Hz> programmed=<s> current=<s> parent=<id>` | `enable`, `disable`, `rate <Hz>`, `parent <id>`    |
 
 use dt_interface::{DtDevice, Tree};
@@ -25,6 +27,8 @@ use ipc::Sci;
 #[derive(Clone, Copy)]
 enum Kind {
     Version,
+    Host,
+    Rm(u32, u32),
     Dev(u32),
     Clk(u32, u32),
 }
@@ -63,6 +67,11 @@ impl SciScheme {
                 let (maj, min, rev, desc) = s.version().map_err(map_err)?;
                 Ok(format!("abi={maj}.{min} rev={rev:#x} {desc}\n"))
             }
+            Kind::Host => Ok(format!("host={}\n", s.host())),
+            Kind::Rm(dev, sub) => {
+                let (start, num) = s.resource_range(dev, sub).map_err(map_err)?;
+                Ok(format!("start={start} num={num}\n"))
+            }
             Kind::Dev(id) => {
                 let (prog, hw, loss, resets) = s.get_device(id).map_err(map_err)?;
                 Ok(format!("programmed={prog} hw={hw} context_loss={loss} resets={resets:#x}\n"))
@@ -83,6 +92,8 @@ impl SciScheme {
         let arg = words.next();
         log::info!("tiscid: {:?} {cmd}", match kind {
             Kind::Version => "version".to_string(),
+            Kind::Host => "host".to_string(),
+            Kind::Rm(d, s) => format!("rm {d}/{s}"),
             Kind::Dev(d) => format!("dev {d}"),
             Kind::Clk(d, c) => format!("clk {d}/{c}"),
         });
@@ -118,6 +129,11 @@ impl SchemeSync for SciScheme {
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
         let kind = match parts.as_slice() {
             ["version"] => Kind::Version,
+            ["host"] => Kind::Host,
+            ["rm", dev, sub] => Kind::Rm(
+                parse_id(dev).ok_or(Error::new(ENOENT))?,
+                parse_id(sub).ok_or(Error::new(ENOENT))?,
+            ),
             ["dev", id] => Kind::Dev(parse_id(id).ok_or(Error::new(ENOENT))?),
             ["clk", dev, clk] => Kind::Clk(
                 parse_id(dev).ok_or(Error::new(ENOENT))?,
@@ -231,7 +247,29 @@ fn setup() -> std::result::Result<Sci, String> {
     log::info!("tiscid: tx credit {}, rx pending {}", sci.tx_credit(), sci.rx_pending());
     let (maj, min, rev, desc) = sci.version().map_err(|e| format!("version: {e}"))?;
     log::info!("tiscid: System Firmware ABI {maj}.{min} rev {rev:#x} {desc:?}");
+    probe_rm(&mut sci);
     Ok(sci)
+}
+
+/// Read-only: log the Resource Manager ranges this host owns in the AI-64 (J721E) MCU NAVSS
+/// (UDMAP device 0xec: tchan 0x0d/0x0f, rchan 0x0a/0x0b, rflow 0x00; ringacc 0xeb: GP rings 0x01).
+/// Other SoCs answer with NACKs, logged at debug level.
+fn probe_rm(sci: &mut Sci) {
+    log::info!("tiscid: this host's TI-SCI id is {}", sci.host());
+    let list: [(u32, u32, &str); 6] = [
+        (0xec, 0x0d, "udmap tchan"),
+        (0xec, 0x0f, "udmap tchan"),
+        (0xec, 0x0a, "udmap rchan"),
+        (0xec, 0x0b, "udmap rchan"),
+        (0xec, 0x00, "udmap rflow"),
+        (0xeb, 0x01, "ringacc gp rings"),
+    ];
+    for (dev, sub, what) in list {
+        match sci.resource_range(dev, sub) {
+            Ok((start, num)) => log::info!("tiscid: rm dev {dev:#x} subtype {sub:#x} ({what}): start {start} num {num}"),
+            Err(e) => log::debug!("tiscid: rm dev {dev:#x} subtype {sub:#x} ({what}): {e}"),
+        }
+    }
 }
 
 fn daemon(daemon: daemon::Daemon) -> ! {

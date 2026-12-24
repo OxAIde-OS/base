@@ -17,6 +17,7 @@ pub const MSG_SET_CLOCK_PARENT: u16 = 0x0102;
 pub const MSG_GET_CLOCK_PARENT: u16 = 0x0103;
 pub const MSG_SET_CLOCK_FREQ: u16 = 0x010c;
 pub const MSG_GET_CLOCK_FREQ: u16 = 0x010e;
+pub const MSG_GET_RESOURCE_RANGE: u16 = 0x1500;
 pub const MSG_SET_DEVICE_STATE: u16 = 0x0200;
 pub const MSG_GET_DEVICE_STATE: u16 = 0x0201;
 
@@ -88,6 +89,11 @@ impl Sci {
     /// (`target_data`) of the TX and RX threads, as Device memory.
     pub unsafe fn new(host: u8, tx_status: *mut u8, tx_data: *mut u8, rx_status: *mut u8, rx_data: *mut u8) -> Self {
         Sci { host, seq: 0, tx_status, tx_data, rx_status, rx_data }
+    }
+
+    /// The host id this client talks as (`ti,host-id`).
+    pub fn host(&self) -> u8 {
+        self.host
     }
 
     pub fn tx_credit(&self) -> u32 {
@@ -243,5 +249,17 @@ impl Sci {
         b[5..9].copy_from_slice(&c32.to_le_bytes());
         let r = self.transfer(MSG_GET_CLOCK_FREQ, 0, &b)?;
         Ok(u64::from(r[2]) | (u64::from(r[3]) << 32))
+    }
+
+    /// Resource Manager: the range of `subtype` resources of the device `dev` assigned to this host
+    /// (`ti_sci_msg_req_get_resource_range`: type u16 = device id (10 bits), subtype u8 (6 bits),
+    /// secondary host u8 = 0xff "invalid", i.e. our own host). Returns (start, count).
+    pub fn resource_range(&mut self, dev: u32, subtype: u32) -> Result<(u16, u16), Error> {
+        let mut b = [0u8; 4];
+        b[0..2].copy_from_slice(&((dev & 0x3ff) as u16).to_le_bytes());
+        b[2] = (subtype & 0x3f) as u8;
+        b[3] = 0xff;
+        let r = self.transfer(MSG_GET_RESOURCE_RANGE, 0, &b)?;
+        Ok(((r[2] & 0xffff) as u16, (r[2] >> 16) as u16))
     }
 }
