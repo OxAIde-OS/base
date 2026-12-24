@@ -35,7 +35,8 @@ enum Kind {
 
 enum Handle {
     Root,
-    Node(Kind, u32),
+    /// kind, id, the text rendered at the start of the read, and the read position.
+    Node(Kind, u32, Vec<u8>, usize),
 }
 
 struct BpmpScheme {
@@ -146,7 +147,7 @@ impl SchemeSync for BpmpScheme {
             }
             _ => return Err(Error::new(ENOENT)),
         };
-        let number = self.handles.insert(Handle::Node(kind, id));
+        let number = self.handles.insert(Handle::Node(kind, id, Vec::new(), 0));
         Ok(OpenResult::ThisScheme { number, flags: NewFdFlags::empty() })
     }
 
@@ -158,13 +159,23 @@ impl SchemeSync for BpmpScheme {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
-        let Handle::Node(kind, nid) = *self.handles.get(id)? else { return Err(Error::new(EBADF)) };
-        if offset > 0 {
-            return Ok(0);
+        let (kind, nid, pos) = match self.handles.get(id)? {
+            Handle::Node(kind, nid, _, pos) => (*kind, *nid, *pos),
+            Handle::Root => return Err(Error::new(EBADF)),
+        };
+        // A plain read() passes no meaningful offset (u64::MAX): use the
+        // handle's own position. The text is rendered when a read starts at 0.
+        let start = if offset == u64::MAX { pos } else { offset as usize };
+        let text = if start == 0 { Some(self.render(kind, nid)?.into_bytes()) } else { None };
+        let Handle::Node(_, _, cached, pos) = self.handles.get_mut(id)? else {
+            return Err(Error::new(EBADF));
+        };
+        if let Some(t) = text {
+            *cached = t;
         }
-        let text = self.render(kind, nid)?;
-        let n = text.len().min(buf.len());
-        buf[..n].copy_from_slice(&text.as_bytes()[..n]);
+        let n = cached.len().saturating_sub(start).min(buf.len());
+        buf[..n].copy_from_slice(&cached[start.min(cached.len())..][..n]);
+        *pos = start + n;
         Ok(n)
     }
 
@@ -176,7 +187,10 @@ impl SchemeSync for BpmpScheme {
         _fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<usize> {
-        let Handle::Node(kind, nid) = *self.handles.get(id)? else { return Err(Error::new(EBADF)) };
+        let (kind, nid) = match self.handles.get(id)? {
+            Handle::Node(kind, nid, _, _) => (*kind, *nid),
+            Handle::Root => return Err(Error::new(EBADF)),
+        };
         if ctx.uid != 0 {
             return Err(Error::new(EACCES));
         }
