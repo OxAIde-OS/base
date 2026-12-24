@@ -157,7 +157,65 @@ fn wait_clear(p: Mmio, off: usize, mask: u32) -> bool {
     false
 }
 
+
+/// K3 firewall permission register: bits 0-3 secure priv W/R/C/D, 4-7 secure user, 8-11 non-secure priv,
+/// 12-15 non-secure user; bits 16-23 priv-ID (layout as in U-Boot's k3-security.h, GPL: facts only).
+fn decode_perm(p: u32) -> String {
+    let mut out = format!("id {:#x}", (p >> 16) & 0xff);
+    for (i, name) in ["S-priv", "S-user", "NS-priv", "NS-user"].iter().enumerate() {
+        let n = (p >> (4 * i)) & 0xf;
+        out.push_str(&format!(" {name}:{}{}{}{}", if n & 2 != 0 { "r" } else { "-" }, if n & 1 != 0 { "w" } else { "-" }, if n & 4 != 0 { "c" } else { "-" }, if n & 8 != 0 { "d" } else { "-" }));
+    }
+    out
+}
+
+fn hexval(t: &str) -> u64 {
+    u64::from_str_radix(t.trim_start_matches("0x"), 16).unwrap_or(0)
+}
+
+/// One scan line -> (id, control, perms, start, end).
+fn parse_fwl(line: &str) -> Option<(u32, u32, [u32; 3], u64, u64)> {
+    let id = hexval(line.strip_prefix("fwl ")?.split(' ').next()?) as u32;
+    let field = |k: &str| line.split(k).nth(1).map(|r| r.split(|c: char| c == ' ' || c == ',' || c == ']').next().unwrap_or("0"));
+    let perm = line.split("perm=[").nth(1)?.split(']').next()?;
+    let mut it = perm.split(',').map(hexval);
+    Some((id, hexval(field("control=")?) as u32, [it.next()? as u32, it.next()? as u32, it.next()? as u32], hexval(field("start=")?), hexval(field("end=")?)))
+}
+
+fn fwl_scan() -> String {
+    std::fs::read_to_string("/scheme/tisci/fwl/scan").unwrap_or_default()
+}
+
+/// Prints the firewalls whose entry changed between the two scans, plus every firewall whose range (the
+/// scan values read as 16-byte units, as the 0x9ca/0x9cb entries suggest, and also literally) lies in the
+/// MCU NAVSS channel/ring RT windows, decoded.
+fn report_fwls(before: &str, after: &str) {
+    let old: std::collections::HashMap<u32, &str> = before.lines().filter_map(|l| parse_fwl(l).map(|e| (e.0, l))).collect();
+    let mut changed = 0;
+    for l in after.lines() {
+        let Some((id, ctl, perm, start, end)) = parse_fwl(l) else { continue };
+        let diff = old.get(&id).map_or(true, |o| *o != l);
+        let in_rt = |a: u64| (0x2a80_0000..0x2c00_0000).contains(&a);
+        let rt = in_rt(start * 16) || in_rt(start);
+        if diff || rt {
+            changed += diff as u32;
+            say!(
+                "fwl {id:#x}{}: control {ctl:#x} start {start:#x} end {end:#x} (x16: {:#x}..{:#x}) perm0 [{}] perm1 [{}] perm2 [{}]",
+                if diff { " CHANGED" } else { "" },
+                start * 16,
+                end * 16 + 15,
+                decode_perm(perm[0]),
+                decode_perm(perm[1]),
+                decode_perm(perm[2])
+            );
+        }
+    }
+    say!("firewall entries changed by the configuration: {changed}");
+}
+
 fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) -> Result<(), String> {
+    let fwl_before = fwl_scan();
+    say!("firewall scan before the configuration: {} entries", fwl_before.lines().count());
     for i in 0..4 {
         put(
             &format!("/scheme/tisci/ring/{}", c.rings[i]),
@@ -185,10 +243,7 @@ fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) ->
     done.pair_rx = true;
     say!("PSI-L paired: tx {:#x} -> {CPSW_DST:#x}, rx {CPSW_SRC:#x} -> {:#x}", c.tx_src, c.rx_dst);
 
-    for (i, ring) in c.rings.iter().enumerate() {
-        let got = std::fs::read_to_string(format!("/scheme/tisci/ring/{ring}")).map(|t| t.trim().to_string());
-        say!("ring {ring} read back through TI-SCI: {} (wanted addr={:#x} count={RING_COUNT} mode=0 size=1)", got.unwrap_or_else(|e| format!("error {e}")), c.ring_phys[i]);
-    }
+    report_fwls(&fwl_before, &fwl_scan());
     if args_cfg_only() {
         say!("cfg mode: TI-SCI configuration only, the RT pages are not touched");
         return Ok(());
