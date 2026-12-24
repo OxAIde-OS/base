@@ -257,21 +257,16 @@ impl<const N: usize> Xhci<N> {
         debug!("Stopping xHC.");
         self.op.get_mut().unwrap().usb_cmd.writef(USB_CMD_RS, false);
 
-        // Warm reset
+        // `new()` has just reset the controller and waited for CNR to clear; a second HCRST
+        // here never completes on the Cadence xHCI (HCRST stays set for over a second), so it
+        // is skipped. Show the state instead.
         {
-            debug!("Reset xHC");
-            let timeout = Timeout::from_secs(1);
-            self.op
-                .get_mut()
-                .unwrap()
-                .usb_cmd
-                .writef(USB_CMD_HCRST, true);
-            while self.op.get_mut().unwrap().usb_cmd.readf(USB_CMD_HCRST) {
-                timeout.run().map_err(|()| {
-                    log::error!("timeout on USB_CMD_HCRST");
-                    Error::new(EIO)
-                })?;
-            }
+            let op = self.op.get_mut().unwrap();
+            info!(
+                "xhcid: init: USBCMD {:#x} USBSTS {:#x} (no second reset)",
+                op.usb_cmd.read(),
+                op.usb_sts.read()
+            );
         }
 
         // Set enabled slots
