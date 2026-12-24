@@ -262,10 +262,10 @@ fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) ->
 
     report_fwls(&fwl_before, &fwl_scan());
     if std::env::args().any(|a| a == "cfg2") {
-        // Diagnostic: the same read that faults from EL0 (ring 2 OCC), done by the kernel at EL1 (sys:mmiopeek,
-        // local diagnostic kernel only). If this also SErrors the kernel dies and the console shows it.
+        // Diagnostic: the same read that faults from EL0 (ring 2 OCC), done by the kernel at EL1 (through the kernel call sys:navss_mmio;
+        // the same read that works at EL1). Left in as a diagnostic: it needs a kernel with navss_mmio.
         let addr = 0x2b80_0000u64 + 0x1000 * u64::from(c.rings[0]) + 0x18;
-        say!("EL1 peek of {addr:#x} (ring {} OCC) via /scheme/sys/mmiopeek ...", c.rings[0]);
+        say!("EL1 peek of {addr:#x} (ring {} OCC) via /scheme/sys/navss_mmio ...", c.rings[0]);
         let r = kernel().read(addr).map(|v| format!("{v:#x}")).unwrap_or_else(|e| format!("error {e}"));
         say!("EL1 peek result: {}", r.trim());
         let addr = 0x2aa0_0000u64 + 0x1000 * u64::from(c.tchan);

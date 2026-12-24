@@ -1,0 +1,21 @@
+[package]
+name = "cpswd"
+description = "TI K3 MCU CPSW2G Ethernet (J721E, BeagleBone AI-64) driver: CPSW2G + DP83867 over the MCU NAVSS UDMA"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+redox_event.workspace = true
+redox_syscall.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+driver-network = { path = "../driver-network" }
+dt-interface = { path = "../../dt-interface" }
+navss-mmio = { path = "../../ti/navss-mmio" }
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+# TI K3 MCU CPSW2G Ethernet (AI-64). The main-domain CPSW9G has the same compatible: cpswd exits unless the
+# node is the MCU one (0x46000000). Needs tiscid (order -10) for power, the Resource Manager and PSI-L.
+[[drivers]]
+name = "TI K3 CPSW2G (MCU)"
+compatible = ["ti,j721e-cpsw-nuss"]
+command = ["cpswd"]
