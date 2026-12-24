@@ -1,0 +1,12 @@
+[package]
+name = "navss-mmio"
+description = "Client for the kernel's batched J721E MCU NAVSS MMIO call (sys:navss_mmio)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+redox_syscall.workspace = true
+
+[lints]
+workspace = true

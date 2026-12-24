@@ -94,6 +94,7 @@ members = [
     "drivers/storage/virtio-fsd",
 
     "drivers/usb/dwc2d",
+    "drivers/ti/navss-mmio",
     "drivers/ti/tiscid",
     "drivers/ti/udma-test",
     "drivers/usb/xhcid",

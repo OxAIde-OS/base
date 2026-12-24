@@ -75,13 +75,30 @@ fn rd(m: Mmio, off: usize) -> u32 {
     say!("  mmio read  {:#x}", m.phys + off as u64);
     rd_quiet(m, off)
 }
+
+/// The NAVSS run-time pages cannot be touched from EL0 (the interconnect rejects the unprivileged access with
+/// an SError): such an `Mmio` has a null pointer and every access goes through the kernel's batched call.
+fn kernel() -> &'static navss_mmio::Navss {
+    static K: std::sync::OnceLock<navss_mmio::Navss> = std::sync::OnceLock::new();
+    K.get_or_init(|| navss_mmio::Navss::open().expect("open /scheme/sys/navss_mmio (root, kernel with navss_mmio)"))
+}
+fn kmap(phys: u64) -> Mmio {
+    Mmio { phys, p: ptr::null_mut() }
+}
 fn rd_quiet(m: Mmio, off: usize) -> u32 {
+    if m.p.is_null() {
+        return kernel().read(m.phys + off as u64).expect("navss_mmio read");
+    }
     let v = unsafe { ptr::read_volatile(m.p.add(off) as *const u32) };
     unsafe { std::arch::asm!("dsb sy", "isb") };
     v
 }
 fn wr(m: Mmio, off: usize, v: u32) {
     say!("  mmio write {:#x} <- {v:#x}", m.phys + off as u64);
+    if m.p.is_null() {
+        kernel().write(m.phys + off as u64, v).expect("navss_mmio write");
+        return;
+    }
     unsafe {
         ptr::write_volatile(m.p.add(off) as *mut u32, v);
         std::arch::asm!("dsb sy", "isb");
@@ -249,17 +266,15 @@ fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) ->
         // local diagnostic kernel only). If this also SErrors the kernel dies and the console shows it.
         let addr = 0x2b80_0000u64 + 0x1000 * u64::from(c.rings[0]) + 0x18;
         say!("EL1 peek of {addr:#x} (ring {} OCC) via /scheme/sys/mmiopeek ...", c.rings[0]);
-        put("/scheme/sys/mmiopeek", &format!("{addr:x}"))?;
-        let r = std::fs::read_to_string("/scheme/sys/mmiopeek_result").unwrap_or_else(|e| format!("error {e}"));
+        let r = kernel().read(addr).map(|v| format!("{v:#x}")).unwrap_or_else(|e| format!("error {e}"));
         say!("EL1 peek result: {}", r.trim());
         let addr = 0x2aa0_0000u64 + 0x1000 * u64::from(c.tchan);
         say!("EL1 peek of {addr:#x} (tchanrt CTL) ...");
-        put("/scheme/sys/mmiopeek", &format!("{addr:x}"))?;
-        let r = std::fs::read_to_string("/scheme/sys/mmiopeek_result").unwrap_or_else(|e| format!("error {e}"));
+        let r = kernel().read(addr).map(|v| format!("{v:#x}")).unwrap_or_else(|e| format!("error {e}"));
         say!("EL1 peek result: {}", r.trim());
     }
     if std::env::args().any(|a| a == "cfg3") {
-        // Which windows may EL0 use? EL1 peek first (kernel diag), then ONE EL0 read of the same word.
+        // Which windows may EL0 use? EL1 peek first (sys:navss_mmio), then ONE EL0 read of the same word.
         let which = std::env::args().find(|a| ["rt", "proxy", "fifo"].contains(&a.as_str())).unwrap_or_else(|| "rt".into());
         let addr = match which.as_str() {
             "proxy" => 0x2a50_0000u64,
@@ -267,8 +282,7 @@ fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) ->
             _ => 0x2b80_0000u64 + 0x1000 * u64::from(c.rings[0]) + 0x18,
         };
         say!("cfg3 [{which}]: EL1 peek of {addr:#x}");
-        put("/scheme/sys/mmiopeek", &format!("{addr:x}"))?;
-        let r = std::fs::read_to_string("/scheme/sys/mmiopeek_result").unwrap_or_else(|e| format!("error {e}"));
+        let r = kernel().read(addr).map(|v| format!("{v:#x}")).unwrap_or_else(|e| format!("error {e}"));
         say!("cfg3 [{which}]: EL1 peek result {}", r.trim());
         let m = map(addr & !0xfff, 0x1000)?;
         say!("cfg3 [{which}]: now ONE EL0 read of {addr:#x}");
@@ -289,16 +303,20 @@ fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) ->
     say!("rchanrt CTL {:#x} PEER {:#x}", rd(rrt, RT_CTL), rd(rrt, RT_PEER_EN));
     say!("step: enabling the channels");
     // Clear any stale state (as U-Boot's stop_hard), then enable: RX channel first, TX peer before TX channel.
-    wr(trt, RT_CTL, 0);
-    wr(trt, RT_PEER_EN, 0);
-    wr(rrt, RT_PEER_EN, 0);
-    wr(rrt, RT_CTL, 0);
-    wr(rrt, RT_CTL, CTL_EN);
-    wr(rrt, RT_PEER_EN, PEER_ENABLE);
+    // One kernel call for the whole sequence (the writes are ordered; the kernel puts barriers around it).
+    let mut seq = [
+        navss_mmio::Op::write(trt.phys + RT_CTL as u64, 0),
+        navss_mmio::Op::write(trt.phys + RT_PEER_EN as u64, 0),
+        navss_mmio::Op::write(rrt.phys + RT_PEER_EN as u64, 0),
+        navss_mmio::Op::write(rrt.phys + RT_CTL as u64, 0),
+        navss_mmio::Op::write(rrt.phys + RT_CTL as u64, CTL_EN),
+        navss_mmio::Op::write(rrt.phys + RT_PEER_EN as u64, PEER_ENABLE),
+        navss_mmio::Op::write(trt.phys + RT_PEER_EN as u64, PEER_ENABLE),
+        navss_mmio::Op::write(trt.phys + RT_CTL as u64, CTL_EN),
+    ];
     done.rx_en = true;
-    wr(trt, RT_PEER_EN, PEER_ENABLE);
-    wr(trt, RT_CTL, CTL_EN);
     done.tx_en = true;
+    kernel().batch(&mut seq).map_err(|e| format!("navss_mmio enable batch: {e}"))?;
     sleep(Duration::from_millis(100));
     let (tc, tp, rc, rp) = (rd_quiet(trt, RT_CTL), rd_quiet(trt, RT_PEER_EN), rd_quiet(rrt, RT_CTL), rd_quiet(rrt, RT_PEER_EN));
     say!("enabled: tchanrt CTL {tc:#x} PEER {tp:#x}, rchanrt CTL {rc:#x} PEER {rp:#x}");
@@ -396,11 +414,11 @@ fn run() -> Result<bool, String> {
     let base = dma.physical() as u64;
     let ring_phys = [base, base + RING_BYTES, base + 2 * RING_BYTES, base + 3 * RING_BYTES];
     say!("rings {rings:?} memory {ring_phys:x?}");
-    let trt = map(TCHANRT + tchan as u64 * 0x1000, 0x1000)?;
-    let rrt = map(RCHANRT + rchan as u64 * 0x1000, 0x1000)?;
+    let trt = kmap(TCHANRT + tchan as u64 * 0x1000);
+    let rrt = kmap(RCHANRT + rchan as u64 * 0x1000);
     let mut ring_rt = [trt; 4];
     for i in 0..4 {
-        ring_rt[i] = map(RINGRT + rings[i] as u64 * 0x1000, 0x1000)?;
+        ring_rt[i] = kmap(RINGRT + rings[i] as u64 * 0x1000);
     }
     let c = Ctx {
         tchan,
