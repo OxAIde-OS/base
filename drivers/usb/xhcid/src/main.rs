@@ -489,14 +489,16 @@ fn ti_usb_wrapper(path: &str) -> Result<(), String> {
 
 /// Bring-up bisect knob: `xhcistage=N` in /chosen/bootargs (U-Boot: `fdt set /chosen bootargs xhcistage=2`).
 /// 1: stop after the register dump; 2: stop after one HCRST + CNR wait; 3: run without interrupts
-/// (polling); 4 (default): normal.
+/// (polling, the default for cdns); 4: normal interrupt mode.
+/// KNOWN ISSUE: in IRQ mode on the AI-64 about 1 boot in 4 loses an event (usbhubd configure_endpoints
+/// times out), probably a reactor/poll race; hence polling by default until that is understood.
 fn xhci_stage() -> u32 {
-    let dtb = match dt_interface::read_dtb() { Ok(d) => d, Err(_) => return 4 };
-    let Ok(tree) = dt_interface::Tree::parse(&dtb) else { return 4 };
-    let Some(chosen) = tree.find_path("/chosen") else { return 4 };
+    let dtb = match dt_interface::read_dtb() { Ok(d) => d, Err(_) => return 3 };
+    let Ok(tree) = dt_interface::Tree::parse(&dtb) else { return 3 };
+    let Some(chosen) = tree.find_path("/chosen") else { return 3 };
     tree.strings(chosen, "bootargs")
         .iter()
         .flat_map(|a| a.split_whitespace())
         .find_map(|w| w.strip_prefix("xhcistage=").and_then(|v| v.parse().ok()))
-        .unwrap_or(4)
+        .unwrap_or(3)
 }
