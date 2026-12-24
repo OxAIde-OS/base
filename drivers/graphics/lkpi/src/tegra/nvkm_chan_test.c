@@ -150,7 +150,7 @@ nvkm_chan_test(struct nvkm_device *device)
 	struct nvif_vmm_v0 vmm_a = { .version = 0, .type = NVIF_VMM_V0_TYPE_UNMANAGED, .addr = 0x1000, .size = 0 };
 	struct { struct nvif_cgrp_v0 c; char name[8]; } cg = { .c = { .version = 0, .namelen = 8, .runlist = 0 } };
 	struct { struct nvif_chan_v0 c; char name[8]; } ch;
-	struct buf gpfifo, push, userd, sem;
+	struct buf gpfifo, push, userd, sem, sem2;
 	s64 dev, mmu, vmm, cgrp, chan, obj;
 	int type = -1, ctype = -1, i, ret;
 	volatile u32 *semp;
@@ -193,7 +193,8 @@ nvkm_chan_test(struct nvkm_device *device)
 	if ((ret = mem_new(mmu, type, vmm, 0x1000, &gpfifo)) ||
 	    (ret = mem_new(mmu, type, vmm, 0x1000, &push)) ||
 	    (ret = mem_new(mmu, ctype, vmm, 0x1000, &userd)) ||
-	    (ret = mem_new(mmu, type, vmm, 0x1000, &sem)))
+	    (ret = mem_new(mmu, type, vmm, 0x1000, &sem)) ||
+	    (ret = mem_new(mmu, ctype, vmm, 0x1000, &sem2)))
 		return ret;
 	lkpi_tegra_dma_trace = 0;
 	printf("chan-test: cpu phys: gpfifo %#llx push %#llx userd %#llx sem %#llx\n", lkpi_host_virt_to_phys(gpfifo.cpu), lkpi_host_virt_to_phys(push.cpu), lkpi_host_virt_to_phys(userd.cpu), lkpi_host_virt_to_phys(sem.cpu));
@@ -203,6 +204,7 @@ nvkm_chan_test(struct nvkm_device *device)
 	memset(push.cpu, 0, 0x1000);
 	memset(userd.cpu, 0, 0x1000);
 	memset(sem.cpu, 0, 0x1000);
+	memset(sem2.cpu, 0, 0x1000);
 
 	memcpy(cg.name, "cgrp", 5);
 	cg.c.vmm = vmm;
@@ -247,10 +249,18 @@ nvkm_chan_test(struct nvkm_device *device)
 	p[i++] = 0;
 	p[i++] = (1 << 29) | (1 << 16) | (1 << 13) | (0x6c >> 2);	/* SEM_EXECUTE: release */
 	p[i++] = 1 | (1u << 20);	/* RELEASE, release_wfi */
+	p[i++] = (1 << 29) | (4 << 16) | (1 << 13) | (0x5c >> 2);	/* second release to the cached coherent page */
+	p[i++] = (u32)sem2.va;
+	p[i++] = (u32)(sem2.va >> 32);
+	p[i++] = 0x600d1deb;
+	p[i++] = 0;
+	p[i++] = (1 << 29) | (1 << 16) | (1 << 13) | (0x6c >> 2);
+	p[i++] = 1 | (1u << 20);
 	((u64 *)gpfifo.cpu)[0] = ((u64)push.va & ~3ULL) | ((u64)i << 42);
 	cflush(push.cpu, 0x1000);
 	cflush(gpfifo.cpu, 0x1000);
 	cflush(sem.cpu, 0x1000);
+	cflush(sem2.cpu, 0x1000);
 	((volatile u32 *)userd.cpu)[0x8c / 4] = 1;	/* GP_PUT */
 	cflush(userd.cpu, 0x200);
 	nvkm_wr32(device, device->vfn->addr.user + 0x90, ch.c.token);	/* doorbell */
@@ -263,9 +273,28 @@ nvkm_chan_test(struct nvkm_device *device)
 		usleep_range(1000, 2000);
 	}
 	cflush(userd.cpu, 0x200);
+	cflush(sem2.cpu, 64);
+	printf("chan-test: semaphore2 (cached coherent page) = %#x\n", *(volatile u32 *)sem2.cpu);
+	{
+		static const u32 pm[] = { 0x100, 0x104, 0x140, 0x144, 0x160, 0x164, 0x200 };
+		unsigned int k;
+
+		for (k = 0; k < sizeof(pm) / sizeof(pm[0]); k++)
+			printf("chan-test: PMC[%#x] = %#x\n", pm[k], nvkm_rd32(device, pm[k]));
+		for (k = 0; k < 0x180; k += 4) {
+			u32 v = nvkm_rd32(device, 0x040000 + k);
+
+			if (v)
+				printf("chan-test: PBDMA0[%#x] = %#x\n", k, v);
+		}
+		printf("chan-test: PFIFO[0x2100] %#x [0x2140] %#x\n", nvkm_rd32(device, 0x2100), nvkm_rd32(device, 0x2140));
+	}
 	printf("chan-test: semaphore %#x after %d polls: %s\n", *semp, i,
 	    *semp == 0x600d1dea ? "RELEASED" : "not released");
 	printf("chan-test: GP_GET %u GP_PUT %u\n", ((volatile u32 *)userd.cpu)[0x88 / 4],
 	    ((volatile u32 *)userd.cpu)[0x8c / 4]);
-	return *semp == 0x600d1dea ? 0 : -ETIMEDOUT;
+	printf("chan-test: RESULT: GPFIFO semaphore release %s (cached coherent page: %s, uncached NCOH page: %s)\n",
+	    *(volatile u32 *)sem2.cpu == 0x600d1deb ? "WORKS" : "FAILED",
+	    *(volatile u32 *)sem2.cpu == 0x600d1deb ? "seen" : "not seen", *semp == 0x600d1dea ? "seen" : "not seen");
+	return *(volatile u32 *)sem2.cpu == 0x600d1deb ? 0 : -ETIMEDOUT;
 }
