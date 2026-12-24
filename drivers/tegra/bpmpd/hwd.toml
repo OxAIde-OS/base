@@ -3,3 +3,4 @@
 name = "NVIDIA Tegra BPMP"
 compatible = ["nvidia,tegra186-bpmp", "nvidia,tegra194-bpmp"]
 command = ["bpmpd"]
+order = -10
