@@ -1,0 +1,5 @@
+# TI K3 SA2UL true random number generator (EIP-76, a child of crypto@... with the TI-SCI power domain).
+[[drivers]]
+name = "TI K3 SA2UL TRNG"
+compatible = ["inside-secure,safexcel-eip76"]
+command = ["ti-trngd"]

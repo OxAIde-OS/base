@@ -1,0 +1,16 @@
+[package]
+name = "ti-trngd"
+description = "TI K3 SA2UL true random number generator (Inside Secure EIP-76): feeds randd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+log.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+dt-interface = { path = "../../dt-interface" }
+
+[lints]
+workspace = true
