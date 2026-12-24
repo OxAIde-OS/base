@@ -23,6 +23,7 @@
 #include "nouveau_exec.h"
 #include "nouveau_bo.h"
 #include "nouveau_chan.h"
+#include "nouveau_fence.h"
 #include <linux/delay.h>
 #include <drm/nouveau_drm.h>
 
@@ -65,7 +66,7 @@ nv_cflush(volatile void *p, unsigned long len)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static int nvdrm_do_compute, nvdrm_exit_only, nvdrm_imad, nvdrm_hang, nvdrm_hold, nvdrm_badva;
+static int nvdrm_do_compute, nvdrm_exit_only, nvdrm_imad, nvdrm_hang, nvdrm_hold, nvdrm_badva, nvdrm_do_fence;
 extern struct drm_file *drm_file_alloc(struct drm_minor *minor);
 
 /* Pushbuf encoding (Volta): header = (1 << 29) | (count << 16) | (subch << 13) | (method >> 2). */
@@ -269,6 +270,79 @@ int lkpi_tegra_gpu_power_cycle(void);
 extern int nouveau_tegra_register_node;
 static struct drm_file *nvdrm_file;
 
+struct nvdrm_rel { volatile u32 *word; volatile u64 t_rel; };
+static int
+nvdrm_release_thread(void *data)
+{
+	struct nvdrm_rel *r = data;
+
+	msleep(100);
+	r->word[0] = 1;
+	nv_cflush(r->word, 64);
+	r->t_rel = ktime_get_ns();
+	return 0;
+}
+
+/* A channel blocked on a semaphore acquire, a fence queued behind it, the CPU releases after 100 ms. */
+static int
+nvdrm_fence_wait_test(struct drm_device *dev, struct drm_file *f, struct nouveau_channel *chan, int channel,
+    volatile u32 *push, u64 va_push, volatile u32 *buf, u64 va_buf)
+{
+	static struct nvdrm_rel rel;
+	struct drm_nouveau_exec ex;
+	struct drm_nouveau_exec_push pu;
+	struct nouveau_fence *fence = NULL;
+	const u64 sem_va = va_buf + 0x300;
+	u32 *p = (u32 *)push + 0x400 / 4;
+	u64 t0, t1;
+	int k = 0, r, mode;
+
+	for (mode = 0; mode < 2; mode++) {
+		buf[0x300 / 4] = 0;
+		nv_cflush(buf, 0x1000);
+		k = 0;
+		p[k++] = PUSH_HDR(4, 0x5c, 4);		/* SEM_ADDR_LO, HI, PAYLOAD_LO, HI */
+		p[k++] = (u32)sem_va;
+		p[k++] = (u32)(sem_va >> 32);
+		p[k++] = 1;
+		p[k++] = 0;
+		p[k++] = PUSH_HDR(4, 0x6c, 1);		/* SEM_EXECUTE: ACQUIRE (wait until memory == payload) */
+		p[k++] = 0;
+		nv_cflush(push, 0x1000);
+		pu.va = va_push + 0x400;
+		pu.va_len = k * 4;
+		pu.flags = 0;
+		memset(&ex, 0, sizeof(ex));
+		ex.channel = channel;
+		ex.push_count = 1;
+		ex.push_ptr = (u64)(uintptr_t)&pu;
+		r = nouveau_exec_ioctl_exec(dev, &ex, f);
+		if (r) {
+			printf("nvdrm: fencewait EXEC = %d\n", r);
+			return r;
+		}
+		msleep(50);	/* EXEC runs through the scheduler thread: let the acquire reach the GPFIFO before the fence */
+		r = nouveau_fence_new(&fence, chan);
+		if (r) {
+			printf("nvdrm: fencewait fence_new = %d\n", r);
+			return r;
+		}
+		rel.word = buf + 0x300 / 4;
+		rel.t_rel = 0;
+		t0 = ktime_get_ns();
+		kthread_run(nvdrm_release_thread, &rel, "nvdrm-rel");
+		r = nouveau_fence_wait(fence, mode == 1, false);
+		t1 = ktime_get_ns();
+		nv_cflush(buf, 0x1000);
+		printf("nvdrm: fencewait (%s) = %d, woke %llu us after start; CPU released at %llu us; sem word %u\n",
+		    mode ? "lazy, interrupt" : "busy poll", r, (unsigned long long)((t1 - t0) / 1000),
+		    (unsigned long long)(rel.t_rel ? (rel.t_rel - t0) / 1000 : 0), buf[0x300 / 4]);
+		msleep(200);
+		nouveau_fence_unref(&fence);
+	}
+	return 0;
+}
+
 static int
 nvdrm_ioctls(struct drm_device *dev)
 {
@@ -432,6 +506,46 @@ nvdrm_ioctls(struct drm_device *dev)
 			bad++;
 	printf("nvdrm: RESULT: EXEC copy-engine memset+copy %s (%d of 64 words wrong, first %#x copy %#x)\\n",
 	    bad == 0 ? "WORKS" : "FAILED", bad, buf[0], buf[0x100 / 4]);
+	if (bad == 0 && nvdrm_do_fence) {
+		struct nouveau_abi16 *a16w = nouveau_abi16_get(f);
+		struct nouveau_abi16_chan *acw;
+
+		if (a16w) {
+			list_for_each_entry(acw, &a16w->channels, head) {
+				nvdrm_fence_wait_test(dev, f, acw->chan, ca.channel, push, va_push, buf, va_buf);
+				break;
+			}
+			nouveau_abi16_put(a16w, 0);
+		}
+	}
+	if (bad == 0 && nvdrm_do_fence) {
+		struct nouveau_abi16 *a16 = nouveau_abi16_get(f);
+		struct nouveau_abi16_chan *ac;
+
+		if (a16) {
+			list_for_each_entry(ac, &a16->channels, head) {
+				int mode;
+
+				for (mode = 0; mode < 2; mode++) {
+					struct nouveau_fence *fence = NULL;
+					u64 t0 = ktime_get_ns(), t1;
+					int r = nouveau_fence_new(&fence, ac->chan);
+
+					if (r) {
+						printf("nvdrm: fence_new = %d\n", r);
+						break;
+					}
+					r = nouveau_fence_wait(fence, mode == 1, false);
+					t1 = ktime_get_ns();
+					printf("nvdrm: fence wait (%s) = %d after %llu us\n", mode ? "lazy, interrupt" : "busy poll", r,
+					    (unsigned long long)((t1 - t0) / 1000));
+					nouveau_fence_unref(&fence);
+				}
+				break;
+			}
+			nouveau_abi16_put(a16, 0);
+		}
+	}
 	if (bad == 0 && nvdrm_do_compute)
 		return nvdrm_compute(dev, f, NULL, ca.channel, push, va_push, buf, va_buf);
 	return bad != 0;
@@ -510,6 +624,7 @@ main(int argc, char **argv)
 			}
 		}
 	}
+	nvdrm_do_fence = argc > 2 && strstr(argv[2], "fence") != NULL;
 	nvdrm_badva = argc > 2 && strstr(argv[2], "badva") != NULL;
 	nvdrm_hang = argc > 2 && strstr(argv[2], "hang") != NULL;
 	nvdrm_hold = argc > 2 && strstr(argv[2], "hold") != NULL;
