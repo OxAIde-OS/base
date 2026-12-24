@@ -1,0 +1,1067 @@
+# path	licence as found in the file (upstream commit 8e6c3adc3a61)
+include/dispnv04/i2c/ch7006.h	MIT (notice text)
+include/dispnv04/i2c/encoder_i2c.h	MIT (notice text)
+include/dispnv04/i2c/sil164.h	MIT (notice text)
+include/nvfw/acr.h	NO NOTICE
+include/nvfw/flcn.h	SPDX MIT
+include/nvfw/fw.h	SPDX MIT
+include/nvfw/hs.h	SPDX MIT
+include/nvfw/ls.h	SPDX MIT
+include/nvfw/pmu.h	NO NOTICE
+include/nvfw/sec2.h	NO NOTICE
+include/nvhw/class/cl0039.h	MIT (notice text)
+include/nvhw/class/cl006c.h	MIT (notice text)
+include/nvhw/class/cl006e.h	MIT (notice text)
+include/nvhw/class/cl176e.h	SPDX MIT
+include/nvhw/class/cl206e.h	MIT (notice text)
+include/nvhw/class/cl502d.h	MIT (notice text)
+include/nvhw/class/cl5039.h	MIT (notice text)
+include/nvhw/class/cl507a.h	MIT (notice text)
+include/nvhw/class/cl507c.h	MIT (notice text)
+include/nvhw/class/cl507d.h	MIT (notice text)
+include/nvhw/class/cl507e.h	MIT (notice text)
+include/nvhw/class/cl826f.h	MIT (notice text)
+include/nvhw/class/cl827c.h	MIT (notice text)
+include/nvhw/class/cl827d.h	MIT (notice text)
+include/nvhw/class/cl827e.h	MIT (notice text)
+include/nvhw/class/cl837d.h	MIT (notice text)
+include/nvhw/class/cl887d.h	MIT (notice text)
+include/nvhw/class/cl902d.h	MIT (notice text)
+include/nvhw/class/cl9039.h	MIT (notice text)
+include/nvhw/class/cl906f.h	MIT (notice text)
+include/nvhw/class/cl907c.h	MIT (notice text)
+include/nvhw/class/cl907d.h	MIT (notice text)
+include/nvhw/class/cl907e.h	MIT (notice text)
+include/nvhw/class/cl917d.h	MIT (notice text)
+include/nvhw/class/cla0b5.h	MIT (notice text)
+include/nvhw/class/clc36f.h	SPDX MIT
+include/nvhw/class/clc37a.h	MIT (notice text)
+include/nvhw/class/clc37b.h	MIT (notice text)
+include/nvhw/class/clc37d.h	MIT (notice text)
+include/nvhw/class/clc37e.h	MIT (notice text)
+include/nvhw/class/clc57d.h	MIT (notice text)
+include/nvhw/class/clc57e.h	MIT (notice text)
+include/nvhw/class/clc97b.h	SPDX MIT
+include/nvhw/class/clca7d.h	SPDX MIT
+include/nvhw/class/clca7e.h	SPDX MIT
+include/nvhw/drf.h	MIT (notice text)
+include/nvhw/ref/gb100/dev_hshub_base.h	SPDX MIT
+include/nvhw/ref/gb10b/dev_fbhub.h	SPDX MIT
+include/nvhw/ref/gb202/dev_ce.h	SPDX MIT
+include/nvhw/ref/gb202/dev_therm.h	SPDX MIT
+include/nvhw/ref/gh100/dev_falcon_v4.h	SPDX MIT
+include/nvhw/ref/gh100/dev_fb.h	SPDX MIT
+include/nvhw/ref/gh100/dev_fsp_pri.h	SPDX MIT
+include/nvhw/ref/gh100/dev_mmu.h	SPDX MIT
+include/nvhw/ref/gh100/dev_riscv_pri.h	SPDX MIT
+include/nvhw/ref/gh100/dev_therm.h	SPDX MIT
+include/nvhw/ref/gh100/dev_xtl_ep_pri.h	SPDX MIT
+include/nvhw/ref/gh100/pri_nv_xal_ep.h	SPDX MIT
+include/nvif/chan.h	SPDX MIT
+include/nvif/cl0002.h	SPDX MIT
+include/nvif/cl0046.h	SPDX MIT
+include/nvif/cl0080.h	SPDX MIT
+include/nvif/cl9097.h	SPDX MIT
+include/nvif/class.h	SPDX MIT
+include/nvif/clb069.h	NO NOTICE
+include/nvif/client.h	SPDX MIT
+include/nvif/conn.h	SPDX MIT
+include/nvif/device.h	SPDX MIT
+include/nvif/disp.h	NO NOTICE
+include/nvif/driver.h	SPDX MIT
+include/nvif/event.h	SPDX MIT
+include/nvif/fifo.h	NO NOTICE
+include/nvif/head.h	SPDX MIT
+include/nvif/if0000.h	SPDX MIT
+include/nvif/if0001.h	SPDX MIT
+include/nvif/if0004.h	SPDX MIT
+include/nvif/if0005.h	SPDX MIT
+include/nvif/if0008.h	NO NOTICE
+include/nvif/if000a.h	NO NOTICE
+include/nvif/if000b.h	NO NOTICE
+include/nvif/if000c.h	NO NOTICE
+include/nvif/if000d.h	NO NOTICE
+include/nvif/if000e.h	SPDX MIT
+include/nvif/if0010.h	SPDX MIT
+include/nvif/if0011.h	SPDX MIT
+include/nvif/if0012.h	SPDX MIT
+include/nvif/if0013.h	SPDX MIT
+include/nvif/if0014.h	SPDX MIT
+include/nvif/if0020.h	SPDX MIT
+include/nvif/if0021.h	SPDX MIT
+include/nvif/if500b.h	NO NOTICE
+include/nvif/if500d.h	NO NOTICE
+include/nvif/if900b.h	NO NOTICE
+include/nvif/if900d.h	NO NOTICE
+include/nvif/ifb00d.h	NO NOTICE
+include/nvif/ifc00d.h	NO NOTICE
+include/nvif/ioctl.h	SPDX MIT
+include/nvif/log.h	SPDX MIT
+include/nvif/mem.h	NO NOTICE
+include/nvif/mmu.h	NO NOTICE
+include/nvif/object.h	SPDX MIT
+include/nvif/os.h	SPDX MIT
+include/nvif/outp.h	SPDX MIT
+include/nvif/parent.h	SPDX MIT
+include/nvif/printf.h	SPDX MIT
+include/nvif/push.h	MIT (notice text)
+include/nvif/push006c.h	NO NOTICE
+include/nvif/push206e.h	NO NOTICE
+include/nvif/push507c.h	NO NOTICE
+include/nvif/push906f.h	NO NOTICE
+include/nvif/pushc37b.h	NO NOTICE
+include/nvif/pushc97b.h	NO NOTICE
+include/nvif/timer.h	NO NOTICE
+include/nvif/unpack.h	SPDX MIT
+include/nvif/user.h	NO NOTICE
+include/nvif/vmm.h	NO NOTICE
+include/nvkm/core/client.h	SPDX MIT
+include/nvkm/core/debug.h	SPDX MIT
+include/nvkm/core/device.h	SPDX MIT
+include/nvkm/core/engine.h	SPDX MIT
+include/nvkm/core/enum.h	SPDX MIT
+include/nvkm/core/event.h	SPDX MIT
+include/nvkm/core/falcon.h	NO NOTICE
+include/nvkm/core/firmware.h	SPDX MIT
+include/nvkm/core/gpuobj.h	SPDX MIT
+include/nvkm/core/intr.h	SPDX MIT
+include/nvkm/core/ioctl.h	SPDX MIT
+include/nvkm/core/layout.h	SPDX MIT
+include/nvkm/core/memory.h	SPDX MIT
+include/nvkm/core/mm.h	SPDX MIT
+include/nvkm/core/object.h	SPDX MIT
+include/nvkm/core/oclass.h	NO NOTICE
+include/nvkm/core/oproxy.h	SPDX MIT
+include/nvkm/core/option.h	SPDX MIT
+include/nvkm/core/os.h	SPDX MIT
+include/nvkm/core/pci.h	SPDX MIT
+include/nvkm/core/ramht.h	SPDX MIT
+include/nvkm/core/subdev.h	SPDX MIT
+include/nvkm/core/suspend_state.h	SPDX MIT
+include/nvkm/core/tegra.h	SPDX MIT
+include/nvkm/engine/bsp.h	SPDX MIT
+include/nvkm/engine/ce.h	SPDX MIT
+include/nvkm/engine/cipher.h	SPDX MIT
+include/nvkm/engine/disp.h	SPDX MIT
+include/nvkm/engine/dma.h	SPDX MIT
+include/nvkm/engine/falcon.h	SPDX MIT
+include/nvkm/engine/fifo.h	SPDX MIT
+include/nvkm/engine/gr.h	SPDX MIT
+include/nvkm/engine/mpeg.h	SPDX MIT
+include/nvkm/engine/msenc.h	SPDX MIT
+include/nvkm/engine/mspdec.h	SPDX MIT
+include/nvkm/engine/msppp.h	SPDX MIT
+include/nvkm/engine/msvld.h	SPDX MIT
+include/nvkm/engine/nvdec.h	SPDX MIT
+include/nvkm/engine/nvenc.h	SPDX MIT
+include/nvkm/engine/sec.h	SPDX MIT
+include/nvkm/engine/sec2.h	SPDX MIT
+include/nvkm/engine/sw.h	SPDX MIT
+include/nvkm/engine/vic.h	SPDX MIT
+include/nvkm/engine/vp.h	SPDX MIT
+include/nvkm/engine/xtensa.h	SPDX MIT
+include/nvkm/subdev/acr.h	SPDX MIT
+include/nvkm/subdev/bar.h	SPDX MIT
+include/nvkm/subdev/bios.h	SPDX MIT
+include/nvkm/subdev/bios/M0203.h	SPDX MIT
+include/nvkm/subdev/bios/M0205.h	SPDX MIT
+include/nvkm/subdev/bios/M0209.h	SPDX MIT
+include/nvkm/subdev/bios/P0260.h	SPDX MIT
+include/nvkm/subdev/bios/bit.h	SPDX MIT
+include/nvkm/subdev/bios/bmp.h	SPDX MIT
+include/nvkm/subdev/bios/boost.h	SPDX MIT
+include/nvkm/subdev/bios/conn.h	SPDX MIT
+include/nvkm/subdev/bios/cstep.h	SPDX MIT
+include/nvkm/subdev/bios/dcb.h	SPDX MIT
+include/nvkm/subdev/bios/disp.h	SPDX MIT
+include/nvkm/subdev/bios/dp.h	SPDX MIT
+include/nvkm/subdev/bios/extdev.h	SPDX MIT
+include/nvkm/subdev/bios/fan.h	SPDX MIT
+include/nvkm/subdev/bios/gpio.h	SPDX MIT
+include/nvkm/subdev/bios/i2c.h	SPDX MIT
+include/nvkm/subdev/bios/iccsense.h	SPDX MIT
+include/nvkm/subdev/bios/image.h	SPDX MIT
+include/nvkm/subdev/bios/init.h	SPDX MIT
+include/nvkm/subdev/bios/mxm.h	SPDX MIT
+include/nvkm/subdev/bios/npde.h	SPDX MIT
+include/nvkm/subdev/bios/pcir.h	SPDX MIT
+include/nvkm/subdev/bios/perf.h	SPDX MIT
+include/nvkm/subdev/bios/pll.h	SPDX MIT
+include/nvkm/subdev/bios/pmu.h	SPDX MIT
+include/nvkm/subdev/bios/power_budget.h	SPDX MIT
+include/nvkm/subdev/bios/ramcfg.h	SPDX MIT
+include/nvkm/subdev/bios/rammap.h	SPDX MIT
+include/nvkm/subdev/bios/therm.h	SPDX MIT
+include/nvkm/subdev/bios/timing.h	SPDX MIT
+include/nvkm/subdev/bios/vmap.h	SPDX MIT
+include/nvkm/subdev/bios/volt.h	SPDX MIT
+include/nvkm/subdev/bios/vpstate.h	SPDX MIT
+include/nvkm/subdev/bios/xpio.h	SPDX MIT
+include/nvkm/subdev/bus.h	SPDX MIT
+include/nvkm/subdev/clk.h	SPDX MIT
+include/nvkm/subdev/devinit.h	SPDX MIT
+include/nvkm/subdev/fault.h	NO NOTICE
+include/nvkm/subdev/fb.h	SPDX MIT
+include/nvkm/subdev/fsp.h	SPDX MIT
+include/nvkm/subdev/fuse.h	SPDX MIT
+include/nvkm/subdev/gpio.h	SPDX MIT
+include/nvkm/subdev/gsp.h	NO NOTICE
+include/nvkm/subdev/i2c.h	SPDX MIT
+include/nvkm/subdev/iccsense.h	SPDX MIT
+include/nvkm/subdev/instmem.h	SPDX MIT
+include/nvkm/subdev/ltc.h	SPDX MIT
+include/nvkm/subdev/mc.h	SPDX MIT
+include/nvkm/subdev/mmu.h	SPDX MIT
+include/nvkm/subdev/mxm.h	SPDX MIT
+include/nvkm/subdev/pci.h	SPDX MIT
+include/nvkm/subdev/pmu.h	SPDX MIT
+include/nvkm/subdev/privring.h	SPDX MIT
+include/nvkm/subdev/therm.h	SPDX MIT
+include/nvkm/subdev/timer.h	SPDX MIT
+include/nvkm/subdev/top.h	SPDX MIT
+include/nvkm/subdev/vfn.h	SPDX MIT
+include/nvkm/subdev/vga.h	SPDX MIT
+include/nvkm/subdev/volt.h	SPDX MIT
+include/nvrm/nvtypes.h	SPDX MIT
+nvkm/Kbuild	SPDX MIT
+nvkm/core/Kbuild	SPDX MIT
+nvkm/core/client.c	MIT (notice text)
+nvkm/core/engine.c	MIT (notice text)
+nvkm/core/enum.c	MIT (notice text)
+nvkm/core/event.c	MIT (notice text)
+nvkm/core/firmware.c	MIT (notice text)
+nvkm/core/gpuobj.c	MIT (notice text)
+nvkm/core/intr.c	MIT (notice text)
+nvkm/core/ioctl.c	MIT (notice text)
+nvkm/core/memory.c	MIT (notice text)
+nvkm/core/mm.c	MIT (notice text)
+nvkm/core/object.c	MIT (notice text)
+nvkm/core/oproxy.c	MIT (notice text)
+nvkm/core/option.c	MIT (notice text)
+nvkm/core/ramht.c	MIT (notice text)
+nvkm/core/subdev.c	MIT (notice text)
+nvkm/core/uevent.c	MIT (notice text)
+nvkm/engine/Kbuild	SPDX MIT
+nvkm/engine/bsp/Kbuild	SPDX MIT
+nvkm/engine/bsp/g84.c	MIT (notice text)
+nvkm/engine/ce/Kbuild	SPDX MIT
+nvkm/engine/ce/fuc/com.fuc	MIT (notice text)
+nvkm/engine/ce/fuc/gf100.fuc3	NO NOTICE
+nvkm/engine/ce/fuc/gf100.fuc3.h	SPDX MIT
+nvkm/engine/ce/fuc/gt215.fuc3	NO NOTICE
+nvkm/engine/ce/fuc/gt215.fuc3.h	SPDX MIT
+nvkm/engine/ce/ga100.c	MIT (notice text)
+nvkm/engine/ce/ga102.c	MIT (notice text)
+nvkm/engine/ce/gb202.c	SPDX MIT
+nvkm/engine/ce/gf100.c	MIT (notice text)
+nvkm/engine/ce/gk104.c	MIT (notice text)
+nvkm/engine/ce/gm107.c	MIT (notice text)
+nvkm/engine/ce/gm200.c	MIT (notice text)
+nvkm/engine/ce/gp100.c	MIT (notice text)
+nvkm/engine/ce/gp102.c	MIT (notice text)
+nvkm/engine/ce/gt215.c	MIT (notice text)
+nvkm/engine/ce/gv100.c	MIT (notice text)
+nvkm/engine/ce/priv.h	SPDX MIT
+nvkm/engine/ce/tu102.c	MIT (notice text)
+nvkm/engine/cipher/Kbuild	SPDX MIT
+nvkm/engine/cipher/g84.c	MIT (notice text)
+nvkm/engine/device/Kbuild	SPDX MIT
+nvkm/engine/device/acpi.c	MIT (notice text)
+nvkm/engine/device/acpi.h	SPDX MIT
+nvkm/engine/device/base.c	MIT (notice text)
+nvkm/engine/device/ctrl.c	MIT (notice text)
+nvkm/engine/device/ctrl.h	SPDX MIT
+nvkm/engine/device/pci.c	MIT (notice text)
+nvkm/engine/device/priv.h	SPDX MIT
+nvkm/engine/device/tegra.c	MIT (notice text)
+nvkm/engine/device/user.c	MIT (notice text)
+nvkm/engine/disp/Kbuild	SPDX MIT
+nvkm/engine/disp/base.c	MIT (notice text)
+nvkm/engine/disp/chan.c	MIT (notice text)
+nvkm/engine/disp/chan.h	SPDX MIT
+nvkm/engine/disp/conn.c	MIT (notice text)
+nvkm/engine/disp/conn.h	SPDX MIT
+nvkm/engine/disp/dp.c	MIT (notice text)
+nvkm/engine/disp/dp.h	SPDX MIT
+nvkm/engine/disp/g84.c	MIT (notice text)
+nvkm/engine/disp/g94.c	MIT (notice text)
+nvkm/engine/disp/ga102.c	MIT (notice text)
+nvkm/engine/disp/gb202.c	SPDX MIT
+nvkm/engine/disp/gf119.c	MIT (notice text)
+nvkm/engine/disp/gk104.c	MIT (notice text)
+nvkm/engine/disp/gk110.c	MIT (notice text)
+nvkm/engine/disp/gm107.c	MIT (notice text)
+nvkm/engine/disp/gm200.c	MIT (notice text)
+nvkm/engine/disp/gp100.c	MIT (notice text)
+nvkm/engine/disp/gp102.c	MIT (notice text)
+nvkm/engine/disp/gt200.c	MIT (notice text)
+nvkm/engine/disp/gt215.c	MIT (notice text)
+nvkm/engine/disp/gv100.c	MIT (notice text)
+nvkm/engine/disp/hdmi.c	SPDX MIT
+nvkm/engine/disp/hdmi.h	SPDX MIT
+nvkm/engine/disp/head.c	MIT (notice text)
+nvkm/engine/disp/head.h	SPDX MIT
+nvkm/engine/disp/ior.c	MIT (notice text)
+nvkm/engine/disp/ior.h	SPDX MIT
+nvkm/engine/disp/mcp77.c	MIT (notice text)
+nvkm/engine/disp/mcp89.c	MIT (notice text)
+nvkm/engine/disp/nv04.c	MIT (notice text)
+nvkm/engine/disp/nv50.c	MIT (notice text)
+nvkm/engine/disp/outp.c	MIT (notice text)
+nvkm/engine/disp/outp.h	SPDX MIT
+nvkm/engine/disp/priv.h	SPDX MIT
+nvkm/engine/disp/tu102.c	MIT (notice text)
+nvkm/engine/disp/uconn.c	MIT (notice text)
+nvkm/engine/disp/udisp.c	MIT (notice text)
+nvkm/engine/disp/uhead.c	MIT (notice text)
+nvkm/engine/disp/uoutp.c	MIT (notice text)
+nvkm/engine/disp/vga.c	MIT (notice text)
+nvkm/engine/dma/Kbuild	SPDX MIT
+nvkm/engine/dma/base.c	MIT (notice text)
+nvkm/engine/dma/gf100.c	MIT (notice text)
+nvkm/engine/dma/gf119.c	MIT (notice text)
+nvkm/engine/dma/gv100.c	MIT (notice text)
+nvkm/engine/dma/nv04.c	MIT (notice text)
+nvkm/engine/dma/nv50.c	MIT (notice text)
+nvkm/engine/dma/priv.h	SPDX MIT
+nvkm/engine/dma/user.c	MIT (notice text)
+nvkm/engine/dma/user.h	SPDX MIT
+nvkm/engine/dma/usergf100.c	MIT (notice text)
+nvkm/engine/dma/usergf119.c	MIT (notice text)
+nvkm/engine/dma/usergv100.c	MIT (notice text)
+nvkm/engine/dma/usernv04.c	MIT (notice text)
+nvkm/engine/dma/usernv50.c	MIT (notice text)
+nvkm/engine/falcon.c	MIT (notice text)
+nvkm/engine/fifo/Kbuild	SPDX MIT
+nvkm/engine/fifo/base.c	MIT (notice text)
+nvkm/engine/fifo/cgrp.c	MIT (notice text)
+nvkm/engine/fifo/cgrp.h	SPDX MIT
+nvkm/engine/fifo/chan.c	MIT (notice text)
+nvkm/engine/fifo/chan.h	SPDX MIT
+nvkm/engine/fifo/chid.c	MIT (notice text)
+nvkm/engine/fifo/chid.h	SPDX MIT
+nvkm/engine/fifo/g84.c	MIT (notice text)
+nvkm/engine/fifo/g98.c	MIT (notice text)
+nvkm/engine/fifo/ga100.c	MIT (notice text)
+nvkm/engine/fifo/ga102.c	MIT (notice text)
+nvkm/engine/fifo/gb202.c	SPDX MIT
+nvkm/engine/fifo/gf100.c	MIT (notice text)
+nvkm/engine/fifo/gk104.c	MIT (notice text)
+nvkm/engine/fifo/gk110.c	MIT (notice text)
+nvkm/engine/fifo/gk208.c	MIT (notice text)
+nvkm/engine/fifo/gk20a.c	MIT (notice text)
+nvkm/engine/fifo/gm107.c	MIT (notice text)
+nvkm/engine/fifo/gm200.c	MIT (notice text)
+nvkm/engine/fifo/gp100.c	MIT (notice text)
+nvkm/engine/fifo/gv100.c	MIT (notice text)
+nvkm/engine/fifo/nv04.c	MIT (notice text)
+nvkm/engine/fifo/nv10.c	MIT (notice text)
+nvkm/engine/fifo/nv17.c	MIT (notice text)
+nvkm/engine/fifo/nv40.c	MIT (notice text)
+nvkm/engine/fifo/nv50.c	MIT (notice text)
+nvkm/engine/fifo/priv.h	SPDX MIT
+nvkm/engine/fifo/regsnv04.h	SPDX MIT
+nvkm/engine/fifo/runl.c	MIT (notice text)
+nvkm/engine/fifo/runl.h	NO NOTICE
+nvkm/engine/fifo/runq.c	MIT (notice text)
+nvkm/engine/fifo/runq.h	SPDX MIT
+nvkm/engine/fifo/tu102.c	MIT (notice text)
+nvkm/engine/fifo/ucgrp.c	MIT (notice text)
+nvkm/engine/fifo/uchan.c	MIT (notice text)
+nvkm/engine/gr/Kbuild	SPDX MIT
+nvkm/engine/gr/base.c	MIT (notice text)
+nvkm/engine/gr/ctxga102.c	MIT (notice text)
+nvkm/engine/gr/ctxgf100.c	MIT (notice text)
+nvkm/engine/gr/ctxgf100.h	SPDX MIT
+nvkm/engine/gr/ctxgf104.c	MIT (notice text)
+nvkm/engine/gr/ctxgf108.c	MIT (notice text)
+nvkm/engine/gr/ctxgf110.c	MIT (notice text)
+nvkm/engine/gr/ctxgf117.c	MIT (notice text)
+nvkm/engine/gr/ctxgf119.c	MIT (notice text)
+nvkm/engine/gr/ctxgk104.c	MIT (notice text)
+nvkm/engine/gr/ctxgk110.c	MIT (notice text)
+nvkm/engine/gr/ctxgk110b.c	MIT (notice text)
+nvkm/engine/gr/ctxgk208.c	MIT (notice text)
+nvkm/engine/gr/ctxgk20a.c	MIT (notice text)
+nvkm/engine/gr/ctxgm107.c	MIT (notice text)
+nvkm/engine/gr/ctxgm200.c	MIT (notice text)
+nvkm/engine/gr/ctxgm20b.c	MIT (notice text)
+nvkm/engine/gr/ctxgp100.c	MIT (notice text)
+nvkm/engine/gr/ctxgp102.c	MIT (notice text)
+nvkm/engine/gr/ctxgp104.c	MIT (notice text)
+nvkm/engine/gr/ctxgp107.c	MIT (notice text)
+nvkm/engine/gr/ctxgv100.c	MIT (notice text)
+nvkm/engine/gr/ctxnv40.c	MIT (notice text)
+nvkm/engine/gr/ctxnv40.h	SPDX MIT
+nvkm/engine/gr/ctxnv50.c	MIT (notice text)
+nvkm/engine/gr/ctxtu102.c	MIT (notice text)
+nvkm/engine/gr/fuc/com.fuc	MIT (notice text)
+nvkm/engine/gr/fuc/gpc.fuc	MIT (notice text)
+nvkm/engine/gr/fuc/gpcgf100.fuc3	MIT (notice text)
+nvkm/engine/gr/fuc/gpcgf100.fuc3.h	SPDX MIT
+nvkm/engine/gr/fuc/gpcgf117.fuc3	MIT (notice text)
+nvkm/engine/gr/fuc/gpcgf117.fuc3.h	SPDX MIT
+nvkm/engine/gr/fuc/gpcgk104.fuc3	MIT (notice text)
+nvkm/engine/gr/fuc/gpcgk104.fuc3.h	SPDX MIT
+nvkm/engine/gr/fuc/gpcgk110.fuc3	MIT (notice text)
+nvkm/engine/gr/fuc/gpcgk110.fuc3.h	SPDX MIT
+nvkm/engine/gr/fuc/gpcgk208.fuc5	MIT (notice text)
+nvkm/engine/gr/fuc/gpcgk208.fuc5.h	SPDX MIT
+nvkm/engine/gr/fuc/gpcgm107.fuc5	MIT (notice text)
+nvkm/engine/gr/fuc/gpcgm107.fuc5.h	SPDX MIT
+nvkm/engine/gr/fuc/hub.fuc	MIT (notice text)
+nvkm/engine/gr/fuc/hubgf100.fuc3	MIT (notice text)
+nvkm/engine/gr/fuc/hubgf100.fuc3.h	SPDX MIT
+nvkm/engine/gr/fuc/hubgf117.fuc3	MIT (notice text)
+nvkm/engine/gr/fuc/hubgf117.fuc3.h	SPDX MIT
+nvkm/engine/gr/fuc/hubgk104.fuc3	MIT (notice text)
+nvkm/engine/gr/fuc/hubgk104.fuc3.h	SPDX MIT
+nvkm/engine/gr/fuc/hubgk110.fuc3	MIT (notice text)
+nvkm/engine/gr/fuc/hubgk110.fuc3.h	SPDX MIT
+nvkm/engine/gr/fuc/hubgk208.fuc5	MIT (notice text)
+nvkm/engine/gr/fuc/hubgk208.fuc5.h	SPDX MIT
+nvkm/engine/gr/fuc/hubgm107.fuc5	MIT (notice text)
+nvkm/engine/gr/fuc/hubgm107.fuc5.h	SPDX MIT
+nvkm/engine/gr/fuc/macros.fuc	MIT (notice text)
+nvkm/engine/gr/fuc/os.h	SPDX MIT
+nvkm/engine/gr/g84.c	MIT (notice text)
+nvkm/engine/gr/ga102.c	MIT (notice text)
+nvkm/engine/gr/gf100.c	MIT (notice text)
+nvkm/engine/gr/gf100.h	MIT (notice text)
+nvkm/engine/gr/gf104.c	MIT (notice text)
+nvkm/engine/gr/gf108.c	MIT (notice text)
+nvkm/engine/gr/gf110.c	MIT (notice text)
+nvkm/engine/gr/gf117.c	MIT (notice text)
+nvkm/engine/gr/gf119.c	MIT (notice text)
+nvkm/engine/gr/gk104.c	MIT (notice text)
+nvkm/engine/gr/gk104.h	MIT (notice text)
+nvkm/engine/gr/gk110.c	MIT (notice text)
+nvkm/engine/gr/gk110b.c	MIT (notice text)
+nvkm/engine/gr/gk208.c	MIT (notice text)
+nvkm/engine/gr/gk20a.c	MIT (notice text)
+nvkm/engine/gr/gm107.c	MIT (notice text)
+nvkm/engine/gr/gm200.c	MIT (notice text)
+nvkm/engine/gr/gm20b.c	MIT (notice text)
+nvkm/engine/gr/gp100.c	MIT (notice text)
+nvkm/engine/gr/gp102.c	MIT (notice text)
+nvkm/engine/gr/gp104.c	MIT (notice text)
+nvkm/engine/gr/gp107.c	MIT (notice text)
+nvkm/engine/gr/gp108.c	MIT (notice text)
+nvkm/engine/gr/gp10b.c	MIT (notice text)
+nvkm/engine/gr/gt200.c	MIT (notice text)
+nvkm/engine/gr/gt215.c	MIT (notice text)
+nvkm/engine/gr/gv100.c	MIT (notice text)
+nvkm/engine/gr/gv11b.c	SPDX MIT
+nvkm/engine/gr/mcp79.c	MIT (notice text)
+nvkm/engine/gr/mcp89.c	MIT (notice text)
+nvkm/engine/gr/nv04.c	MIT (notice text)
+nvkm/engine/gr/nv10.c	MIT (notice text)
+nvkm/engine/gr/nv10.h	SPDX MIT
+nvkm/engine/gr/nv15.c	MIT (notice text)
+nvkm/engine/gr/nv17.c	MIT (notice text)
+nvkm/engine/gr/nv20.c	SPDX MIT
+nvkm/engine/gr/nv20.h	SPDX MIT
+nvkm/engine/gr/nv25.c	SPDX MIT
+nvkm/engine/gr/nv2a.c	SPDX MIT
+nvkm/engine/gr/nv30.c	SPDX MIT
+nvkm/engine/gr/nv34.c	SPDX MIT
+nvkm/engine/gr/nv35.c	SPDX MIT
+nvkm/engine/gr/nv40.c	MIT (notice text)
+nvkm/engine/gr/nv40.h	SPDX MIT
+nvkm/engine/gr/nv44.c	MIT (notice text)
+nvkm/engine/gr/nv50.c	MIT (notice text)
+nvkm/engine/gr/nv50.h	SPDX MIT
+nvkm/engine/gr/priv.h	SPDX MIT
+nvkm/engine/gr/regs.h	SPDX MIT
+nvkm/engine/gr/tu102.c	MIT (notice text)
+nvkm/engine/mpeg/Kbuild	SPDX MIT
+nvkm/engine/mpeg/g84.c	MIT (notice text)
+nvkm/engine/mpeg/nv31.c	MIT (notice text)
+nvkm/engine/mpeg/nv31.h	SPDX MIT
+nvkm/engine/mpeg/nv40.c	MIT (notice text)
+nvkm/engine/mpeg/nv44.c	MIT (notice text)
+nvkm/engine/mpeg/nv50.c	MIT (notice text)
+nvkm/engine/mpeg/priv.h	SPDX MIT
+nvkm/engine/msenc/Kbuild	SPDX MIT
+nvkm/engine/mspdec/Kbuild	SPDX MIT
+nvkm/engine/mspdec/base.c	MIT (notice text)
+nvkm/engine/mspdec/g98.c	MIT (notice text)
+nvkm/engine/mspdec/gf100.c	MIT (notice text)
+nvkm/engine/mspdec/gk104.c	MIT (notice text)
+nvkm/engine/mspdec/gt215.c	MIT (notice text)
+nvkm/engine/mspdec/priv.h	SPDX MIT
+nvkm/engine/msppp/Kbuild	SPDX MIT
+nvkm/engine/msppp/base.c	MIT (notice text)
+nvkm/engine/msppp/g98.c	MIT (notice text)
+nvkm/engine/msppp/gf100.c	MIT (notice text)
+nvkm/engine/msppp/gt215.c	MIT (notice text)
+nvkm/engine/msppp/priv.h	SPDX MIT
+nvkm/engine/msvld/Kbuild	SPDX MIT
+nvkm/engine/msvld/base.c	MIT (notice text)
+nvkm/engine/msvld/g98.c	MIT (notice text)
+nvkm/engine/msvld/gf100.c	MIT (notice text)
+nvkm/engine/msvld/gk104.c	MIT (notice text)
+nvkm/engine/msvld/gt215.c	MIT (notice text)
+nvkm/engine/msvld/mcp89.c	MIT (notice text)
+nvkm/engine/msvld/priv.h	SPDX MIT
+nvkm/engine/nvdec/Kbuild	SPDX MIT
+nvkm/engine/nvdec/base.c	MIT (notice text)
+nvkm/engine/nvdec/ga102.c	MIT (notice text)
+nvkm/engine/nvdec/gm107.c	MIT (notice text)
+nvkm/engine/nvdec/priv.h	SPDX MIT
+nvkm/engine/nvdec/tu102.c	MIT (notice text)
+nvkm/engine/nvenc/Kbuild	SPDX MIT
+nvkm/engine/nvenc/base.c	MIT (notice text)
+nvkm/engine/nvenc/gm107.c	MIT (notice text)
+nvkm/engine/nvenc/priv.h	SPDX MIT
+nvkm/engine/nvenc/tu102.c	MIT (notice text)
+nvkm/engine/sec/Kbuild	SPDX MIT
+nvkm/engine/sec/fuc/g98.fuc0s.h	SPDX MIT
+nvkm/engine/sec/g98.c	MIT (notice text)
+nvkm/engine/sec2/Kbuild	SPDX MIT
+nvkm/engine/sec2/base.c	MIT (notice text)
+nvkm/engine/sec2/ga102.c	MIT (notice text)
+nvkm/engine/sec2/gp102.c	MIT (notice text)
+nvkm/engine/sec2/gp108.c	MIT (notice text)
+nvkm/engine/sec2/priv.h	SPDX MIT
+nvkm/engine/sec2/r535.c	MIT (notice text)
+nvkm/engine/sec2/tu102.c	MIT (notice text)
+nvkm/engine/sw/Kbuild	SPDX MIT
+nvkm/engine/sw/base.c	MIT (notice text)
+nvkm/engine/sw/chan.c	MIT (notice text)
+nvkm/engine/sw/chan.h	SPDX MIT
+nvkm/engine/sw/gf100.c	MIT (notice text)
+nvkm/engine/sw/nv04.c	MIT (notice text)
+nvkm/engine/sw/nv10.c	MIT (notice text)
+nvkm/engine/sw/nv50.c	MIT (notice text)
+nvkm/engine/sw/nv50.h	SPDX MIT
+nvkm/engine/sw/nvsw.c	MIT (notice text)
+nvkm/engine/sw/nvsw.h	SPDX MIT
+nvkm/engine/sw/priv.h	SPDX MIT
+nvkm/engine/vic/Kbuild	SPDX MIT
+nvkm/engine/vp/Kbuild	SPDX MIT
+nvkm/engine/vp/g84.c	MIT (notice text)
+nvkm/engine/xtensa.c	MIT (notice text)
+nvkm/falcon/Kbuild	SPDX MIT
+nvkm/falcon/base.c	MIT (notice text)
+nvkm/falcon/cmdq.c	MIT (notice text)
+nvkm/falcon/fw.c	MIT (notice text)
+nvkm/falcon/ga100.c	MIT (notice text)
+nvkm/falcon/ga102.c	MIT (notice text)
+nvkm/falcon/gm200.c	MIT (notice text)
+nvkm/falcon/gp102.c	MIT (notice text)
+nvkm/falcon/msgq.c	MIT (notice text)
+nvkm/falcon/priv.h	SPDX MIT
+nvkm/falcon/qmgr.c	MIT (notice text)
+nvkm/falcon/qmgr.h	SPDX MIT
+nvkm/falcon/tu102.c	MIT (notice text)
+nvkm/falcon/v1.c	MIT (notice text)
+nvkm/nvfw/Kbuild	SPDX MIT
+nvkm/nvfw/acr.c	MIT (notice text)
+nvkm/nvfw/flcn.c	MIT (notice text)
+nvkm/nvfw/fw.c	MIT (notice text)
+nvkm/nvfw/hs.c	MIT (notice text)
+nvkm/nvfw/ls.c	MIT (notice text)
+nvkm/subdev/Kbuild	SPDX MIT
+nvkm/subdev/acr/Kbuild	SPDX MIT
+nvkm/subdev/acr/base.c	MIT (notice text)
+nvkm/subdev/acr/ga100.c	MIT (notice text)
+nvkm/subdev/acr/ga102.c	MIT (notice text)
+nvkm/subdev/acr/gm200.c	MIT (notice text)
+nvkm/subdev/acr/gm20b.c	MIT (notice text)
+nvkm/subdev/acr/gp102.c	MIT (notice text)
+nvkm/subdev/acr/gp108.c	MIT (notice text)
+nvkm/subdev/acr/gp10b.c	MIT (notice text)
+nvkm/subdev/acr/gv100.c	MIT (notice text)
+nvkm/subdev/acr/gv11b.c	SPDX MIT
+nvkm/subdev/acr/lsfw.c	MIT (notice text)
+nvkm/subdev/acr/priv.h	NO NOTICE
+nvkm/subdev/acr/tu102.c	MIT (notice text)
+nvkm/subdev/bar/Kbuild	SPDX MIT
+nvkm/subdev/bar/base.c	MIT (notice text)
+nvkm/subdev/bar/g84.c	MIT (notice text)
+nvkm/subdev/bar/gf100.c	MIT (notice text)
+nvkm/subdev/bar/gf100.h	SPDX MIT
+nvkm/subdev/bar/gh100.c	SPDX MIT
+nvkm/subdev/bar/gk20a.c	MIT (notice text)
+nvkm/subdev/bar/gm107.c	MIT (notice text)
+nvkm/subdev/bar/gm20b.c	MIT (notice text)
+nvkm/subdev/bar/nv50.c	MIT (notice text)
+nvkm/subdev/bar/nv50.h	SPDX MIT
+nvkm/subdev/bar/priv.h	SPDX MIT
+nvkm/subdev/bar/tu102.c	MIT (notice text)
+nvkm/subdev/bios/Kbuild	SPDX MIT
+nvkm/subdev/bios/M0203.c	MIT (notice text)
+nvkm/subdev/bios/M0205.c	MIT (notice text)
+nvkm/subdev/bios/M0209.c	MIT (notice text)
+nvkm/subdev/bios/P0260.c	MIT (notice text)
+nvkm/subdev/bios/base.c	MIT (notice text)
+nvkm/subdev/bios/bit.c	MIT (notice text)
+nvkm/subdev/bios/boost.c	MIT (notice text)
+nvkm/subdev/bios/conn.c	MIT (notice text)
+nvkm/subdev/bios/cstep.c	MIT (notice text)
+nvkm/subdev/bios/dcb.c	MIT (notice text)
+nvkm/subdev/bios/disp.c	MIT (notice text)
+nvkm/subdev/bios/dp.c	MIT (notice text)
+nvkm/subdev/bios/extdev.c	MIT (notice text)
+nvkm/subdev/bios/fan.c	MIT (notice text)
+nvkm/subdev/bios/gpio.c	MIT (notice text)
+nvkm/subdev/bios/i2c.c	MIT (notice text)
+nvkm/subdev/bios/iccsense.c	MIT (notice text)
+nvkm/subdev/bios/image.c	MIT (notice text)
+nvkm/subdev/bios/init.c	MIT (notice text)
+nvkm/subdev/bios/mxm.c	MIT (notice text)
+nvkm/subdev/bios/npde.c	MIT (notice text)
+nvkm/subdev/bios/pcir.c	MIT (notice text)
+nvkm/subdev/bios/perf.c	MIT (notice text)
+nvkm/subdev/bios/pll.c	MIT (notice text)
+nvkm/subdev/bios/pmu.c	MIT (notice text)
+nvkm/subdev/bios/power_budget.c	MIT (notice text)
+nvkm/subdev/bios/priv.h	SPDX MIT
+nvkm/subdev/bios/ramcfg.c	MIT (notice text)
+nvkm/subdev/bios/rammap.c	MIT (notice text)
+nvkm/subdev/bios/shadow.c	MIT (notice text)
+nvkm/subdev/bios/shadowacpi.c	MIT (notice text)
+nvkm/subdev/bios/shadowof.c	MIT (notice text)
+nvkm/subdev/bios/shadowpci.c	MIT (notice text)
+nvkm/subdev/bios/shadowramin.c	MIT (notice text)
+nvkm/subdev/bios/shadowrom.c	MIT (notice text)
+nvkm/subdev/bios/therm.c	MIT (notice text)
+nvkm/subdev/bios/timing.c	MIT (notice text)
+nvkm/subdev/bios/vmap.c	MIT (notice text)
+nvkm/subdev/bios/volt.c	MIT (notice text)
+nvkm/subdev/bios/vpstate.c	MIT (notice text)
+nvkm/subdev/bios/xpio.c	MIT (notice text)
+nvkm/subdev/bus/Kbuild	SPDX MIT
+nvkm/subdev/bus/base.c	MIT (notice text)
+nvkm/subdev/bus/g94.c	MIT (notice text)
+nvkm/subdev/bus/gf100.c	MIT (notice text)
+nvkm/subdev/bus/hwsq.c	MIT (notice text)
+nvkm/subdev/bus/hwsq.h	SPDX MIT
+nvkm/subdev/bus/nv04.c	MIT (notice text)
+nvkm/subdev/bus/nv31.c	MIT (notice text)
+nvkm/subdev/bus/nv50.c	MIT (notice text)
+nvkm/subdev/bus/priv.h	SPDX MIT
+nvkm/subdev/clk/Kbuild	SPDX MIT
+nvkm/subdev/clk/base.c	MIT (notice text)
+nvkm/subdev/clk/g84.c	MIT (notice text)
+nvkm/subdev/clk/gf100.c	MIT (notice text)
+nvkm/subdev/clk/gk104.c	MIT (notice text)
+nvkm/subdev/clk/gk20a.c	MIT (notice text)
+nvkm/subdev/clk/gk20a.h	MIT (notice text)
+nvkm/subdev/clk/gk20a_devfreq.c	SPDX MIT
+nvkm/subdev/clk/gk20a_devfreq.h	SPDX MIT
+nvkm/subdev/clk/gm20b.c	MIT (notice text)
+nvkm/subdev/clk/gp10b.c	SPDX MIT
+nvkm/subdev/clk/gp10b.h	SPDX MIT
+nvkm/subdev/clk/gt215.c	MIT (notice text)
+nvkm/subdev/clk/gt215.h	SPDX MIT
+nvkm/subdev/clk/mcp77.c	MIT (notice text)
+nvkm/subdev/clk/nv04.c	MIT (notice text)
+nvkm/subdev/clk/nv40.c	MIT (notice text)
+nvkm/subdev/clk/nv50.c	MIT (notice text)
+nvkm/subdev/clk/nv50.h	SPDX MIT
+nvkm/subdev/clk/pll.h	SPDX MIT
+nvkm/subdev/clk/pllgt215.c	MIT (notice text)
+nvkm/subdev/clk/pllnv04.c	MIT (notice text)
+nvkm/subdev/clk/priv.h	SPDX MIT
+nvkm/subdev/clk/seq.h	SPDX MIT
+nvkm/subdev/devinit/Kbuild	SPDX MIT
+nvkm/subdev/devinit/base.c	MIT (notice text)
+nvkm/subdev/devinit/fbmem.h	MIT (notice text)
+nvkm/subdev/devinit/g84.c	MIT (notice text)
+nvkm/subdev/devinit/g98.c	MIT (notice text)
+nvkm/subdev/devinit/ga100.c	MIT (notice text)
+nvkm/subdev/devinit/gf100.c	MIT (notice text)
+nvkm/subdev/devinit/gm107.c	MIT (notice text)
+nvkm/subdev/devinit/gm200.c	MIT (notice text)
+nvkm/subdev/devinit/gt215.c	MIT (notice text)
+nvkm/subdev/devinit/gv100.c	MIT (notice text)
+nvkm/subdev/devinit/mcp89.c	MIT (notice text)
+nvkm/subdev/devinit/nv04.c	MIT (notice text)
+nvkm/subdev/devinit/nv04.h	SPDX MIT
+nvkm/subdev/devinit/nv05.c	MIT (notice text)
+nvkm/subdev/devinit/nv10.c	MIT (notice text)
+nvkm/subdev/devinit/nv1a.c	MIT (notice text)
+nvkm/subdev/devinit/nv20.c	MIT (notice text)
+nvkm/subdev/devinit/nv50.c	MIT (notice text)
+nvkm/subdev/devinit/nv50.h	SPDX MIT
+nvkm/subdev/devinit/priv.h	SPDX MIT
+nvkm/subdev/devinit/r535.c	MIT (notice text)
+nvkm/subdev/devinit/tu102.c	MIT (notice text)
+nvkm/subdev/fault/Kbuild	SPDX MIT
+nvkm/subdev/fault/base.c	MIT (notice text)
+nvkm/subdev/fault/gp100.c	MIT (notice text)
+nvkm/subdev/fault/gp10b.c	MIT (notice text)
+nvkm/subdev/fault/gv100.c	MIT (notice text)
+nvkm/subdev/fault/priv.h	NO NOTICE
+nvkm/subdev/fault/tu102.c	MIT (notice text)
+nvkm/subdev/fault/user.c	MIT (notice text)
+nvkm/subdev/fb/Kbuild	SPDX MIT
+nvkm/subdev/fb/base.c	MIT (notice text)
+nvkm/subdev/fb/g84.c	MIT (notice text)
+nvkm/subdev/fb/ga100.c	MIT (notice text)
+nvkm/subdev/fb/ga102.c	MIT (notice text)
+nvkm/subdev/fb/gb100.c	SPDX MIT
+nvkm/subdev/fb/gb202.c	SPDX MIT
+nvkm/subdev/fb/gddr3.c	MIT (notice text)
+nvkm/subdev/fb/gddr5.c	MIT (notice text)
+nvkm/subdev/fb/gf100.c	MIT (notice text)
+nvkm/subdev/fb/gf100.h	SPDX MIT
+nvkm/subdev/fb/gf108.c	MIT (notice text)
+nvkm/subdev/fb/gh100.c	SPDX MIT
+nvkm/subdev/fb/gk104.c	MIT (notice text)
+nvkm/subdev/fb/gk104.h	MIT (notice text)
+nvkm/subdev/fb/gk110.c	MIT (notice text)
+nvkm/subdev/fb/gk20a.c	MIT (notice text)
+nvkm/subdev/fb/gm107.c	MIT (notice text)
+nvkm/subdev/fb/gm200.c	MIT (notice text)
+nvkm/subdev/fb/gm20b.c	MIT (notice text)
+nvkm/subdev/fb/gp100.c	MIT (notice text)
+nvkm/subdev/fb/gp102.c	MIT (notice text)
+nvkm/subdev/fb/gp10b.c	MIT (notice text)
+nvkm/subdev/fb/gt215.c	MIT (notice text)
+nvkm/subdev/fb/gv100.c	MIT (notice text)
+nvkm/subdev/fb/mcp77.c	MIT (notice text)
+nvkm/subdev/fb/mcp89.c	MIT (notice text)
+nvkm/subdev/fb/nv04.c	MIT (notice text)
+nvkm/subdev/fb/nv10.c	MIT (notice text)
+nvkm/subdev/fb/nv1a.c	MIT (notice text)
+nvkm/subdev/fb/nv20.c	MIT (notice text)
+nvkm/subdev/fb/nv25.c	MIT (notice text)
+nvkm/subdev/fb/nv30.c	MIT (notice text)
+nvkm/subdev/fb/nv35.c	MIT (notice text)
+nvkm/subdev/fb/nv36.c	MIT (notice text)
+nvkm/subdev/fb/nv40.c	MIT (notice text)
+nvkm/subdev/fb/nv41.c	MIT (notice text)
+nvkm/subdev/fb/nv44.c	MIT (notice text)
+nvkm/subdev/fb/nv46.c	MIT (notice text)
+nvkm/subdev/fb/nv47.c	MIT (notice text)
+nvkm/subdev/fb/nv49.c	MIT (notice text)
+nvkm/subdev/fb/nv4e.c	MIT (notice text)
+nvkm/subdev/fb/nv50.c	MIT (notice text)
+nvkm/subdev/fb/nv50.h	SPDX MIT
+nvkm/subdev/fb/priv.h	SPDX MIT
+nvkm/subdev/fb/r535.c	MIT (notice text)
+nvkm/subdev/fb/ram.c	MIT (notice text)
+nvkm/subdev/fb/ram.h	SPDX MIT
+nvkm/subdev/fb/ramfuc.h	SPDX MIT
+nvkm/subdev/fb/ramgf100.c	MIT (notice text)
+nvkm/subdev/fb/ramgf108.c	MIT (notice text)
+nvkm/subdev/fb/ramgk104.c	MIT (notice text)
+nvkm/subdev/fb/ramgm107.c	MIT (notice text)
+nvkm/subdev/fb/ramgm200.c	MIT (notice text)
+nvkm/subdev/fb/ramgp100.c	MIT (notice text)
+nvkm/subdev/fb/ramgp102.c	SPDX MIT
+nvkm/subdev/fb/ramgt215.c	MIT (notice text)
+nvkm/subdev/fb/rammcp77.c	MIT (notice text)
+nvkm/subdev/fb/ramnv04.c	MIT (notice text)
+nvkm/subdev/fb/ramnv10.c	MIT (notice text)
+nvkm/subdev/fb/ramnv1a.c	MIT (notice text)
+nvkm/subdev/fb/ramnv20.c	MIT (notice text)
+nvkm/subdev/fb/ramnv40.c	MIT (notice text)
+nvkm/subdev/fb/ramnv40.h	SPDX MIT
+nvkm/subdev/fb/ramnv41.c	MIT (notice text)
+nvkm/subdev/fb/ramnv44.c	MIT (notice text)
+nvkm/subdev/fb/ramnv49.c	MIT (notice text)
+nvkm/subdev/fb/ramnv4e.c	MIT (notice text)
+nvkm/subdev/fb/ramnv50.c	MIT (notice text)
+nvkm/subdev/fb/ramseq.h	SPDX MIT
+nvkm/subdev/fb/regsnv04.h	SPDX MIT
+nvkm/subdev/fb/sddr2.c	MIT (notice text)
+nvkm/subdev/fb/sddr3.c	MIT (notice text)
+nvkm/subdev/fb/tu102.c	MIT (notice text)
+nvkm/subdev/fsp/Kbuild	SPDX MIT
+nvkm/subdev/fsp/base.c	SPDX MIT
+nvkm/subdev/fsp/gb100.c	SPDX MIT
+nvkm/subdev/fsp/gb202.c	SPDX MIT
+nvkm/subdev/fsp/gh100.c	SPDX MIT
+nvkm/subdev/fsp/priv.h	SPDX MIT
+nvkm/subdev/fuse/Kbuild	SPDX MIT
+nvkm/subdev/fuse/base.c	MIT (notice text)
+nvkm/subdev/fuse/gf100.c	MIT (notice text)
+nvkm/subdev/fuse/gm107.c	MIT (notice text)
+nvkm/subdev/fuse/nv50.c	MIT (notice text)
+nvkm/subdev/fuse/priv.h	SPDX MIT
+nvkm/subdev/gpio/Kbuild	SPDX MIT
+nvkm/subdev/gpio/base.c	MIT (notice text)
+nvkm/subdev/gpio/g94.c	MIT (notice text)
+nvkm/subdev/gpio/ga102.c	MIT (notice text)
+nvkm/subdev/gpio/gf119.c	MIT (notice text)
+nvkm/subdev/gpio/gk104.c	MIT (notice text)
+nvkm/subdev/gpio/nv10.c	MIT (notice text)
+nvkm/subdev/gpio/nv50.c	MIT (notice text)
+nvkm/subdev/gpio/priv.h	SPDX MIT
+nvkm/subdev/gsp/Kbuild	SPDX MIT
+nvkm/subdev/gsp/ad102.c	MIT (notice text)
+nvkm/subdev/gsp/base.c	MIT (notice text)
+nvkm/subdev/gsp/fwsec.c	MIT (notice text)
+nvkm/subdev/gsp/ga100.c	MIT (notice text)
+nvkm/subdev/gsp/ga102.c	MIT (notice text)
+nvkm/subdev/gsp/gb100.c	SPDX MIT
+nvkm/subdev/gsp/gb202.c	SPDX MIT
+nvkm/subdev/gsp/gh100.c	SPDX MIT
+nvkm/subdev/gsp/gv100.c	MIT (notice text)
+nvkm/subdev/gsp/priv.h	SPDX MIT
+nvkm/subdev/gsp/rm/Kbuild	SPDX MIT
+nvkm/subdev/gsp/rm/ad10x.c	SPDX MIT
+nvkm/subdev/gsp/rm/client.c	SPDX MIT
+nvkm/subdev/gsp/rm/engine.c	SPDX MIT
+nvkm/subdev/gsp/rm/engine.h	SPDX MIT
+nvkm/subdev/gsp/rm/ga100.c	SPDX MIT
+nvkm/subdev/gsp/rm/ga1xx.c	SPDX MIT
+nvkm/subdev/gsp/rm/gb10x.c	SPDX MIT
+nvkm/subdev/gsp/rm/gb20x.c	SPDX MIT
+nvkm/subdev/gsp/rm/gh100.c	SPDX MIT
+nvkm/subdev/gsp/rm/gpu.h	SPDX MIT
+nvkm/subdev/gsp/rm/gr.c	SPDX MIT
+nvkm/subdev/gsp/rm/gr.h	SPDX MIT
+nvkm/subdev/gsp/rm/handles.h	SPDX MIT
+nvkm/subdev/gsp/rm/nvdec.c	SPDX MIT
+nvkm/subdev/gsp/rm/nvenc.c	SPDX MIT
+nvkm/subdev/gsp/rm/rm.h	SPDX MIT
+nvkm/subdev/gsp/rm/rpc.h	SPDX MIT
+nvkm/subdev/gsp/rm/tu1xx.c	SPDX MIT
+nvkm/subdev/gsp/tu102.c	MIT (notice text)
+nvkm/subdev/gsp/tu116.c	MIT (notice text)
+nvkm/subdev/i2c/Kbuild	SPDX MIT
+nvkm/subdev/i2c/anx9805.c	MIT (notice text)
+nvkm/subdev/i2c/auxch.c	MIT (notice text)
+nvkm/subdev/i2c/auxch.h	SPDX MIT
+nvkm/subdev/i2c/auxg94.c	MIT (notice text)
+nvkm/subdev/i2c/auxgf119.c	MIT (notice text)
+nvkm/subdev/i2c/auxgm200.c	MIT (notice text)
+nvkm/subdev/i2c/base.c	MIT (notice text)
+nvkm/subdev/i2c/bit.c	MIT (notice text)
+nvkm/subdev/i2c/bus.c	MIT (notice text)
+nvkm/subdev/i2c/bus.h	SPDX MIT
+nvkm/subdev/i2c/busgf119.c	MIT (notice text)
+nvkm/subdev/i2c/busnv04.c	MIT (notice text)
+nvkm/subdev/i2c/busnv4e.c	MIT (notice text)
+nvkm/subdev/i2c/busnv50.c	MIT (notice text)
+nvkm/subdev/i2c/g94.c	MIT (notice text)
+nvkm/subdev/i2c/gf117.c	MIT (notice text)
+nvkm/subdev/i2c/gf119.c	MIT (notice text)
+nvkm/subdev/i2c/gk104.c	MIT (notice text)
+nvkm/subdev/i2c/gk110.c	MIT (notice text)
+nvkm/subdev/i2c/gm200.c	MIT (notice text)
+nvkm/subdev/i2c/nv04.c	MIT (notice text)
+nvkm/subdev/i2c/nv4e.c	MIT (notice text)
+nvkm/subdev/i2c/nv50.c	MIT (notice text)
+nvkm/subdev/i2c/pad.c	MIT (notice text)
+nvkm/subdev/i2c/pad.h	SPDX MIT
+nvkm/subdev/i2c/padg94.c	MIT (notice text)
+nvkm/subdev/i2c/padgf119.c	MIT (notice text)
+nvkm/subdev/i2c/padgm200.c	MIT (notice text)
+nvkm/subdev/i2c/padnv04.c	MIT (notice text)
+nvkm/subdev/i2c/padnv4e.c	MIT (notice text)
+nvkm/subdev/i2c/padnv50.c	MIT (notice text)
+nvkm/subdev/i2c/priv.h	SPDX MIT
+nvkm/subdev/iccsense/Kbuild	SPDX MIT
+nvkm/subdev/iccsense/base.c	MIT (notice text)
+nvkm/subdev/iccsense/gf100.c	MIT (notice text)
+nvkm/subdev/iccsense/priv.h	SPDX MIT
+nvkm/subdev/instmem/Kbuild	SPDX MIT
+nvkm/subdev/instmem/base.c	MIT (notice text)
+nvkm/subdev/instmem/gh100.c	SPDX MIT
+nvkm/subdev/instmem/gk20a.c	MIT (notice text)
+nvkm/subdev/instmem/nv04.c	MIT (notice text)
+nvkm/subdev/instmem/nv40.c	MIT (notice text)
+nvkm/subdev/instmem/nv50.c	MIT (notice text)
+nvkm/subdev/instmem/priv.h	SPDX MIT
+nvkm/subdev/ltc/Kbuild	SPDX MIT
+nvkm/subdev/ltc/base.c	MIT (notice text)
+nvkm/subdev/ltc/ga102.c	MIT (notice text)
+nvkm/subdev/ltc/gf100.c	MIT (notice text)
+nvkm/subdev/ltc/gk104.c	MIT (notice text)
+nvkm/subdev/ltc/gm107.c	MIT (notice text)
+nvkm/subdev/ltc/gm200.c	MIT (notice text)
+nvkm/subdev/ltc/gp100.c	MIT (notice text)
+nvkm/subdev/ltc/gp102.c	MIT (notice text)
+nvkm/subdev/ltc/gp10b.c	MIT (notice text)
+nvkm/subdev/ltc/priv.h	SPDX MIT
+nvkm/subdev/mc/Kbuild	SPDX MIT
+nvkm/subdev/mc/base.c	MIT (notice text)
+nvkm/subdev/mc/g84.c	MIT (notice text)
+nvkm/subdev/mc/g98.c	MIT (notice text)
+nvkm/subdev/mc/ga100.c	MIT (notice text)
+nvkm/subdev/mc/gf100.c	MIT (notice text)
+nvkm/subdev/mc/gk104.c	MIT (notice text)
+nvkm/subdev/mc/gk20a.c	MIT (notice text)
+nvkm/subdev/mc/gp100.c	MIT (notice text)
+nvkm/subdev/mc/gp10b.c	MIT (notice text)
+nvkm/subdev/mc/gt215.c	MIT (notice text)
+nvkm/subdev/mc/nv04.c	MIT (notice text)
+nvkm/subdev/mc/nv11.c	MIT (notice text)
+nvkm/subdev/mc/nv17.c	MIT (notice text)
+nvkm/subdev/mc/nv44.c	MIT (notice text)
+nvkm/subdev/mc/nv50.c	MIT (notice text)
+nvkm/subdev/mc/priv.h	SPDX MIT
+nvkm/subdev/mmu/Kbuild	SPDX MIT
+nvkm/subdev/mmu/base.c	MIT (notice text)
+nvkm/subdev/mmu/g84.c	MIT (notice text)
+nvkm/subdev/mmu/gf100.c	MIT (notice text)
+nvkm/subdev/mmu/gh100.c	SPDX MIT
+nvkm/subdev/mmu/gk104.c	MIT (notice text)
+nvkm/subdev/mmu/gk20a.c	MIT (notice text)
+nvkm/subdev/mmu/gm200.c	MIT (notice text)
+nvkm/subdev/mmu/gm20b.c	MIT (notice text)
+nvkm/subdev/mmu/gp100.c	MIT (notice text)
+nvkm/subdev/mmu/gp10b.c	MIT (notice text)
+nvkm/subdev/mmu/gv100.c	MIT (notice text)
+nvkm/subdev/mmu/mcp77.c	MIT (notice text)
+nvkm/subdev/mmu/mem.c	MIT (notice text)
+nvkm/subdev/mmu/mem.h	NO NOTICE
+nvkm/subdev/mmu/memgf100.c	MIT (notice text)
+nvkm/subdev/mmu/memnv04.c	MIT (notice text)
+nvkm/subdev/mmu/memnv50.c	MIT (notice text)
+nvkm/subdev/mmu/nv04.c	MIT (notice text)
+nvkm/subdev/mmu/nv41.c	MIT (notice text)
+nvkm/subdev/mmu/nv44.c	MIT (notice text)
+nvkm/subdev/mmu/nv50.c	MIT (notice text)
+nvkm/subdev/mmu/priv.h	SPDX MIT
+nvkm/subdev/mmu/tu102.c	MIT (notice text)
+nvkm/subdev/mmu/umem.c	MIT (notice text)
+nvkm/subdev/mmu/umem.h	NO NOTICE
+nvkm/subdev/mmu/ummu.c	MIT (notice text)
+nvkm/subdev/mmu/ummu.h	NO NOTICE
+nvkm/subdev/mmu/uvmm.c	MIT (notice text)
+nvkm/subdev/mmu/uvmm.h	NO NOTICE
+nvkm/subdev/mmu/vmm.c	MIT (notice text)
+nvkm/subdev/mmu/vmm.h	NO NOTICE
+nvkm/subdev/mmu/vmmgf100.c	MIT (notice text)
+nvkm/subdev/mmu/vmmgh100.c	SPDX MIT
+nvkm/subdev/mmu/vmmgk104.c	MIT (notice text)
+nvkm/subdev/mmu/vmmgk20a.c	MIT (notice text)
+nvkm/subdev/mmu/vmmgm200.c	MIT (notice text)
+nvkm/subdev/mmu/vmmgm20b.c	MIT (notice text)
+nvkm/subdev/mmu/vmmgp100.c	MIT (notice text)
+nvkm/subdev/mmu/vmmgp10b.c	MIT (notice text)
+nvkm/subdev/mmu/vmmgv100.c	MIT (notice text)
+nvkm/subdev/mmu/vmmmcp77.c	MIT (notice text)
+nvkm/subdev/mmu/vmmnv04.c	MIT (notice text)
+nvkm/subdev/mmu/vmmnv41.c	MIT (notice text)
+nvkm/subdev/mmu/vmmnv44.c	MIT (notice text)
+nvkm/subdev/mmu/vmmnv50.c	MIT (notice text)
+nvkm/subdev/mmu/vmmtu102.c	MIT (notice text)
+nvkm/subdev/mxm/Kbuild	SPDX MIT
+nvkm/subdev/mxm/base.c	MIT (notice text)
+nvkm/subdev/mxm/mxms.c	MIT (notice text)
+nvkm/subdev/mxm/mxms.h	SPDX MIT
+nvkm/subdev/mxm/nv50.c	MIT (notice text)
+nvkm/subdev/mxm/priv.h	SPDX MIT
+nvkm/subdev/pci/Kbuild	SPDX MIT
+nvkm/subdev/pci/agp.c	MIT (notice text)
+nvkm/subdev/pci/agp.h	SPDX MIT
+nvkm/subdev/pci/base.c	MIT (notice text)
+nvkm/subdev/pci/g84.c	MIT (notice text)
+nvkm/subdev/pci/g92.c	MIT (notice text)
+nvkm/subdev/pci/g94.c	MIT (notice text)
+nvkm/subdev/pci/gf100.c	MIT (notice text)
+nvkm/subdev/pci/gf106.c	MIT (notice text)
+nvkm/subdev/pci/gh100.c	SPDX MIT
+nvkm/subdev/pci/gk104.c	MIT (notice text)
+nvkm/subdev/pci/gp100.c	MIT (notice text)
+nvkm/subdev/pci/mcp79.c	SPDX MIT
+nvkm/subdev/pci/nv04.c	MIT (notice text)
+nvkm/subdev/pci/nv40.c	MIT (notice text)
+nvkm/subdev/pci/nv46.c	MIT (notice text)
+nvkm/subdev/pci/nv4c.c	MIT (notice text)
+nvkm/subdev/pci/pcie.c	MIT (notice text)
+nvkm/subdev/pci/priv.h	SPDX MIT
+nvkm/subdev/pmu/Kbuild	SPDX MIT
+nvkm/subdev/pmu/base.c	MIT (notice text)
+nvkm/subdev/pmu/fuc/arith.fuc	MIT (notice text)
+nvkm/subdev/pmu/fuc/gf100.fuc3	MIT (notice text)
+nvkm/subdev/pmu/fuc/gf100.fuc3.h	SPDX MIT
+nvkm/subdev/pmu/fuc/gf119.fuc4	MIT (notice text)
+nvkm/subdev/pmu/fuc/gf119.fuc4.h	SPDX MIT
+nvkm/subdev/pmu/fuc/gk208.fuc5	MIT (notice text)
+nvkm/subdev/pmu/fuc/gk208.fuc5.h	SPDX MIT
+nvkm/subdev/pmu/fuc/gt215.fuc3	MIT (notice text)
+nvkm/subdev/pmu/fuc/gt215.fuc3.h	SPDX MIT
+nvkm/subdev/pmu/fuc/host.fuc	MIT (notice text)
+nvkm/subdev/pmu/fuc/i2c_.fuc	MIT (notice text)
+nvkm/subdev/pmu/fuc/idle.fuc	MIT (notice text)
+nvkm/subdev/pmu/fuc/kernel.fuc	MIT (notice text)
+nvkm/subdev/pmu/fuc/macros.fuc	MIT (notice text)
+nvkm/subdev/pmu/fuc/memx.fuc	MIT (notice text)
+nvkm/subdev/pmu/fuc/os.h	SPDX MIT
+nvkm/subdev/pmu/fuc/perf.fuc	MIT (notice text)
+nvkm/subdev/pmu/fuc/test.fuc	MIT (notice text)
+nvkm/subdev/pmu/gf100.c	MIT (notice text)
+nvkm/subdev/pmu/gf119.c	MIT (notice text)
+nvkm/subdev/pmu/gk104.c	MIT (notice text)
+nvkm/subdev/pmu/gk110.c	MIT (notice text)
+nvkm/subdev/pmu/gk208.c	MIT (notice text)
+nvkm/subdev/pmu/gk20a.c	MIT (notice text)
+nvkm/subdev/pmu/gm107.c	MIT (notice text)
+nvkm/subdev/pmu/gm200.c	MIT (notice text)
+nvkm/subdev/pmu/gm20b.c	MIT (notice text)
+nvkm/subdev/pmu/gp102.c	MIT (notice text)
+nvkm/subdev/pmu/gp10b.c	MIT (notice text)
+nvkm/subdev/pmu/gt215.c	MIT (notice text)
+nvkm/subdev/pmu/gv11b.c	SPDX MIT
+nvkm/subdev/pmu/memx.c	SPDX MIT
+nvkm/subdev/pmu/priv.h	SPDX MIT
+nvkm/subdev/privring/Kbuild	SPDX MIT
+nvkm/subdev/privring/gf100.c	MIT (notice text)
+nvkm/subdev/privring/gf117.c	MIT (notice text)
+nvkm/subdev/privring/gk104.c	MIT (notice text)
+nvkm/subdev/privring/gk20a.c	MIT (notice text)
+nvkm/subdev/privring/gm200.c	MIT (notice text)
+nvkm/subdev/privring/gp10b.c	MIT (notice text)
+nvkm/subdev/privring/priv.h	SPDX MIT
+nvkm/subdev/therm/Kbuild	SPDX MIT
+nvkm/subdev/therm/base.c	MIT (notice text)
+nvkm/subdev/therm/fan.c	MIT (notice text)
+nvkm/subdev/therm/fannil.c	MIT (notice text)
+nvkm/subdev/therm/fanpwm.c	MIT (notice text)
+nvkm/subdev/therm/fantog.c	MIT (notice text)
+nvkm/subdev/therm/g84.c	MIT (notice text)
+nvkm/subdev/therm/gf100.c	MIT (notice text)
+nvkm/subdev/therm/gf100.h	MIT (notice text)
+nvkm/subdev/therm/gf119.c	MIT (notice text)
+nvkm/subdev/therm/gk104.c	MIT (notice text)
+nvkm/subdev/therm/gk104.h	MIT (notice text)
+nvkm/subdev/therm/gm107.c	MIT (notice text)
+nvkm/subdev/therm/gm200.c	MIT (notice text)
+nvkm/subdev/therm/gp100.c	MIT (notice text)
+nvkm/subdev/therm/gt215.c	MIT (notice text)
+nvkm/subdev/therm/ic.c	MIT (notice text)
+nvkm/subdev/therm/nv40.c	MIT (notice text)
+nvkm/subdev/therm/nv50.c	MIT (notice text)
+nvkm/subdev/therm/priv.h	MIT (notice text)
+nvkm/subdev/therm/temp.c	MIT (notice text)
+nvkm/subdev/timer/Kbuild	SPDX MIT
+nvkm/subdev/timer/base.c	MIT (notice text)
+nvkm/subdev/timer/gk20a.c	MIT (notice text)
+nvkm/subdev/timer/nv04.c	MIT (notice text)
+nvkm/subdev/timer/nv40.c	MIT (notice text)
+nvkm/subdev/timer/nv41.c	MIT (notice text)
+nvkm/subdev/timer/priv.h	SPDX MIT
+nvkm/subdev/timer/regsnv04.h	SPDX MIT
+nvkm/subdev/top/Kbuild	SPDX MIT
+nvkm/subdev/top/base.c	MIT (notice text)
+nvkm/subdev/top/ga100.c	MIT (notice text)
+nvkm/subdev/top/gk104.c	MIT (notice text)
+nvkm/subdev/top/priv.h	SPDX MIT
+nvkm/subdev/vfn/Kbuild	SPDX MIT
+nvkm/subdev/vfn/base.c	MIT (notice text)
+nvkm/subdev/vfn/ga100.c	MIT (notice text)
+nvkm/subdev/vfn/gv100.c	MIT (notice text)
+nvkm/subdev/vfn/priv.h	SPDX MIT
+nvkm/subdev/vfn/r535.c	MIT (notice text)
+nvkm/subdev/vfn/tu102.c	MIT (notice text)
+nvkm/subdev/vfn/uvfn.c	MIT (notice text)
+nvkm/subdev/volt/Kbuild	SPDX MIT
+nvkm/subdev/volt/base.c	MIT (notice text)
+nvkm/subdev/volt/gf100.c	MIT (notice text)
+nvkm/subdev/volt/gf117.c	MIT (notice text)
+nvkm/subdev/volt/gk104.c	MIT (notice text)
+nvkm/subdev/volt/gk20a.c	MIT (notice text)
+nvkm/subdev/volt/gk20a.h	MIT (notice text)
+nvkm/subdev/volt/gm20b.c	MIT (notice text)
+nvkm/subdev/volt/gpio.c	MIT (notice text)
+nvkm/subdev/volt/nv40.c	MIT (notice text)
+nvkm/subdev/volt/priv.h	SPDX MIT
