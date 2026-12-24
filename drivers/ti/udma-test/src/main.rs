@@ -244,6 +244,20 @@ fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) ->
     say!("PSI-L paired: tx {:#x} -> {CPSW_DST:#x}, rx {CPSW_SRC:#x} -> {:#x}", c.tx_src, c.rx_dst);
 
     report_fwls(&fwl_before, &fwl_scan());
+    if std::env::args().any(|a| a == "cfg2") {
+        // Diagnostic: the same read that faults from EL0 (ring 2 OCC), done by the kernel at EL1 (sys:mmiopeek,
+        // local diagnostic kernel only). If this also SErrors the kernel dies and the console shows it.
+        let addr = 0x2b80_0000u64 + 0x1000 * u64::from(c.rings[0]) + 0x18;
+        say!("EL1 peek of {addr:#x} (ring {} OCC) via /scheme/sys/mmiopeek ...", c.rings[0]);
+        put("/scheme/sys/mmiopeek", &format!("{addr:x}"))?;
+        let r = std::fs::read_to_string("/scheme/sys/mmiopeek_result").unwrap_or_else(|e| format!("error {e}"));
+        say!("EL1 peek result: {}", r.trim());
+        let addr = 0x2aa0_0000u64 + 0x1000 * u64::from(c.tchan);
+        say!("EL1 peek of {addr:#x} (tchanrt CTL) ...");
+        put("/scheme/sys/mmiopeek", &format!("{addr:x}"))?;
+        let r = std::fs::read_to_string("/scheme/sys/mmiopeek_result").unwrap_or_else(|e| format!("error {e}"));
+        say!("EL1 peek result: {}", r.trim());
+    }
     if args_cfg_only() {
         say!("cfg mode: TI-SCI configuration only, the RT pages are not touched");
         return Ok(());
@@ -327,12 +341,12 @@ fn teardown(c: &Ctx, done: &Done, trt: Mmio, rrt: Mmio) -> bool {
 }
 
 fn args_full() -> bool {
-    std::env::args().any(|a| a == "full" || a == "cfg")
+    std::env::args().any(|a| a == "full" || a == "cfg" || a == "cfg2")
 }
 
 /// `cfg`: everything through TI-SCI (config, read-back of the ring configuration, unpair, free) but no RT access.
 fn args_cfg_only() -> bool {
-    std::env::args().any(|a| a == "cfg")
+    std::env::args().any(|a| a == "cfg" || a == "cfg2")
 }
 
 fn run() -> Result<bool, String> {
