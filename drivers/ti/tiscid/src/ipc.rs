@@ -19,6 +19,8 @@ pub const MSG_SET_CLOCK_FREQ: u16 = 0x010c;
 pub const MSG_GET_CLOCK_FREQ: u16 = 0x010e;
 pub const MSG_GET_RESOURCE_RANGE: u16 = 0x1500;
 pub const MSG_RM_RING_CFG: u16 = 0x1110;
+pub const MSG_RM_IRQ_SET: u16 = 0x1000;
+pub const MSG_RM_IRQ_RELEASE: u16 = 0x1001;
 /// RM_RING_GET_CFG: the request/response structs are in TI's ti_sci.h, the id is not defined there (0x1111
 /// in the public TISCI documentation, as far as I remember: unverified); a wrong id only gives a NACK.
 pub const MSG_RM_RING_GET_CFG: u16 = 0x1111;
@@ -288,6 +290,21 @@ impl Sci {
         b[20] = mode;
         b[21] = size;
         self.transfer(MSG_RM_RING_CFG, 0, &b).map(|_| ())
+    }
+
+    /// RM_IRQ_SET / RM_IRQ_RELEASE (`ti_sci_msg_rm_irq_set_req`; fields as in TI's tisci_rm_irq.h): valid u32 @0 (bit 0 dst_id,
+    /// 1 dst_host_irq, 2 ia_id, 3 vint, 4 global_event, 5 vint_status_bit_index, 6 secondary_host), src_id u16 @4,
+    /// src_index u16 @6, dst_id u16 @8, dst_host_irq u16 @10, ia_id u16 @12, vint u16 @14, global_event u16 @16,
+    /// vint_status_bit_index u8 @18, secondary_host u8 @19 (0xff: unused).
+    pub fn irq(&mut self, set: bool, valid: u32, f: [u16; 7], bit: u8) -> Result<(), Error> {
+        let mut b = [0u8; 20];
+        b[0..4].copy_from_slice(&valid.to_le_bytes());
+        for (i, v) in f.iter().enumerate() {
+            b[4 + 2 * i..6 + 2 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        b[18] = bit;
+        b[19] = 0xff;
+        self.transfer(if set { MSG_RM_IRQ_SET } else { MSG_RM_IRQ_RELEASE }, 0, &b).map(|_| ())
     }
 
     /// RM_PSIL_PAIR / RM_PSIL_UNPAIR: body nav_id u32 @0, src_thread u32 @4, dst_thread u32 @8.

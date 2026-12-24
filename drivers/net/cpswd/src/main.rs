@@ -17,6 +17,7 @@ use event::{user_data, EventQueue};
 use navss_mmio::{Navss, Op};
 
 mod device;
+mod irq;
 mod mii;
 mod regs;
 mod tisci;
@@ -26,6 +27,8 @@ use device::{Cpsw, PhyParams};
 const LINK_POLL: Duration = Duration::from_secs(1);
 const STATS_INTERVAL: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(2);
+/// Safety-net poll when the ring interrupts work.
+const TICK_IRQ: Duration = Duration::from_millis(10);
 const LINK_WAIT: Duration = Duration::from_secs(8);
 
 /// Register access. The NAVSS ring/channel run-time pages (and nothing else) always go through the kernel's
@@ -182,11 +185,29 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         log::info!("cpswd: no link yet (cable unplugged?), continuing");
     }
 
+    // Ring completion interrupts; any failure (or /etc/cpswd-poll, CPSWD_IRQ=0) leaves the 2 ms poll.
+    let mut irq = if std::path::Path::new("/etc/cpswd-poll").exists() || std::env::var("CPSWD_IRQ").as_deref() == Ok("0") {
+        log::info!("cpswd: polling forced (/etc/cpswd-poll or CPSWD_IRQ=0)");
+        None
+    } else {
+        match irq::setup(cpsw.regs(), cpsw.plan()) {
+            Ok(i) => {
+                log::info!("cpswd: interrupt driven: vint {} SPI {} rings {:?}; 10 ms safety poll", i.vint(), i.spi, i.events());
+                Some(i)
+            }
+            Err(e) => {
+                log::warn!("cpswd: ring interrupts unavailable ({e}); polling every 2 ms");
+                None
+            }
+        }
+    };
+    let tick = if irq.is_some() { TICK_IRQ } else { TICK };
+
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("cpswd: failed to create pipe");
     thread::Builder::new()
         .name("cpswd-tick".into())
         .spawn(move || loop {
-            thread::sleep(TICK);
+            thread::sleep(tick);
             if tick_tx.write_all(&[0]).is_err() {
                 return;
             }
@@ -197,11 +218,17 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     user_data! {
         enum Source {
+            Irq,
             Tick,
             Scheme,
         }
     }
     let event_queue = EventQueue::<Source>::new().expect("cpswd: failed to create event queue");
+    if let Some(i) = &irq {
+        event_queue
+            .subscribe(i.file.as_raw_fd() as usize, Source::Irq, event::EventFlags::READ)
+            .expect("cpswd: failed to watch the interrupt");
+    }
     event_queue
         .subscribe(tick_rx.as_raw_fd() as usize, Source::Tick, event::EventFlags::READ)
         .expect("cpswd: failed to watch the tick pipe");
@@ -223,9 +250,34 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             Some(Err(e)) => panic!("cpswd: failed to get next event: {e}"),
             None => break,
         };
+        if let Source::Irq = event.user_data {
+            let i = irq.as_mut().expect("irq event without irq");
+            let mut count = [0u8; 8];
+            if matches!(i.file.read(&mut count), Ok(8)) {
+                let c = scheme.adapter_mut();
+                c.stats.irqs += 1;
+                let diag = c.stats.irqs <= 5;
+                let st = i.clear(c.regs(), diag);
+                if diag {
+                    log::info!("cpswd: interrupt {}: masked status {st:#x}", c.stats.irqs);
+                }
+                // Acknowledge (unmask the level interrupt) only after the status is cleared.
+                let _ = i.file.write(&count);
+            }
+        }
         if let Source::Tick = event.user_data {
             let _ = tick_rx.read(&mut drain);
             let c = scheme.adapter_mut();
+            if let Some(i) = irq.as_mut() {
+                // An interrupt whose event never arrived stays masked until acknowledged.
+                let mut count = [0u8; 8];
+                if matches!(i.file.read(&mut count), Ok(8)) {
+                    i.clear(c.regs(), false);
+                    let _ = i.file.write(&count);
+                }
+                let n = c.service();
+                c.stats.poll_found += n as u64;
+            }
             if last_link.elapsed() >= LINK_POLL {
                 last_link = Instant::now();
                 c.update_link();

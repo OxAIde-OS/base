@@ -102,3 +102,22 @@ pub const CTL_EN: u32 = 1 << 31;
 pub const PEER_ENABLE: u32 = 1 << 31;
 /// UDMAP global configuration (readable from EL0): CAP2 gives the channel counts.
 pub const UDMAP_GCFG: u64 = 0x285c_0000;
+
+// ---- ring completion interrupts: main UDMASS interrupt aggregator (INTA, TI-SCI device 0xd1) and interrupt router ----
+/// The MCU NAVSS rings raise their events in the main NAVSS INTA (DT: ringacc msi-parent = main_udmass_inta; TI's J721E
+/// udma_soc.c uses the main INTA/INTR for MCU-domain-external cores).
+pub const DEV_RINGACC: u32 = 0xeb;
+pub const DEV_INTA: u32 = 0xd1;
+pub const DEV_INTR: u32 = 0xd5;
+pub const INTA_BASE: u64 = 0x33d0_0000;
+/// Resource Manager subtypes (TI tisci_resasg_types.h): virtual interrupts and global events of an INTA, outputs of an IR.
+pub const SUBTYPE_IA_VINT: u32 = 0x0a;
+pub const SUBTYPE_GLOBAL_EVENT_SEVT: u32 = 0x0d;
+pub const SUBTYPE_IR_OUTPUT: u32 = 0x00;
+/// Per virtual interrupt 0x1000 bytes of 64-bit registers (TI csl_intaggr): ENABLE_SET, ENABLE_CLEAR, STATUS_SET,
+/// STATUS_CLEAR, STATUSM. Only the low word is used (32-bit kernel call): our status bits are 0 and 1.
+pub const VINT_ENABLE_SET: u64 = 0x00;
+pub const VINT_ENABLE_CLEAR: u64 = 0x08;
+pub const VINT_STATUS_SET: u64 = 0x10;
+pub const VINT_STATUS_CLEAR: u64 = 0x18;
+pub const VINT_STATUSM: u64 = 0x20;

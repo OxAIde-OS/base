@@ -25,7 +25,7 @@ fn get(path: &str) -> Result<String, String> {
 }
 
 /// First index of the range the Resource Manager gave this host for (device, subtype).
-fn range(dev: u32, subtype: u32) -> Result<(u32, u32), String> {
+pub fn range(dev: u32, subtype: u32) -> Result<(u32, u32), String> {
     let t = get(&format!("/scheme/tisci/rm/{dev:#x}/{subtype:#x}"))?;
     let field = |k: &str| t.split(k).nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse::<u32>().ok());
     match (field("start="), field("num=")) {

@@ -13,6 +13,7 @@
 //! | `ring/<idx>`       | write-only (root): `cfg addr=<hex> count=<n> mode=<0 ring> size=<enc>` or `free`  (RM_RING_CFG, nav 0xeb) | |
 //! | `tchan/<idx>`, `rchan/<idx>`, `flow/<idx>` | write-only (root): UDMAP channel / flow config, see `command()`  (nav 0xec) | |
 //! | `psil`             | write-only (root): `pair src=<hex> dst=<hex>` / `unpair ...`  (nav 0xe8) | |
+//! | `irq`              | write-only (root): `set\|release src=<dev> idx=<n> [dst=<dev> host=<n> ia=<dev> vint=<n> event=<n> bit=<n>]`; the keys given are the valid bits (RM_IRQ_SET) | |
 //! | `clk/<dev>/<clk>`  | `rate=<Hz> programmed=<s> current=<s> parent=<id>` | `enable`, `disable`, `rate <Hz>`, `parent <id>`    |
 
 use dt_interface::{DtDevice, Tree};
@@ -39,6 +40,7 @@ enum Kind {
     Rchan(u32),
     Flow(u32),
     Psil,
+    Irq,
     Dev(u32),
     Clk(u32, u32),
 }
@@ -136,7 +138,7 @@ impl SciScheme {
                 }
                 Ok(out)
             }
-            Kind::Tchan(_) | Kind::Rchan(_) | Kind::Flow(_) | Kind::Psil => Ok("write-only\n".to_string()),
+            Kind::Tchan(_) | Kind::Rchan(_) | Kind::Flow(_) | Kind::Psil | Kind::Irq => Ok("write-only\n".to_string()),
             Kind::Host => Ok(format!("host={}\n", s.host())),
             Kind::Rm(dev, sub) => {
                 let (start, num) = s.resource_range(dev, sub).map_err(map_err)?;
@@ -170,6 +172,7 @@ impl SciScheme {
             Kind::Rchan(i) => format!("rchan {i}"),
             Kind::Flow(i) => format!("flow {i}"),
             Kind::Psil => "psil".to_string(),
+            Kind::Irq => "irq".to_string(),
             Kind::Rm(d, s) => format!("rm {d}/{s}"),
             Kind::Dev(d) => format!("dev {d}"),
             Kind::Clk(d, c) => format!("clk {d}/{c}"),
@@ -220,6 +223,26 @@ impl SciScheme {
                     kv.get("fdq")? as u16,
                 )
             }
+            (Kind::Irq, "set" | "release") => {
+                // Keys present decide the valid bits: dst, host (dst_host_irq), ia, vint, event, bit.
+                let kv = KeyVals::parse(words_after(cmd))?;
+                let mut valid = 0u32;
+                for (i, k) in ["dst", "host", "ia", "vint", "event", "bit"].iter().enumerate() {
+                    if kv.has(k) {
+                        valid |= 1 << i;
+                    }
+                }
+                let f = [
+                    kv.get("src")? as u16,
+                    kv.get("idx")? as u16,
+                    kv.opt("dst", 0) as u16,
+                    kv.opt("host", 0) as u16,
+                    kv.opt("ia", 0) as u16,
+                    kv.opt("vint", 0) as u16,
+                    kv.opt("event", 0) as u16,
+                ];
+                s.irq(verb == "set", valid, f, kv.opt("bit", 0) as u8)
+            }
             (Kind::Psil, "pair" | "unpair") => {
                 let kv = KeyVals::parse(words_after(cmd))?;
                 s.psil(kv.nav(NAV_NAVSS), kv.get("src")? as u32, kv.get("dst")? as u32, verb == "pair")
@@ -244,6 +267,7 @@ impl SchemeSync for SciScheme {
             ["version"] => Kind::Version,
             ["host"] => Kind::Host,
             ["psil"] => Kind::Psil,
+            ["irq"] => Kind::Irq,
             ["fwl", "scan"] => Kind::FwlScan,
             ["fwl", id, region] => Kind::Fwl(parse_id(id).ok_or(Error::new(ENOENT))?, parse_id(region).ok_or(Error::new(ENOENT))?),
             ["ring", i] => Kind::Ring(parse_id(i).ok_or(Error::new(ENOENT))?),

@@ -45,6 +45,9 @@ const RX_LOG: u32 = 30;
 
 #[derive(Default, Debug)]
 pub struct Stats {
+    /// Interrupts taken, and completions the slow poll found that no interrupt had reported.
+    pub irqs: u64,
+    pub poll_found: u64,
     pub rx_frames: u64,
     pub rx_bytes: u64,
     pub rx_dropped: u64,
@@ -303,13 +306,13 @@ impl Cpsw {
     }
 
     /// Drain the completion rings. Called from the tick and after every event.
-    pub fn service(&mut self) {
+    pub fn service(&mut self) -> usize {
         let mut occ = [Op::read(self.rx_cq.rt + RING_OCC), Op::read(self.tx_cq.rt + RING_OCC)];
         self.regs.batch(&mut occ);
         let rx_n = (occ[0].value & RING_OCC_MASK).min(RX_N as u32 / 2);
         let tx_n = (occ[1].value & RING_OCC_MASK).min(TX_N as u32);
         if rx_n == 0 && tx_n == 0 {
-            return;
+            return 0;
         }
         let mut ops = Vec::with_capacity((tx_n + 2 * rx_n) as usize);
         self.reclaim_tx(&mut ops, tx_n);
@@ -355,6 +358,15 @@ impl Cpsw {
             self.rx_fdq.push(p, &mut ops);
         }
         flush(&self.regs, &mut ops);
+        (rx_n + tx_n) as usize
+    }
+
+    pub fn regs(&self) -> &Regs {
+        &self.regs
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
     }
 
     pub fn update_link(&mut self) -> bool {

@@ -1,0 +1,159 @@
+//! Ring completion interrupts: ring event (ringacc 0xeb, index = ring) -> global event of the main UDMASS INTA (0xd1) ->
+//! virtual interrupt status bit -> interrupt router (0xd5) -> GIC SPI. TI-SCI RM_IRQ_SET builds the routes; the INTA
+//! status registers are reached through the kernel call (they need privileged accesses like the other NAVSS windows).
+//!
+//! Everything is optional: any failing step returns an error and the daemon stays on its 2 ms poll. After set-up the
+//! poll tick stays as a slow safety net (and counts what it finds that no interrupt reported).
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::thread::sleep;
+use std::time::Duration;
+
+use dt_interface::Tree;
+use navss_mmio::Op;
+
+use crate::regs::*;
+use crate::tisci::{self, Plan};
+use crate::Regs;
+
+/// Status bits of our virtual interrupt: 0 = RX completion ring, 1 = TX completion ring.
+pub const BITS: u32 = 0b11;
+
+pub struct Irq {
+    pub file: File,
+    vint: u32,
+    /// vint register block
+    base: u64,
+    pub spi: u32,
+    /// The rings whose events are routed.
+    events: Vec<u32>,
+}
+
+fn irq_cmd(verb: &str, args: &str) -> Result<(), String> {
+    tisci::put("/scheme/tisci/irq", &format!("{verb} {args}"))
+}
+
+/// First output index and the GIC SPI it maps to, from the router's `ti,interrupt-ranges` (<out parent count>*).
+fn gic_route(out_start: u32, out_num: u32) -> Result<(u32, u32, u32), String> {
+    let dtb = dt_interface::read_dtb().map_err(|e| format!("dtb: {e}"))?;
+    let tree = Tree::parse(&dtb).map_err(|e| format!("dtb: {e}"))?;
+    let node = tree
+        .find_path("/bus@100000/interrupt-controller@310e0000")
+        .ok_or("no interrupt router node (ti,sci-intr) in the device tree")?;
+    let gic = tree.prop_u32(node, "interrupt-parent").ok_or("router has no interrupt-parent")?;
+    let r = tree.prop(node, "ti,interrupt-ranges").ok_or("router has no ti,interrupt-ranges")?;
+    let cells: Vec<u32> = r.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();
+    for t in cells.chunks_exact(3) {
+        let (base, parent, count) = (t[0], t[1], t[2]);
+        for out in out_start..out_start + out_num {
+            if out >= base && out < base + count {
+                return Ok((out, parent + (out - base), gic));
+            }
+        }
+    }
+    Err(format!("no router output of {out_start}..+{out_num} is mapped to the GIC (ranges {cells:?})"))
+}
+
+/// Log what the Resource Manager gave this host in the interrupt aggregator and router (all subtypes), once.
+fn probe() {
+    for (dev, name) in [(DEV_INTA, "inta"), (DEV_INTR, "intr")] {
+        for sub in 0..0x20 {
+            if let Ok((s, n)) = tisci::range(dev, sub) {
+                log::info!("cpswd: rm {name} {dev:#x} subtype {sub:#x}: start {s} num {n}");
+            }
+        }
+    }
+}
+
+pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
+    probe();
+    let (vint, _) = tisci::range(DEV_INTA, SUBTYPE_IA_VINT)?;
+    let (event, nev) = tisci::range(DEV_INTA, SUBTYPE_GLOBAL_EVENT_SEVT)?;
+    let (out0, outn) = tisci::range(DEV_INTR, SUBTYPE_IR_OUTPUT)?;
+    if nev < 2 {
+        return Err(format!("only {nev} global events"));
+    }
+    let (out, spi, gic) = gic_route(out0, outn)?;
+    log::info!("cpswd: interrupt: vint {vint}, global events {event}/{}, router output {out} -> GIC SPI {spi} (phandle {gic})", event + 1);
+    let base = INTA_BASE + u64::from(vint) * 0x1000;
+
+    // The kernel interrupt first, so that a route that works is seen.
+    let path = format!("/scheme/irq/phandle-{gic}/0,{spi},4");
+    let mut file = File::create(&path).map_err(|e| format!("open {path}: {e}"))?;
+
+    // IA -> router -> GIC. Linux-style (router device as destination) first, then the core (GIC, device 1) as the
+    // destination. Each candidate is tried by raising the virtual interrupt by hand.
+    let candidates = [
+        format!("src={DEV_INTA} idx={vint} dst={DEV_INTR} host={out}"),
+        format!("src={DEV_INTA} idx={vint} dst=1 host={spi}"),
+    ];
+    let mut routed = None;
+    for (n, c) in candidates.iter().enumerate() {
+        if let Err(e) = irq_cmd("set", c) {
+            log::warn!("cpswd: route candidate {n} ({c}): {e}");
+            continue;
+        }
+        log::info!("cpswd: route candidate {n} accepted by the firmware ({c}); testing with a software-raised vint");
+        regs.wr(base + VINT_ENABLE_SET, 1);
+        regs.wr(base + VINT_STATUS_SET, 1);
+        let mut count = [0u8; 8];
+        let mut got = false;
+        for _ in 0..100 {
+            if matches!(file.read(&mut count), Ok(8)) {
+                got = true;
+                break;
+            }
+            sleep(Duration::from_millis(1));
+        }
+        let st = regs.rd(base + VINT_STATUSM);
+        regs.wr(base + VINT_STATUS_CLEAR, 1);
+        regs.wr(base + VINT_ENABLE_CLEAR, 1);
+        if got {
+            let _ = file.write(&count);
+            log::info!("cpswd: route candidate {n} works: the software-raised vint reached the GIC (masked status {st:#x})");
+            routed = Some(c.clone());
+            break;
+        }
+        log::warn!("cpswd: route candidate {n}: no interrupt after 100 ms (masked status {st:#x}); released");
+        let _ = irq_cmd("release", c);
+    }
+    let Some(route) = routed else { return Err("no working vint -> GIC route".into()) };
+
+    // Ring events -> global events -> status bits of the vint.
+    let mut events = Vec::new();
+    for (bit, ring) in [(0u32, plan.rings[3]), (1u32, plan.rings[1])] {
+        let c = format!("src={DEV_RINGACC} idx={ring} ia={DEV_INTA} vint={vint} event={} bit={bit}", event + bit);
+        if let Err(e) = irq_cmd("set", &c) {
+            let _ = irq_cmd("release", &route);
+            return Err(format!("ring event ({c}): {e}"));
+        }
+        events.push(ring);
+        log::info!("cpswd: ring {ring} event {} -> vint {vint} bit {bit}", event + bit);
+    }
+    regs.wr(base + VINT_STATUS_CLEAR, BITS);
+    regs.wr(base + VINT_ENABLE_SET, BITS);
+    Ok(Irq { file, vint, base, spi, events })
+}
+
+impl Irq {
+    /// Clear the status bits (before draining the rings; an event after this raises the interrupt again) and
+    /// optionally read what was pending. Returns the masked status when `diag`.
+    pub fn clear(&self, regs: &Regs, diag: bool) -> u32 {
+        if diag {
+            let mut ops = [Op::read(self.base + VINT_STATUSM), Op::write(self.base + VINT_STATUS_CLEAR, BITS)];
+            regs.batch(&mut ops);
+            ops[0].value
+        } else {
+            regs.wr(self.base + VINT_STATUS_CLEAR, BITS);
+            0
+        }
+    }
+
+    pub fn vint(&self) -> u32 {
+        self.vint
+    }
+    pub fn events(&self) -> &[u32] {
+        &self.events
+    }
+}
