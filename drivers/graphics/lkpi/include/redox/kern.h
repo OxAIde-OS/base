@@ -153,7 +153,15 @@ static inline void critical_enter(void) {}
 static inline void critical_exit(void) {}
 static inline void spinlock_enter(void) {}
 static inline void spinlock_exit(void) {}
+<<<<<<< ours
 static inline void cpu_spinwait(void) { __builtin_ia32_pause(); }
+=======
+#if defined(__x86_64__)
+static inline void cpu_spinwait(void) { __builtin_ia32_pause(); }
+#else
+static inline void cpu_spinwait(void) { __asm__ __volatile__("yield" ::: "memory"); }
+#endif
+>>>>>>> theirs
 #define intr_disable() 0
 #define intr_restore(x) ((void)(x))
 #define curcpu (lkpi_curcpu())
@@ -545,7 +553,15 @@ void kthread_suspend_check(void);
 int kthread_resume(struct thread *td);
 int kproc_create(void (*func)(void *), void *arg, struct proc **newpp, int flags, int pages, const char *fmt, ...) __printflike(6, 7);
 void kproc_exit(int) __dead2;
+<<<<<<< ours
 #define cpu_ticks() ((uint64_t)__builtin_ia32_rdtsc())
+=======
+#if defined(__x86_64__)
+#define cpu_ticks() ((uint64_t)__builtin_ia32_rdtsc())
+#else
+#define cpu_ticks() ({ uint64_t _v; __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(_v)); _v; })
+#endif
+>>>>>>> theirs
 
 /* ---- callout(9) ---- */
 struct callout {

@@ -479,6 +479,10 @@ arc4random_uniform(uint32_t upper)
 u_int cpu_feature, cpu_feature2, cpu_stdext_feature, cpu_stdext_feature2;
 u_int cpu_high, cpu_exthigh, cpu_id, cpu_procinfo, cpu_vendor_id, cpu_clflush_line_size = 64;
 
+<<<<<<< ours
+=======
+#if defined(__x86_64__)
+>>>>>>> theirs
 static void
 cpu_identify(void)
 {
@@ -505,6 +509,18 @@ cpu_identify(void)
 	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000), "c"(0));
 	cpu_exthigh = a;
 }
+<<<<<<< ours
+=======
+#else
+/* aarch64: no CPUID; the cores used so far have 64-byte cache lines. */
+static void
+cpu_identify(void)
+{
+
+	cpu_clflush_line_size = 64;
+}
+#endif
+>>>>>>> theirs
 
 /* ---- bring-up ---- */
 

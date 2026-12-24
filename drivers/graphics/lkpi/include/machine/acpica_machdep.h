@@ -15,9 +15,21 @@
 #define ACPI_INTERNAL_VAR_XFACE
 #define ACPI_ASM_MACROS
 #define BREAKPOINT3
+<<<<<<< ours
 #define ACPI_DISABLE_IRQS() __asm__ volatile("cli")
 #define ACPI_ENABLE_IRQS() __asm__ volatile("sti")
 #define ACPI_FLUSH_CPU_CACHE() __asm__ volatile("wbinvd")
+=======
+#if defined(__x86_64__)
+#define ACPI_DISABLE_IRQS() __asm__ volatile("cli")
+#define ACPI_ENABLE_IRQS() __asm__ volatile("sti")
+#define ACPI_FLUSH_CPU_CACHE() __asm__ volatile("wbinvd")
+#else
+#define ACPI_DISABLE_IRQS()
+#define ACPI_ENABLE_IRQS()
+#define ACPI_FLUSH_CPU_CACHE() __asm__ volatile("dsb sy" ::: "memory")
+#endif
+>>>>>>> theirs
 
 int acpi_acquire_global_lock(volatile uint32_t *lock);
 int acpi_release_global_lock(volatile uint32_t *lock);

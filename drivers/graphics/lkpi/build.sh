@@ -2,7 +2,12 @@
 # Build the LinuxKPI backend library and the lkpi-test program.
 #
 #   ./build.sh     -> out/liblkpi.a (linked by i915d) and out/lkpi-test
+<<<<<<< ours
 #                     (x86_64-unknown-redox; reruns check.sh when needed)
+=======
+#                     (TARGET, x86_64-unknown-redox by default; TARGET=aarch64-unknown-redox
+#                     for the Jetson; reruns check.sh when needed)
+>>>>>>> theirs
 #
 # 1. src/kern/*.c with the kernel-side flags, src/host/*.c against relibc,
 #    src/test/*.c (lkpi-test only) like src/kern.
@@ -49,7 +54,11 @@ done
 
 vobjs=()
 for list in lists/*.txt; do
+<<<<<<< ours
     [ "$(basename "$list")" = kconfig.txt ] && continue
+=======
+    { case "$(basename "$list")" in kconfig*.txt) true ;; *) skiplist "$list" ;; esac; } && continue
+>>>>>>> theirs
     while read -r f; do
         [ -z "$f" ] || [ "${f#\#}" != "$f" ] && continue
         vobjs+=("out/$(echo "$f" | tr / _).o")
@@ -57,6 +66,7 @@ for list in lists/*.txt; do
 done
 
 # Vendor functions src/kern replaces (overrides.txt) become weak, so ours win.
+<<<<<<< ours
 "$BIN/x86_64-unknown-redox-ld" -r -o $B/vendor.o "${vobjs[@]}"
 grep -v '^#' overrides.txt | sed '/^$/d' > $B/overrides.syms
 "$BIN/x86_64-unknown-redox-objcopy" --weaken-symbols=$B/overrides.syms $B/vendor.o $B/vendor-weak.o
@@ -67,12 +77,25 @@ SYSROOT=$(realpath "$BIN/../x86_64-unknown-redox")
 {
     for a in "$SYSROOT"/lib/libc.a "$SYSROOT"/lib/libpthread.a "$($CC -print-libgcc-file-name)"; do
         "$BIN/x86_64-unknown-redox-nm" -g --defined-only "$a" 2>/dev/null | awk 'NF==3 {print $3}'
+=======
+"$BIN/$TARGET-ld" -r -o $B/vendor.o "${vobjs[@]}"
+grep -v '^#' overrides.txt | sed '/^$/d' > $B/overrides.syms
+"$BIN/$TARGET-objcopy" --weaken-symbols=$B/overrides.syms $B/vendor.o $B/vendor-weak.o
+"$BIN/$TARGET-ld" -r -o $B/kern.o $B/vendor-weak.o "${kobjs[@]}"
+
+# What relibc and libgcc provide.
+SYSROOT=$(realpath "$BIN/../$TARGET")
+{
+    for a in "$SYSROOT"/lib/libc.a "$SYSROOT"/lib/libpthread.a "$($CC -print-libgcc-file-name)"; do
+        "$BIN/$TARGET-nm" -g --defined-only "$a" 2>/dev/null | awk 'NF==3 {print $3}'
+>>>>>>> theirs
     done
 } | sort -u > $B/provided.txt
 
 # Kernel-side definitions that clash with libc (pause, log, mtx_init,
 # timer_delete, ...) get a lkpi_k_ prefix inside kern.o only, so they
 # neither collide with nor interpose on relibc.
+<<<<<<< ours
 "$BIN/x86_64-unknown-redox-nm" -g --defined-only $B/kern.o | awk 'NF==3 {print $3}' | sort -u > $B/kern-defined.txt
 comm -12 $B/kern-defined.txt $B/provided.txt > $B/renamed.txt
 awk '{print $1, "lkpi_k_" $1}' $B/renamed.txt > $B/rename-map.txt
@@ -83,6 +106,18 @@ awk '{print $1, "lkpi_k_" $1}' $B/renamed.txt > $B/rename-map.txt
 comm -23 $B/undefined-all.txt $B/provided.txt > $B/missing.txt
 # Called through the PLT anywhere -> a function; otherwise data.
 "$BIN/x86_64-unknown-redox-objdump" -r $B/lkpi.o | awk '$2 == "R_X86_64_PLT32" {sub(/[-+].*/, "", $3); print $3}' |
+=======
+"$BIN/$TARGET-nm" -g --defined-only $B/kern.o | awk 'NF==3 {print $3}' | sort -u > $B/kern-defined.txt
+comm -12 $B/kern-defined.txt $B/provided.txt > $B/renamed.txt
+awk '{print $1, "lkpi_k_" $1}' $B/renamed.txt > $B/rename-map.txt
+"$BIN/$TARGET-objcopy" --redefine-syms=$B/rename-map.txt $B/kern.o $B/kern-renamed.o
+"$BIN/$TARGET-ld" -r -o $B/lkpi.o $B/kern-renamed.o "${hobjs[@]}"
+
+"$BIN/$TARGET-nm" -u $B/lkpi.o | awk '{print $2}' | sort -u > $B/undefined-all.txt
+comm -23 $B/undefined-all.txt $B/provided.txt > $B/missing.txt
+# Called through the PLT anywhere -> a function; otherwise data.
+"$BIN/$TARGET-objdump" -r $B/lkpi.o | awk -v re="^($PLTREL)$" '$2 ~ re {sub(/[-+].*/, "", $3); print $3}' |
+>>>>>>> theirs
     sort -u > $B/called.txt
 
 python3 - $B/missing.txt $B/called.txt > $B/stubs.c <<'PY'
@@ -104,10 +139,17 @@ for s in missing:
 PY
 "$CC" -O1 -w -ffreestanding -fno-builtin -c $B/stubs.c -o $B/stubs.o
 rm -f out/liblkpi.a
+<<<<<<< ours
 "$BIN/x86_64-unknown-redox-ar" rcs out/liblkpi.a $B/lkpi.o $B/stubs.o
 # Test objects call kernel-side names too (mtx_init, pause, ...): same renames.
 "$BIN/x86_64-unknown-redox-ld" -r -o $B/test.o "${tobjs[@]}"
 "$BIN/x86_64-unknown-redox-objcopy" --redefine-syms=$B/rename-map.txt $B/test.o $B/test-renamed.o
+=======
+"$BIN/$TARGET-ar" rcs out/liblkpi.a $B/lkpi.o $B/stubs.o
+# Test objects call kernel-side names too (mtx_init, pause, ...): same renames.
+"$BIN/$TARGET-ld" -r -o $B/test.o "${tobjs[@]}"
+"$BIN/$TARGET-objcopy" --redefine-syms=$B/rename-map.txt $B/test.o $B/test-renamed.o
+>>>>>>> theirs
 "$CC" -static -o out/lkpi-test $B/test-renamed.o out/liblkpi.a -lpthread
 echo "renamed away from libc: $(tr '\n' ' ' < $B/renamed.txt)"
 echo "out/lkpi-test: $(wc -l < $B/missing.txt) symbols stubbed ($(comm -12 $B/missing.txt $B/called.txt | wc -l) functions)"

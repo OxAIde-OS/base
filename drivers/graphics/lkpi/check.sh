@@ -21,7 +21,11 @@ fi
 
 ok=0; fail=0; : > out/status.txt
 for list in lists/*.txt; do
+<<<<<<< ours
     [ "$(basename "$list")" = kconfig.txt ] && continue
+=======
+    { case "$(basename "$list")" in kconfig*.txt) true ;; *) skiplist "$list" ;; esac; } && continue
+>>>>>>> theirs
     while read -r f; do
         [ -z "$f" ] || [ "${f#\#}" != "$f" ] && continue
         o=out/$(echo "$f" | tr / _).o

@@ -48,6 +48,10 @@ extern u_int cpu_clflush_line_size;
 #define CPUID_STDEXT_CLWB 0x01000000
 #define CPU_VENDOR_INTEL 0x8086
 #define CPU_VENDOR_AMD 0x1022
+<<<<<<< ours
+=======
+#if defined(__x86_64__)
+>>>>>>> theirs
 static inline void clflush(u_long addr) { __asm__ __volatile__("clflush %0" : : "m"(*(volatile char *)addr)); }
 static inline void clflushopt(u_long addr) { __asm__ __volatile__(".byte 0x66; clflush %0" : : "m"(*(volatile char *)addr)); }
 static inline void mfence(void) { __asm__ __volatile__("mfence" ::: "memory"); }
@@ -58,6 +62,28 @@ static inline uint64_t rdtsc(void) { return __builtin_ia32_rdtsc(); }
 static inline void do_cpuid(u_int ax, u_int *p) { __asm__ __volatile__("cpuid" : "=a"(p[0]), "=b"(p[1]), "=c"(p[2]), "=d"(p[3]) : "0"(ax), "2"(0)); }
 static inline void cpuid_count(u_int ax, u_int cx, u_int *p) { __asm__ __volatile__("cpuid" : "=a"(p[0]), "=b"(p[1]), "=c"(p[2]), "=d"(p[3]) : "0"(ax), "c"(cx)); }
 static inline void ia32_pause(void) { __builtin_ia32_pause(); }
+<<<<<<< ours
+=======
+#elif defined(__aarch64__)
+/*
+ * aarch64: the x86 names map onto the data cache maintenance and barrier
+ * instructions. DC CIVAC/CVAC from EL0 needs SCTLR_EL1.UCI (the kernel sets
+ * it); the cache line is 64 bytes on the cores used so far.
+ */
+static inline void clflush(u_long addr) { __asm__ __volatile__("dc civac, %0" : : "r"(addr) : "memory"); }
+static inline void clflushopt(u_long addr) { clflush(addr); }
+static inline void mfence(void) { __asm__ __volatile__("dsb sy" ::: "memory"); }
+static inline void lfence(void) { __asm__ __volatile__("dsb ld" ::: "memory"); }
+static inline void sfence(void) { __asm__ __volatile__("dsb st" ::: "memory"); }
+static inline void wbinvd(void) { /* privileged; the backend asks the kernel instead */ }
+static inline uint64_t rdtsc(void) { uint64_t v; __asm__ __volatile__("isb; mrs %0, cntvct_el0" : "=r"(v)); return v; }
+static inline void do_cpuid(u_int ax, u_int *p) { (void)ax; p[0] = p[1] = p[2] = p[3] = 0; }
+static inline void cpuid_count(u_int ax, u_int cx, u_int *p) { (void)ax; (void)cx; p[0] = p[1] = p[2] = p[3] = 0; }
+static inline void ia32_pause(void) { __asm__ __volatile__("yield" ::: "memory"); }
+#else
+#error "lkpi: unsupported architecture"
+#endif
+>>>>>>> theirs
 #define fpu_kern_enter(td, ctx, flags) 0
 #define fpu_kern_leave(td, ctx) 0
 #define fpu_kern_alloc_ctx(flags) ((void *)1)
