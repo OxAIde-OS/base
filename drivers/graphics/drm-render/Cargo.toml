@@ -1,0 +1,15 @@
+[package]
+name = "drm-render"
+description = "Generic render-node relay for LinuxKPI-based DRM drivers (scheme gpu.<name>/renderD128)"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+log.workspace = true
+redox_syscall.workspace = true
+libc.workspace = true
+redox-scheme.workspace = true
+scheme-utils = { path = "../../../scheme-utils" }
+
+[lints]
+workspace = true
