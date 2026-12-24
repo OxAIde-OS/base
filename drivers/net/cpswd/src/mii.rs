@@ -49,26 +49,31 @@ pub struct Link {
 pub struct Mii<'a> {
     pub regs: &'a Regs,
     pub phy: u32,
+    pub pin: std::cell::Cell<(bool, bool, bool)>,
 }
 
+const HALF_CYCLE_NS: u64 = 500;
+
 impl Mii<'_> {
-    /// Manual (bit-banged) MDIO: the state machine stays off (errata i2329, MDIO interface corruption; U-Boot
-    /// leaves the block in this mode and the user-access register then never completes). The clause 22 frames
-    /// are generated on MANUAL_IF_REG (MDIO pin, output enable, MDC); MDC ends up around 0.5-1 MHz.
+    /// Manual (bit-banged) MDIO, errata i2329 (the state machine does not run user accesses; U-Boot leaves
+    /// POLL_REG.MANUALMODE set). As TI's manual-mode open: clear the poll-enable mask (bit 31 stays set) and
+    /// make sure MANUALMODE (+ STATECHANGEMODE) is set; CONTROL is left alone (ENABLE only as a fallback, see
+    /// `init_with_fallback`). The clause 22 frames are generated on MANUAL_IF_REG.
     pub fn enable(&self) -> Result<(), String> {
         self.dump("before enable");
+        self.regs.wr(MDIO_POLL_EN, 1 << 31);
         let poll = self.regs.rd(MDIO_POLL);
-        if poll & MDIO_POLL_MANUAL == 0 {
-            self.regs.wr(MDIO_POLL, poll | MDIO_POLL_MANUAL | MDIO_POLL_STATECHANGE);
-        }
-        // The state machine must not run: clear ENABLE, keep the divider.
-        let ctl = self.regs.rd(MDIO_CONTROL);
-        if ctl & MDIO_ENABLE != 0 {
-            self.regs.wr(MDIO_CONTROL, ctl & !MDIO_ENABLE);
-        }
-        self.pins(true, true, false);
+        self.regs.wr(MDIO_POLL, poll | MDIO_POLL_MANUAL | MDIO_POLL_STATECHANGE);
+        self.set_pins(false, true, false);
         self.dump("manual mode");
         Ok(())
+    }
+
+    /// Fallback seen in one TI source version: also set CONTROL.ENABLE (divider kept).
+    pub fn enable_state_machine(&self) {
+        let ctl = self.regs.rd(MDIO_CONTROL);
+        self.regs.wr(MDIO_CONTROL, ctl | MDIO_ENABLE);
+        self.dump("CONTROL.ENABLE set");
     }
 
     /// Bring-up trail: the MDIO registers, printed on stderr (and the log).
@@ -82,60 +87,101 @@ impl Mii<'_> {
         log::info!("{s}");
     }
 
-    /// MANUAL_IF_REG: bit 0 MDIO data out (read: the pin), bit 1 output enable, bit 2 MDC.
-    fn pins(&self, data: bool, oe: bool, clk: bool) {
+    /// MANUAL_IF_REG: bit 0 MDIO data out (read: the pin), bit 1 output enable, bit 2 MDC. The register is read
+    /// back after each write so that it has landed before the delay starts.
+    fn set_pins(&self, data: bool, oe: bool, clk: bool) {
+        self.pin.set((data, oe, clk));
         self.regs.wr(MDIO_MANUAL_IF, u32::from(data) | u32::from(oe) << 1 | u32::from(clk) << 2);
+        let _ = self.regs.rd(MDIO_MANUAL_IF);
     }
-
-    /// Master drives one bit: set up with MDC low, then raise MDC (the PHY samples on the rising edge).
-    fn send_bit(&self, v: bool) {
-        self.pins(v, true, false);
-        self.pins(v, true, true);
+    fn mdo(&self, v: bool) {
+        let (_, oe, clk) = self.pin.get();
+        self.set_pins(v, oe, clk);
     }
-
-    /// Master samples one bit: output released, MDC low then high, sample after the rising edge.
-    fn get_bit(&self) -> bool {
-        self.pins(false, false, false);
-        self.pins(false, false, true);
+    fn oe(&self, v: bool) {
+        let (d, _, clk) = self.pin.get();
+        self.set_pins(d, v, clk);
+    }
+    fn mdclk(&self, v: bool) {
+        let (d, oe, _) = self.pin.get();
+        self.set_pins(d, oe, v);
+    }
+    fn mdi(&self) -> bool {
         self.regs.rd(MDIO_MANUAL_IF) & 1 != 0
     }
 
-    fn send_bits(&self, v: u32, n: u32) {
+    /// At least this long per half MDC cycle (TI's driver uses 500 kHz: 1 us per half cycle at 1 MHz).
+    fn delay(&self) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_nanos(HALF_CYCLE_NS) {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn toggle(&self) {
+        self.mdclk(false);
+        self.delay();
+        self.mdclk(true);
+        self.delay();
+    }
+
+    /// MSB first, `n` bits: set MDO, then one MDC cycle per bit.
+    fn field(&self, v: u32, n: u32) {
         for i in (0..n).rev() {
-            self.send_bit((v >> i) & 1 != 0);
+            self.mdo((v >> i) & 1 != 0);
+            self.toggle();
         }
     }
 
     pub fn read(&self, reg: u32) -> Result<u32, String> {
-        self.send_bits(0xffff_ffff, 32); // preamble
-        self.send_bits(0b01, 2); // start
-        self.send_bits(0b10, 2); // read
-        self.send_bits(self.phy, 5);
-        self.send_bits(reg, 5);
-        // Turnaround: the PHY takes over the line and drives 0 in the second bit.
-        self.get_bit();
-        let ta = self.get_bit();
+        self.mdclk(false);
+        self.oe(true);
+        self.field(0xffff_ffff, 32); // preamble
+        self.field(0b0110, 4); // start 01, read 10
+        self.field(self.phy, 5);
+        self.field(reg, 5);
+        self.oe(false); // turnaround
+        self.toggle();
+        let ack = self.mdi();
+        self.toggle();
         let mut v = 0u32;
-        for _ in 0..16 {
-            v = (v << 1) | u32::from(self.get_bit());
+        if !ack {
+            for _ in 0..16 {
+                v = (v << 1) | u32::from(self.mdi());
+                self.toggle();
+            }
+        } else {
+            for _ in 0..16 {
+                self.toggle();
+            }
         }
-        self.get_bit(); // idle clock, line released
-        self.pins(true, false, false);
-        if ta {
-            return Err(format!("PHY {} register {reg:#x}: no response (the line stayed high)", self.phy));
+        for _ in 0..3 {
+            self.mdclk(false);
+        }
+        self.toggle();
+        if ack {
+            return Err(format!("PHY {} register {reg:#x}: no ACK (the line stayed high)", self.phy));
         }
         Ok(v)
     }
 
     pub fn write(&self, reg: u32, val: u32) -> Result<(), String> {
-        self.send_bits(0xffff_ffff, 32); // preamble
-        self.send_bits(0b01, 2); // start
-        self.send_bits(0b01, 2); // write
-        self.send_bits(self.phy, 5);
-        self.send_bits(reg, 5);
-        self.send_bits(0b10, 2); // turnaround
-        self.send_bits(val & 0xffff, 16);
-        self.pins(true, false, false);
+        self.mdclk(false);
+        self.oe(true);
+        self.field(0xffff_ffff, 32); // preamble
+        self.field(0b0101, 4); // start 01, write 01
+        self.field(self.phy, 5);
+        self.field(reg, 5);
+        self.mdo(true); // turnaround 10
+        self.toggle();
+        self.mdo(false);
+        self.toggle();
+        self.field(val & 0xffff, 16);
+        self.oe(false);
+        for _ in 0..3 {
+            self.mdclk(false);
+        }
+        self.toggle();
         Ok(())
     }
 

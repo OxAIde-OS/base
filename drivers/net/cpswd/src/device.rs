@@ -247,9 +247,15 @@ impl Cpsw {
         rg.wr(macsl(1) + MACSL_CTL, 0);
         log::info!("cpswd: CPSW configured (ALE bypass, port 1 MAC-only)");
 
-        let mii = Mii { regs: &self.regs, phy: self.phy };
+        let mii = Mii { regs: &self.regs, phy: self.phy, pin: Default::default() };
         mii.enable()?;
         log::info!("cpswd: MDIO alive mask {:#x}", self.regs.rd(MDIO_ALIVE));
+        // Manual mode as TI opens it; if the PHY does not answer, retry once with CONTROL.ENABLE set (the other
+        // behaviour seen in TI's sources).
+        if mii.read(MII_PHYID2).is_err() {
+            log::warn!("cpswd: PHY {} did not ACK in manual mode; retrying with MDIO CONTROL.ENABLE set", self.phy);
+            mii.enable_state_machine();
+        }
         let (id1, id2) = mii.init(phy.rx_delay, phy.tx_delay, phy.fifo_depth)?;
         log::info!("cpswd: PHY {} id {id1:#06x}:{id2:#06x}, DP83867 RGMII delays set, autonegotiation started", self.phy);
         Ok(())
@@ -352,7 +358,7 @@ impl Cpsw {
     }
 
     pub fn update_link(&mut self) -> bool {
-        let mii = Mii { regs: &self.regs, phy: self.phy };
+        let mii = Mii { regs: &self.regs, phy: self.phy, pin: Default::default() };
         let now = match mii.link() {
             Ok(l) => l,
             Err(e) => {

@@ -58,6 +58,7 @@ pub const MDIO_ALIVE: u64 = MDIO + 0x08;
 pub const MDIO_USERACCESS0: u64 = MDIO + 0x80;
 pub const MDIO_MANUAL_IF: u64 = MDIO + 0x30;
 pub const MDIO_POLL: u64 = MDIO + 0x34;
+pub const MDIO_POLL_EN: u64 = MDIO + 0x38;
 /// POLL_REG: MANUALMODE (bit 31) and STATECHANGEMODE (bit 30). Manual mode is the errata i2329 workaround.
 pub const MDIO_POLL_MANUAL: u32 = 1 << 31;
 pub const MDIO_POLL_STATECHANGE: u32 = 1 << 30;
