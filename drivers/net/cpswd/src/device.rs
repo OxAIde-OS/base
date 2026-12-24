@@ -119,6 +119,13 @@ impl Cpsw {
         log::info!("cpswd: power up (NAVSS, ringacc, UDMAP, CPSW2G)");
         tisci::power_up()?;
 
+        // The very first access to the CPSW2G block, after power-on: ONE read of its version register, printed
+        // before and after (an EL0 SError here means the block needs the kernel call: CPSWD_MMIO=kernel).
+        eprintln!("cpswd: first access: {} read of the CPSW2G ID/version register {CPSW_BASE:#x}", if regs.is_direct() { "EL0" } else { "kernel-mediated" });
+        let ver = regs.rd(CPSW_BASE);
+        eprintln!("cpswd: CPSW2G ID/version register = {ver:#x}");
+        log::info!("cpswd: CPSW2G ID/version register = {ver:#x} ({})", if regs.is_direct() { "EL0 read" } else { "kernel read" });
+
         // RGMII on port 1, then the MAC address from the efuse.
         regs.wr(GMII_SEL_PORT1, GMII_SEL_RGMII);
         let sel = regs.rd(GMII_SEL_PORT1);

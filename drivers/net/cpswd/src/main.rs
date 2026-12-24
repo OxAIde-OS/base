@@ -2,7 +2,8 @@
 //! `ti,j721e-cpsw-nuss`, the MCU node at 0x46000000 only); serves `network.cpsw` for netstack.
 //!
 //! Needs tiscid (power, Resource Manager, PSI-L pairing) and a kernel with `sys:navss_mmio`: the NAVSS ring and
-//! channel run-time pages reject EL0 accesses, so every device register access is done by the kernel in batches.
+//! channel run-time pages reject EL0 accesses, so those go through the kernel in batches; the CPSW2G registers are
+//! mapped and accessed directly (CPSWD_MMIO=kernel sends them through the kernel call too).
 //! Polled (a 2 ms tick); interrupts through the MCU NAVSS INTA/INTR come later.
 
 use std::io::{Read, Write};
@@ -27,21 +28,82 @@ const STATS_INTERVAL: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(2);
 const LINK_WAIT: Duration = Duration::from_secs(8);
 
-/// Register access through the kernel's batched call.
-pub struct Regs(Navss);
+/// Register access. The NAVSS ring/channel run-time pages (and nothing else) always go through the kernel's
+/// batched call: the interconnect rejects EL0 accesses to them. The CPSW2G window and the two control-module
+/// registers are ordinary peripheral MMIO, mapped here as device memory and accessed directly from EL0;
+/// `CPSWD_MMIO=kernel` or the file /etc/cpswd-mmio-kernel sends those through the kernel call as well (fallback, needs the kernel whitelist for them).
+pub struct Regs {
+    nav: Navss,
+    direct: Option<Direct>,
+}
+
+struct Direct {
+    cpsw: *mut u8,
+    efuse: *mut u8,
+    gmii: *mut u8,
+}
 
 impl Regs {
-    fn open() -> std::io::Result<Regs> {
-        Navss::open().map(Regs)
+    fn open() -> Result<Regs, String> {
+        let nav = Navss::open().map_err(|e| format!("open /scheme/sys/navss_mmio (needs root and a kernel with it): {e}"))?;
+        // hwd starts the daemon without a settable environment: a file /etc/cpswd-mmio-kernel does the same.
+        let kernel_mode = std::env::var("CPSWD_MMIO").as_deref() == Ok("kernel") || std::path::Path::new("/etc/cpswd-mmio-kernel").exists();
+        let direct = if kernel_mode {
+            log::info!("cpswd: CPSWD_MMIO=kernel (or /etc/cpswd-mmio-kernel): all device registers through the kernel call");
+            None
+        } else {
+            let map = |phys: u64, len: usize| -> Result<*mut u8, String> {
+                unsafe { common::physmap(phys as usize, len, common::Prot::RW, common::MemoryType::DeviceMemory) }
+                    .map(|p| p as *mut u8)
+                    .map_err(|e| format!("physmap {phys:#x}: {e}"))
+            };
+            Some(Direct {
+                cpsw: map(regs::CPSW_BASE, 0x20_0000)?,
+                efuse: map(regs::MAC_EFUSE & !0xfff, 0x1000)?,
+                gmii: map(regs::GMII_SEL_PORT1 & !0xfff, 0x1000)?,
+            })
+        };
+        Ok(Regs { nav, direct })
     }
+
+    /// The EL0 pointer for an address in one of the directly mapped blocks.
+    fn ptr(&self, addr: u64) -> Option<*mut u32> {
+        let d = self.direct.as_ref()?;
+        let p = if (regs::CPSW_BASE..regs::CPSW_BASE + 0x20_0000).contains(&addr) {
+            unsafe { d.cpsw.add((addr - regs::CPSW_BASE) as usize) }
+        } else if addr & !0xfff == regs::MAC_EFUSE & !0xfff {
+            unsafe { d.efuse.add((addr & 0xfff) as usize) }
+        } else if addr & !0xfff == regs::GMII_SEL_PORT1 & !0xfff {
+            unsafe { d.gmii.add((addr & 0xfff) as usize) }
+        } else {
+            return None;
+        };
+        Some(p as *mut u32)
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.direct.is_some()
+    }
+
     pub fn rd(&self, addr: u64) -> u32 {
-        self.0.read(addr).unwrap_or_else(|e| panic!("cpswd: register read {addr:#x}: {e}"))
+        if let Some(p) = self.ptr(addr) {
+            let v = unsafe { std::ptr::read_volatile(p) };
+            unsafe { std::arch::asm!("dsb sy", "isb") };
+            return v;
+        }
+        self.nav.read(addr).unwrap_or_else(|e| panic!("cpswd: register read {addr:#x}: {e}"))
     }
     pub fn wr(&self, addr: u64, v: u32) {
-        self.0.write(addr, v).unwrap_or_else(|e| panic!("cpswd: register write {addr:#x}: {e}"))
+        if let Some(p) = self.ptr(addr) {
+            unsafe { std::ptr::write_volatile(p, v) };
+            unsafe { std::arch::asm!("dsb sy", "isb") };
+            return;
+        }
+        self.nav.write(addr, v).unwrap_or_else(|e| panic!("cpswd: register write {addr:#x}: {e}"))
     }
+    /// NAVSS ring/channel pages only (kernel call).
     pub fn batch(&self, ops: &mut [Op]) {
-        self.0.batch(ops).unwrap_or_else(|e| panic!("cpswd: register batch: {e}"))
+        self.nav.batch(ops).unwrap_or_else(|e| panic!("cpswd: register batch: {e}"))
     }
 }
 
@@ -94,7 +156,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     log::info!("cpswd: {}: PHY address {} rx-delay {} tx-delay {} fifo-depth {}", device.path, phy.addr, phy.rx_delay, phy.tx_delay, phy.fifo_depth);
 
     let setup = || -> Result<Cpsw, String> {
-        let regs = Regs::open().map_err(|e| format!("open /scheme/sys/navss_mmio (needs root and a kernel with it): {e}"))?;
+        let regs = Regs::open()?;
         let caps = udmap_caps()?;
         Cpsw::new(regs, &phy, caps)
     };
