@@ -863,7 +863,13 @@ void *
 lkpi_host_physmap(unsigned long long phys, unsigned long long size, int type)
 {
 	static const char *const path[] = {
+#ifdef __aarch64__
+		/* @uc is Normal-NC on aarch64 and raises fatal bus errors on Tegra MMIO blocks;
+		 * uncached device registers need Device-nGnRnE (@dev). */
+		[LKPI_HOST_MEM_UC] = "/scheme/memory/physical@dev",
+#else
 		[LKPI_HOST_MEM_UC] = "/scheme/memory/physical@uc",
+#endif
 		[LKPI_HOST_MEM_WC] = "/scheme/memory/physical@wc",
 		[LKPI_HOST_MEM_WB] = "/scheme/memory/physical@wb",
 	};
