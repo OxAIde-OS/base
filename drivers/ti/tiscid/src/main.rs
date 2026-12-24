@@ -10,6 +10,9 @@
 //! | `dev/<id>`         | `programmed=<0 auto-off/1 retention/2 on> hw=<0 off/1 on/2 trans>` | `on`, `off`, `retention`           |
 //! | `host`             | `host=<TI-SCI host id of this client>`            | -                                                   |
 //! | `rm/<dev>/<subtype>` | `start=<first> num=<count>` (Resource Manager range of the device's subtype assigned to this host; read-only) | - |
+//! | `ring/<idx>`       | write-only (root): `cfg addr=<hex> count=<n> mode=<0 ring> size=<enc>` or `free`  (RM_RING_CFG, nav 0xeb) | |
+//! | `tchan/<idx>`, `rchan/<idx>`, `flow/<idx>` | write-only (root): UDMAP channel / flow config, see `command()`  (nav 0xec) | |
+//! | `psil`             | write-only (root): `pair src=<hex> dst=<hex>` / `unpair ...`  (nav 0xe8) | |
 //! | `clk/<dev>/<clk>`  | `rate=<Hz> programmed=<s> current=<s> parent=<id>` | `enable`, `disable`, `rate <Hz>`, `parent <id>`    |
 
 use dt_interface::{DtDevice, Tree};
@@ -29,6 +32,11 @@ enum Kind {
     Version,
     Host,
     Rm(u32, u32),
+    Ring(u32),
+    Tchan(u32),
+    Rchan(u32),
+    Flow(u32),
+    Psil,
     Dev(u32),
     Clk(u32, u32),
 }
@@ -52,6 +60,47 @@ fn map_err(e: ipc::Error) -> Error {
     }
 }
 
+/// J721E MCU NAVSS TI-SCI device ids: the NAVSS itself (PSI-L config proxy), the UDMAP and the ringacc.
+const NAV_NAVSS: u32 = 0xe8;
+const NAV_UDMAP: u32 = 0xec;
+const NAV_RINGACC: u32 = 0xeb;
+
+/// The words of `cmd` after the verb.
+fn words_after(cmd: &str) -> impl Iterator<Item = &str> {
+    cmd.split_whitespace().skip(1)
+}
+
+/// `key=value` words (values decimal or 0x hex).
+struct KeyVals(Vec<(String, u64)>);
+
+impl KeyVals {
+    fn parse<'a>(words: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let mut v = Vec::new();
+        for w in words {
+            let (k, val) = w.split_once('=').ok_or(Error::new(EINVAL))?;
+            let n = match val.strip_prefix("0x") {
+                Some(h) => u64::from_str_radix(h, 16).ok(),
+                None => val.parse().ok(),
+            }
+            .ok_or(Error::new(EINVAL))?;
+            v.push((k.to_string(), n));
+        }
+        Ok(KeyVals(v))
+    }
+    fn has(&self, k: &str) -> bool {
+        self.0.iter().any(|(n, _)| n == k)
+    }
+    fn get(&self, k: &str) -> Result<u64> {
+        self.0.iter().find(|(n, _)| n == k).map(|(_, v)| *v).ok_or(Error::new(EINVAL))
+    }
+    fn opt(&self, k: &str, default: u64) -> u64 {
+        self.get(k).unwrap_or(default)
+    }
+    fn nav(&self, default: u32) -> u32 {
+        self.opt("nav", default as u64) as u32
+    }
+}
+
 fn parse_id(s: &str) -> Option<u32> {
     match s.strip_prefix("0x") {
         Some(h) => u32::from_str_radix(h, 16).ok(),
@@ -67,6 +116,7 @@ impl SciScheme {
                 let (maj, min, rev, desc) = s.version().map_err(map_err)?;
                 Ok(format!("abi={maj}.{min} rev={rev:#x} {desc}\n"))
             }
+            Kind::Ring(_) | Kind::Tchan(_) | Kind::Rchan(_) | Kind::Flow(_) | Kind::Psil => Ok("write-only\n".to_string()),
             Kind::Host => Ok(format!("host={}\n", s.host())),
             Kind::Rm(dev, sub) => {
                 let (start, num) = s.resource_range(dev, sub).map_err(map_err)?;
@@ -93,6 +143,11 @@ impl SciScheme {
         log::info!("tiscid: {:?} {cmd}", match kind {
             Kind::Version => "version".to_string(),
             Kind::Host => "host".to_string(),
+            Kind::Ring(i) => format!("ring {i}"),
+            Kind::Tchan(i) => format!("tchan {i}"),
+            Kind::Rchan(i) => format!("rchan {i}"),
+            Kind::Flow(i) => format!("flow {i}"),
+            Kind::Psil => "psil".to_string(),
             Kind::Rm(d, s) => format!("rm {d}/{s}"),
             Kind::Dev(d) => format!("dev {d}"),
             Kind::Clk(d, c) => format!("clk {d}/{c}"),
@@ -110,6 +165,42 @@ impl SciScheme {
             (Kind::Clk(d, c), "parent") => {
                 let p = arg.and_then(parse_id).ok_or(Error::new(EINVAL))?;
                 s.set_clock_parent(d, c, p)
+            }
+            (Kind::Ring(i), "free") => s.ring_cfg(NAV_RINGACC, i, 0, 0, 0, 0),
+            (Kind::Ring(i), "cfg") => {
+                let kv = KeyVals::parse(words_after(cmd))?;
+                s.ring_cfg(
+                    kv.nav(NAV_RINGACC),
+                    i,
+                    kv.get("addr")?,
+                    kv.get("count")? as u32,
+                    kv.opt("mode", 0) as u8,
+                    kv.opt("size", 1) as u8,
+                )
+            }
+            (Kind::Tchan(i), "cfg") => {
+                let kv = KeyVals::parse(words_after(cmd))?;
+                s.udmap_tx_cfg(kv.nav(NAV_UDMAP), i, kv.opt("type", 2) as u8, kv.get("fetch")? as u16, kv.get("cq")? as u16)
+            }
+            (Kind::Rchan(i), "cfg") => {
+                let kv = KeyVals::parse(words_after(cmd))?;
+                let flow = if kv.has("flow") { Some(kv.get("flow")? as u16) } else { None };
+                s.udmap_rx_cfg(kv.nav(NAV_UDMAP), i, kv.opt("type", 2) as u8, kv.get("fetch")? as u16, kv.get("cq")? as u16, flow)
+            }
+            (Kind::Flow(i), "cfg") => {
+                let kv = KeyVals::parse(words_after(cmd))?;
+                s.udmap_flow_cfg(
+                    kv.nav(NAV_UDMAP),
+                    i,
+                    kv.opt("einfo", 1) != 0,
+                    kv.opt("psinfo", 1) != 0,
+                    kv.get("dest")? as u16,
+                    kv.get("fdq")? as u16,
+                )
+            }
+            (Kind::Psil, "pair" | "unpair") => {
+                let kv = KeyVals::parse(words_after(cmd))?;
+                s.psil(kv.nav(NAV_NAVSS), kv.get("src")? as u32, kv.get("dst")? as u32, verb == "pair")
             }
             _ => return Err(Error::new(EINVAL)),
         };
@@ -130,6 +221,11 @@ impl SchemeSync for SciScheme {
         let kind = match parts.as_slice() {
             ["version"] => Kind::Version,
             ["host"] => Kind::Host,
+            ["psil"] => Kind::Psil,
+            ["ring", i] => Kind::Ring(parse_id(i).ok_or(Error::new(ENOENT))?),
+            ["tchan", i] => Kind::Tchan(parse_id(i).ok_or(Error::new(ENOENT))?),
+            ["rchan", i] => Kind::Rchan(parse_id(i).ok_or(Error::new(ENOENT))?),
+            ["flow", i] => Kind::Flow(parse_id(i).ok_or(Error::new(ENOENT))?),
             ["rm", dev, sub] => Kind::Rm(
                 parse_id(dev).ok_or(Error::new(ENOENT))?,
                 parse_id(sub).ok_or(Error::new(ENOENT))?,

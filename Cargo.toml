@@ -95,6 +95,7 @@ members = [
 
     "drivers/usb/dwc2d",
     "drivers/ti/tiscid",
+    "drivers/ti/udma-test",
     "drivers/usb/xhcid",
     "drivers/watchdog/imxwdt",
     "drivers/watchdog/rtiwdt",

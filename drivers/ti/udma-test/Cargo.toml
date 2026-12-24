@@ -1,0 +1,12 @@
+[package]
+name = "udma-test"
+description = "AI-64 MCU NAVSS UDMAP/ringacc bring-up test: sets up one tchan, rchan, flow and rings, pairs with the CPSW2G PSI-L threads, enables and tears down"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+common = { path = "../../common" }
+
+[lints]
+workspace = true

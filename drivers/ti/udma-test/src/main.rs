@@ -1,0 +1,254 @@
+//! `udma-test`: run by hand on the AI-64, as root, after tiscid is up. Step 2 of the CPSW2G work:
+//! configures one UDMAP TX channel, one RX channel with its flow and four rings (all through the
+//! Resource Manager calls of tiscid), pairs the channels with the MCU CPSW2G PSI-L threads, enables
+//! them, looks at the real-time registers, then tears everything down again. No packets are sent.
+//!
+//! usage: `udma-test [tchan rchan flow]` (defaults 2 2 48: the A72 host's ranges on this board; the
+//! completion rings are GP rings 96 and 97). Prints `UDMA-TEST RESULT: PASS` or `FAIL`.
+//!
+//! Register facts: J721E TRM (UDMAP and ring accelerator chapters); the channel enable/teardown
+//! order and the ring doorbell/occupancy registers were cross-checked against U-Boot's `k3-udma.c`
+//! and `k3-navss-ringacc.c` (GPL, facts only).
+//! - UDMAP gcfg 0x285c0000: CAP2 @0x28 (tchan count bits 8:0, echan 17:9, rchan 26:18), CAP3 @0x2c (rflows 13:0)
+//! - tchanrt 0x2aa00000 / rchanrt 0x2a800000, one 0x1000 page per channel: CTL @0x0 (EN b31, TDOWN b30,
+//!   ERROR b0), PEER_RT_EN @0x220 (ENABLE b31, TEARDOWN b30)
+//! - ringacc rt 0x2b800000, one 0x1000 page per ring: DB @0x10, OCC @0x18
+//! - PSI-L thread ids on the MCU UDMAP: tchan n = 0x6000 + n (source), rchan n = (0x6000 + n) | 0x8000
+//!   (destination); MCU CPSW2G: source thread 0x7000, destination thread 0xf000 (= 0x7000 | 0x8000)
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::ptr;
+use std::thread::sleep;
+use std::time::Duration;
+
+use common::dma::Dma;
+
+const GCFG: u64 = 0x285c_0000;
+const TCHANRT: u64 = 0x2aa0_0000;
+const RCHANRT: u64 = 0x2a80_0000;
+const RINGRT: u64 = 0x2b80_0000;
+
+const UDMA_PSIL_BASE: u32 = 0x6000;
+const CPSW_SRC: u32 = 0x7000;
+const CPSW_DST: u32 = 0xf000;
+
+const RT_CTL: usize = 0x0;
+const RT_PEER_EN: usize = 0x220;
+const CTL_EN: u32 = 1 << 31;
+const CTL_TDOWN: u32 = 1 << 30;
+const PEER_ENABLE: u32 = 1 << 31;
+const PEER_TDOWN: u32 = 1 << 30;
+const RING_OCC: usize = 0x18;
+
+const RING_COUNT: u32 = 16;
+const RING_BYTES: u64 = 0x100; // 16 elements of 8 bytes, spaced 256 bytes apart in one DMA page
+/// Host packet descriptor with EPIB and 16 bytes of PS data, 64-byte aligned: 128 bytes = 32 words.
+const FETCH_WORDS: u32 = 32;
+
+fn map(addr: u64, size: u64) -> Result<*mut u8, String> {
+    let base = addr & !0xfff;
+    let len = (addr + size).next_multiple_of(0x1000) - base;
+    let p = unsafe { common::physmap(base as usize, len as usize, common::Prot::RW, common::MemoryType::DeviceMemory) }
+        .map_err(|e| format!("physmap {addr:#x}: {e}"))?;
+    Ok(unsafe { (p as *mut u8).add((addr - base) as usize) })
+}
+
+fn rd(p: *mut u8, off: usize) -> u32 {
+    unsafe { ptr::read_volatile(p.add(off) as *const u32) }
+}
+fn wr(p: *mut u8, off: usize, v: u32) {
+    unsafe { ptr::write_volatile(p.add(off) as *mut u32, v) }
+}
+
+fn put(path: &str, cmd: &str) -> Result<(), String> {
+    let mut f = OpenOptions::new().write(true).open(path).map_err(|e| format!("open {path}: {e}"))?;
+    f.write_all(cmd.as_bytes()).map_err(|e| format!("{path} <- {cmd}: {e}"))
+}
+
+macro_rules! say {
+    ($($a:tt)*) => {{ println!($($a)*); }};
+}
+
+#[derive(Default)]
+struct Done {
+    rings: [bool; 4],
+    tchan_cfg: bool,
+    rchan_cfg: bool,
+    flow: bool,
+    pair_tx: bool,
+    pair_rx: bool,
+    tx_en: bool,
+    rx_en: bool,
+}
+
+struct Ctx {
+    tchan: u32,
+    rchan: u32,
+    flow: u32,
+    rings: [u32; 4], // tx submit, tx completion, rx free (fdq), rx completion
+    ring_phys: [u64; 4],
+    tx_src: u32,
+    rx_dst: u32,
+}
+
+fn wait_clear(p: *mut u8, off: usize, mask: u32) -> bool {
+    for _ in 0..200 {
+        if rd(p, off) & mask == 0 {
+            return true;
+        }
+        sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+fn setup(c: &Ctx, done: &mut Done, trt: *mut u8, rrt: *mut u8, ring_rt: &[*mut u8; 4]) -> Result<(), String> {
+    for i in 0..4 {
+        put(
+            &format!("/scheme/tisci/ring/{}", c.rings[i]),
+            &format!("cfg addr={:#x} count={RING_COUNT} mode=0 size=1", c.ring_phys[i]),
+        )?;
+        done.rings[i] = true;
+    }
+    say!("rings configured: {:?}, occupancy {:?}", c.rings, ring_rt.map(|r| rd(r, RING_OCC)));
+    put(&format!("/scheme/tisci/tchan/{}", c.tchan), &format!("cfg type=2 fetch={FETCH_WORDS} cq={}", c.rings[1]))?;
+    done.tchan_cfg = true;
+    put(
+        &format!("/scheme/tisci/rchan/{}", c.rchan),
+        &format!("cfg type=2 fetch={FETCH_WORDS} cq={} flow={}", c.rings[3], c.flow),
+    )?;
+    done.rchan_cfg = true;
+    put(
+        &format!("/scheme/tisci/flow/{}", c.flow),
+        &format!("cfg dest={} fdq={} einfo=1 psinfo=1", c.rings[3], c.rings[2]),
+    )?;
+    done.flow = true;
+    say!("tchan {} / rchan {} / flow {} configured", c.tchan, c.rchan, c.flow);
+    put("/scheme/tisci/psil", &format!("pair src={:#x} dst={CPSW_DST:#x}", c.tx_src))?;
+    done.pair_tx = true;
+    put("/scheme/tisci/psil", &format!("pair src={CPSW_SRC:#x} dst={:#x}", c.rx_dst))?;
+    done.pair_rx = true;
+    say!("PSI-L paired: tx {:#x} -> {CPSW_DST:#x}, rx {CPSW_SRC:#x} -> {:#x}", c.tx_src, c.rx_dst);
+
+    // Clear any stale state (as U-Boot's stop_hard), then enable: RX channel first, TX peer before TX channel.
+    wr(trt, RT_CTL, 0);
+    wr(trt, RT_PEER_EN, 0);
+    wr(rrt, RT_PEER_EN, 0);
+    wr(rrt, RT_CTL, 0);
+    wr(rrt, RT_CTL, CTL_EN);
+    wr(rrt, RT_PEER_EN, PEER_ENABLE);
+    done.rx_en = true;
+    wr(trt, RT_PEER_EN, PEER_ENABLE);
+    wr(trt, RT_CTL, CTL_EN);
+    done.tx_en = true;
+    sleep(Duration::from_millis(100));
+    let (tc, tp, rc, rp) = (rd(trt, RT_CTL), rd(trt, RT_PEER_EN), rd(rrt, RT_CTL), rd(rrt, RT_PEER_EN));
+    say!("enabled: tchanrt CTL {tc:#x} PEER {tp:#x}, rchanrt CTL {rc:#x} PEER {rp:#x}");
+    if tc & CTL_EN == 0 || rc & CTL_EN == 0 {
+        return Err("a channel did not stay enabled".into());
+    }
+    if (tc | rc) & 1 != 0 {
+        return Err("a channel reports the error bit".into());
+    }
+    say!("rings after enable: occupancy {:?}", ring_rt.map(|r| rd(r, RING_OCC)));
+    Ok(())
+}
+
+fn teardown(c: &Ctx, done: &Done, trt: *mut u8, rrt: *mut u8) -> bool {
+    let mut ok = true;
+    if done.tx_en {
+        wr(trt, RT_CTL, CTL_EN | CTL_TDOWN);
+        let cleared = wait_clear(trt, RT_CTL, CTL_EN);
+        say!("tx teardown: channel stopped {cleared}, peer {:#x}", rd(trt, RT_PEER_EN));
+        ok &= cleared;
+        wr(trt, RT_CTL, 0);
+        wr(trt, RT_PEER_EN, 0);
+    }
+    if done.rx_en {
+        wr(rrt, RT_PEER_EN, PEER_ENABLE | PEER_TDOWN);
+        let cleared = wait_clear(rrt, RT_CTL, CTL_EN);
+        say!("rx teardown: channel stopped {cleared}, peer {:#x}", rd(rrt, RT_PEER_EN));
+        ok &= cleared;
+        wr(rrt, RT_PEER_EN, 0);
+        wr(rrt, RT_CTL, 0);
+    }
+    if done.pair_tx {
+        if let Err(e) = put("/scheme/tisci/psil", &format!("unpair src={:#x} dst={CPSW_DST:#x}", c.tx_src)) {
+            say!("unpair tx: {e}");
+            ok = false;
+        }
+    }
+    if done.pair_rx {
+        if let Err(e) = put("/scheme/tisci/psil", &format!("unpair src={CPSW_SRC:#x} dst={:#x}", c.rx_dst)) {
+            say!("unpair rx: {e}");
+            ok = false;
+        }
+    }
+    for i in 0..4 {
+        if done.rings[i] {
+            if let Err(e) = put(&format!("/scheme/tisci/ring/{}", c.rings[i]), "free") {
+                say!("free ring {}: {e}", c.rings[i]);
+                ok = false;
+            }
+        }
+    }
+    say!("teardown {}", if ok { "clean" } else { "NOT clean" });
+    ok
+}
+
+fn run() -> Result<bool, String> {
+    let args: Vec<u32> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
+    let (tchan, rchan, flow) = (
+        args.first().copied().unwrap_or(2),
+        args.get(1).copied().unwrap_or(2),
+        args.get(2).copied().unwrap_or(48),
+    );
+    let host = std::fs::read_to_string("/scheme/tisci/host").map_err(|e| format!("tiscid not running: {e}"))?;
+    say!("tiscid {}", host.trim());
+    let gcfg = map(GCFG, 0x100)?;
+    let (cap2, cap3) = (rd(gcfg, 0x28), rd(gcfg, 0x2c));
+    let (tcnt, ecnt, rcnt) = (cap2 & 0x1ff, (cap2 >> 9) & 0x1ff, (cap2 >> 18) & 0x1ff);
+    say!("UDMAP caps: tchan {tcnt}, echan {ecnt}, rchan {rcnt}, rflow {}", cap3 & 0x3fff);
+    if tchan >= tcnt || rchan >= rcnt {
+        return Err("channel index out of range".into());
+    }
+    // TX submit ring = the channel's own ring (tchan index); RX free descriptor ring = tchan + echan count + rchan.
+    let rings = [tchan, 96, tcnt + ecnt + rchan, 97];
+    let dma = unsafe { Dma::<[u8; 4096]>::zeroed().map_err(|e| format!("dma: {e}"))?.assume_init() };
+    let base = dma.physical() as u64;
+    let ring_phys = [base, base + RING_BYTES, base + 2 * RING_BYTES, base + 3 * RING_BYTES];
+    say!("rings {rings:?} memory {ring_phys:x?}");
+    let trt = map(TCHANRT + tchan as u64 * 0x1000, 0x1000)?;
+    let rrt = map(RCHANRT + rchan as u64 * 0x1000, 0x1000)?;
+    let mut ring_rt = [ptr::null_mut(); 4];
+    for i in 0..4 {
+        ring_rt[i] = map(RINGRT + rings[i] as u64 * 0x1000, 0x1000)?;
+    }
+    let c = Ctx {
+        tchan,
+        rchan,
+        flow,
+        rings,
+        ring_phys,
+        tx_src: UDMA_PSIL_BASE + tchan,
+        rx_dst: (UDMA_PSIL_BASE + rchan) | 0x8000,
+    };
+    say!("before: tchanrt CTL {:#x} PEER {:#x}, rchanrt CTL {:#x} PEER {:#x}", rd(trt, RT_CTL), rd(trt, RT_PEER_EN), rd(rrt, RT_CTL), rd(rrt, RT_PEER_EN));
+    let mut done = Done::default();
+    let r = setup(&c, &mut done, trt, rrt, &ring_rt);
+    if let Err(e) = &r {
+        say!("setup failed: {e}");
+    }
+    let clean = teardown(&c, &done, trt, rrt);
+    drop(dma);
+    Ok(r.is_ok() && clean)
+}
+
+fn main() {
+    common::init();
+    match run() {
+        Ok(true) => say!("UDMA-TEST RESULT: PASS"),
+        Ok(false) => say!("UDMA-TEST RESULT: FAIL"),
+        Err(e) => say!("UDMA-TEST RESULT: FAIL ({e})"),
+    }
+}

@@ -18,6 +18,12 @@ pub const MSG_GET_CLOCK_PARENT: u16 = 0x0103;
 pub const MSG_SET_CLOCK_FREQ: u16 = 0x010c;
 pub const MSG_GET_CLOCK_FREQ: u16 = 0x010e;
 pub const MSG_GET_RESOURCE_RANGE: u16 = 0x1500;
+pub const MSG_RM_RING_CFG: u16 = 0x1110;
+pub const MSG_RM_PSIL_PAIR: u16 = 0x1280;
+pub const MSG_RM_PSIL_UNPAIR: u16 = 0x1281;
+pub const MSG_RM_UDMAP_TX_CH_CFG: u16 = 0x1205;
+pub const MSG_RM_UDMAP_RX_CH_CFG: u16 = 0x1215;
+pub const MSG_RM_UDMAP_FLOW_CFG: u16 = 0x1230;
 pub const MSG_SET_DEVICE_STATE: u16 = 0x0200;
 pub const MSG_GET_DEVICE_STATE: u16 = 0x0201;
 
@@ -261,5 +267,92 @@ impl Sci {
         b[3] = 0xff;
         let r = self.transfer(MSG_GET_RESOURCE_RANGE, 0, &b)?;
         Ok(((r[2] & 0xffff) as u16, (r[2] >> 16) as u16))
+    }
+
+    /// RM_RING_CFG: ring base address, element count, mode and encoded element size
+    /// (`log2(bytes) - 2`). All five valid bits are set (bit 0 addr_lo .. bit 4 size), as TI's
+    /// ring free (all zero) does. Body offsets after the 8-byte header: valid u32 @0, nav_id u16 @4,
+    /// index u16 @6, addr_lo u32 @8, addr_hi u32 @12, count u32 @16, mode u8 @20, size u8 @21, order_id u8 @22.
+    pub fn ring_cfg(&mut self, nav: u32, index: u32, addr: u64, count: u32, mode: u8, size: u8) -> Result<(), Error> {
+        let mut b = [0u8; 23];
+        b[0..4].copy_from_slice(&0x1fu32.to_le_bytes());
+        b[4..6].copy_from_slice(&(nav as u16).to_le_bytes());
+        b[6..8].copy_from_slice(&(index as u16).to_le_bytes());
+        b[8..12].copy_from_slice(&(addr as u32).to_le_bytes());
+        b[12..16].copy_from_slice(&((addr >> 32) as u32).to_le_bytes());
+        b[16..20].copy_from_slice(&count.to_le_bytes());
+        b[20] = mode;
+        b[21] = size;
+        self.transfer(MSG_RM_RING_CFG, 0, &b).map(|_| ())
+    }
+
+    /// RM_PSIL_PAIR / RM_PSIL_UNPAIR: body nav_id u32 @0, src_thread u32 @4, dst_thread u32 @8.
+    pub fn psil(&mut self, nav: u32, src: u32, dst: u32, pair: bool) -> Result<(), Error> {
+        let mut b = [0u8; 12];
+        b[0..4].copy_from_slice(&nav.to_le_bytes());
+        b[4..8].copy_from_slice(&src.to_le_bytes());
+        b[8..12].copy_from_slice(&dst.to_le_bytes());
+        self.transfer(if pair { MSG_RM_PSIL_PAIR } else { MSG_RM_PSIL_UNPAIR }, 0, &b).map(|_| ())
+    }
+
+    /// RM_UDMAP_TX_CH_CFG with the channel type (bit 2), fetch size in words (bit 3) and completion
+    /// queue (bit 4) valid. Body: valid u32 @0, nav u16 @4, index u16 @6, chan_type u8 @12,
+    /// fetch_size u16 @14, txcq_qnum u16 @17 (the other fields stay zero/invalid).
+    pub fn udmap_tx_cfg(&mut self, nav: u32, index: u32, chan_type: u8, fetch_words: u16, cq: u16) -> Result<(), Error> {
+        let mut b = [0u8; 28];
+        b[0..4].copy_from_slice(&((1u32 << 2) | (1 << 3) | (1 << 4)).to_le_bytes());
+        b[4..6].copy_from_slice(&(nav as u16).to_le_bytes());
+        b[6..8].copy_from_slice(&(index as u16).to_le_bytes());
+        b[12] = chan_type;
+        b[14..16].copy_from_slice(&fetch_words.to_le_bytes());
+        b[17..19].copy_from_slice(&cq.to_le_bytes());
+        self.transfer(MSG_RM_UDMAP_TX_CH_CFG, 0, &b).map(|_| ())
+    }
+
+    /// RM_UDMAP_RX_CH_CFG with fetch size (bit 3), completion queue (bit 4), channel type (bit 2) and,
+    /// if `flow` is given, flowid_start/flowid_cnt = 1 (bits 9, 10) valid. Body: valid @0, nav u16 @4,
+    /// index u16 @6, rx_fetch_size u16 @8, rxcq_qnum u16 @10, flowid_start u16 @16, flowid_cnt u16 @18,
+    /// rx_chan_type u8 @22.
+    pub fn udmap_rx_cfg(&mut self, nav: u32, index: u32, chan_type: u8, fetch_words: u16, cq: u16, flow: Option<u16>) -> Result<(), Error> {
+        let mut b = [0u8; 25];
+        let mut valid = (1u32 << 2) | (1 << 3) | (1 << 4);
+        if let Some(f) = flow {
+            valid |= (1 << 9) | (1 << 10);
+            b[16..18].copy_from_slice(&f.to_le_bytes());
+            b[18..20].copy_from_slice(&1u16.to_le_bytes());
+        }
+        b[0..4].copy_from_slice(&valid.to_le_bytes());
+        b[4..6].copy_from_slice(&(nav as u16).to_le_bytes());
+        b[6..8].copy_from_slice(&(index as u16).to_le_bytes());
+        b[8..10].copy_from_slice(&fetch_words.to_le_bytes());
+        b[10..12].copy_from_slice(&cq.to_le_bytes());
+        b[22] = chan_type;
+        self.transfer(MSG_RM_UDMAP_RX_CH_CFG, 0, &b).map(|_| ())
+    }
+
+    /// RM_UDMAP_FLOW_CFG: host descriptors (type 0), destination (completion) queue and the four free
+    /// descriptor queues all set to `fdq`, tag selectors as TI uses for packet mode (src hi 2, src lo 4,
+    /// dest hi 5, dest lo 4). Valid bits 0-3, 5, 10-18. Body: valid @0, nav u16 @4, flow u16 @6,
+    /// einfo @8, psinfo @9, err @10, desc_type @11, sop_offset u16 @12, dest_qnum u16 @14,
+    /// src_tag_hi_sel @20, src_tag_lo_sel @21, dest_tag_hi_sel @22, dest_tag_lo_sel @23,
+    /// fdq0 @24, fdq1 @26, fdq2 @28, fdq3 @30 (u16 each), ps_location @32.
+    pub fn udmap_flow_cfg(&mut self, nav: u32, flow: u32, einfo: bool, psinfo: bool, dest: u16, fdq: u16) -> Result<(), Error> {
+        let mut b = [0u8; 33];
+        // bits 0-3 (einfo, psinfo, error handling, desc type), 5 (dest qnum), 10-18 (tag selectors, fdq0-3, ps location)
+        let valid: u32 = 0xf | (1 << 5) | (0x1ff << 10);
+        b[0..4].copy_from_slice(&valid.to_le_bytes());
+        b[4..6].copy_from_slice(&(nav as u16).to_le_bytes());
+        b[6..8].copy_from_slice(&(flow as u16).to_le_bytes());
+        b[8] = einfo as u8;
+        b[9] = psinfo as u8;
+        b[14..16].copy_from_slice(&dest.to_le_bytes());
+        b[20] = 2;
+        b[21] = 4;
+        b[22] = 5;
+        b[23] = 4;
+        for i in 0..4 {
+            b[24 + 2 * i..26 + 2 * i].copy_from_slice(&fdq.to_le_bytes());
+        }
+        self.transfer(MSG_RM_UDMAP_FLOW_CFG, 0, &b).map(|_| ())
     }
 }
