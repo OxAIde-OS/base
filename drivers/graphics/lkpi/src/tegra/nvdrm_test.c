@@ -53,6 +53,18 @@ __cyg_profile_func_exit(void *fn, void *site)
 		printf("F: < %p\n", fn);
 }
 
+/* Clean+invalidate CPU cache lines: the CPU mappings are cached and it is not known that the GPU snoops them. */
+static void nv_cflush(volatile void *p, unsigned long len) __attribute__((no_instrument_function));
+static void
+nv_cflush(volatile void *p, unsigned long len)
+{
+	unsigned long a = (unsigned long)p & ~63UL, e = (unsigned long)p + len;
+
+	for (; a < e; a += 64)
+		__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 static int nvdrm_do_compute, nvdrm_exit_only, nvdrm_imad, nvdrm_hang, nvdrm_hold, nvdrm_badva;
 extern struct drm_file *drm_file_alloc(struct drm_minor *minor);
 
@@ -220,6 +232,9 @@ nvdrm_compute(struct drm_device *dev, struct drm_file *f, struct nouveau_channel
 	p[k++] = (u32)((va_cmp + 0x100) >> 8);
 	p[k++] = PUSH_HDR(1, 0x02bc, 1);		/* SEND_SIGNALING_PCAS_B: invalidate + schedule */
 	p[k++] = 3;
+	nv_cflush(cmp, 0x1000);
+	nv_cflush(push, 0x1000);
+	nv_cflush(buf, 0x1000);
 	pu.va = va_push + 0x200;
 	pu.va_len = k * 4;
 	pu.flags = 0;
@@ -237,6 +252,7 @@ nvdrm_compute(struct drm_device *dev, struct drm_file *f, struct nouveau_channel
 			msleep(1000);
 	}
 	for (k = 0; k < 3000; k++) {
+		nv_cflush(out, 64);
 		if (out[0] != 0)
 			break;
 		usleep_range(1000, 2000);
@@ -250,6 +266,7 @@ nvdrm_compute(struct drm_device *dev, struct drm_file *f, struct nouveau_channel
 void nouveau_platform_device_destroy(struct drm_device *dev, struct nvkm_device **pdevice);
 void nouveau_tegra_close_file(struct drm_file *file);
 int lkpi_tegra_gpu_power_cycle(void);
+extern int nouveau_tegra_register_node;
 static struct drm_file *nvdrm_file;
 
 static int
@@ -389,6 +406,8 @@ nvdrm_ioctls(struct drm_device *dev)
 	p[k++] = 256;
 	p[k++] = PUSH_HDR(4, 0x300, 1);
 	p[k++] = 2 | (1 << 2) | (1 << 7) | (1 << 8);
+	nv_cflush(push, 0x1000);
+	nv_cflush(buf, 0x1000);
 	pu.va = va_push;
 	pu.va_len = k * 4;
 	pu.flags = 0;
@@ -401,10 +420,12 @@ nvdrm_ioctls(struct drm_device *dev)
 	if (ret)
 		return 1;
 	for (k = 0; k < 2000; k++) {
+		nv_cflush(buf, 0x1000);
 		if (buf[0x100 / 4 + 63] == 0xc0ffee00)
 			break;
 		usleep_range(1000, 2000);
 	}
+	nv_cflush(buf, 0x1000);
 	bad = 0;
 	for (k = 0; k < 64; k++)
 		if (buf[k] != 0xc0ffee00 || buf[0x100 / 4 + k] != 0xc0ffee00)
@@ -458,7 +479,9 @@ main(int argc, char **argv)
 		nouveau_noaccel = 1;
 	if (!(argc > 2 && strstr(argv[2], "nopg") != NULL))
 		printf("nvdrm: power cycle = %d\n", lkpi_tegra_gpu_power_cycle());
-	printf("nvdrm: nouveau_platform_device_create\n");
+	if (argc > 2 && strstr(argv[2], "register") != NULL)
+		nouveau_tegra_register_node = 1;
+	printf("nvdrm: nouveau_platform_device_create (register_node %d)\n", nouveau_tegra_register_node);
 	dev = nouveau_platform_device_create(func, pdev, &device);
 	if (IS_ERR(dev)) {
 		printf("nvdrm: nouveau_platform_device_create = %ld\n", PTR_ERR(dev));
