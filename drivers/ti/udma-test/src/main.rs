@@ -49,23 +49,36 @@ const RING_BYTES: u64 = 0x100; // 16 elements of 8 bytes, spaced 256 bytes apart
 /// Host packet descriptor with EPIB and 16 bytes of PS data, 64-byte aligned: 128 bytes = 32 words.
 const FETCH_WORDS: u32 = 32;
 
-fn map(addr: u64, size: u64) -> Result<*mut u8, String> {
+/// A mapped register page: the physical address is printed before every access, so that after a bus error
+/// the last line on the console names the faulting address.
+#[derive(Clone, Copy)]
+struct Mmio {
+    phys: u64,
+    p: *mut u8,
+}
+
+fn map(addr: u64, size: u64) -> Result<Mmio, String> {
     let base = addr & !0xfff;
     let len = (addr + size).next_multiple_of(0x1000) - base;
     let p = unsafe { common::physmap(base as usize, len as usize, common::Prot::RW, common::MemoryType::DeviceMemory) }
         .map_err(|e| format!("physmap {addr:#x}: {e}"))?;
-    Ok(unsafe { (p as *mut u8).add((addr - base) as usize) })
+    Ok(Mmio { phys: addr, p: unsafe { (p as *mut u8).add((addr - base) as usize) } })
 }
 
-/// Register access followed by a barrier, so that a bus error is taken at (or very near) the faulting access.
-fn rd(p: *mut u8, off: usize) -> u32 {
-    let v = unsafe { ptr::read_volatile(p.add(off) as *const u32) };
+/// Register read with the address announced first, followed by a barrier (a bus error is then taken here).
+fn rd(m: Mmio, off: usize) -> u32 {
+    say!("  mmio read  {:#x}", m.phys + off as u64);
+    rd_quiet(m, off)
+}
+fn rd_quiet(m: Mmio, off: usize) -> u32 {
+    let v = unsafe { ptr::read_volatile(m.p.add(off) as *const u32) };
     unsafe { std::arch::asm!("dsb sy", "isb") };
     v
 }
-fn wr(p: *mut u8, off: usize, v: u32) {
+fn wr(m: Mmio, off: usize, v: u32) {
+    say!("  mmio write {:#x} <- {v:#x}", m.phys + off as u64);
     unsafe {
-        ptr::write_volatile(p.add(off) as *mut u32, v);
+        ptr::write_volatile(m.p.add(off) as *mut u32, v);
         std::arch::asm!("dsb sy", "isb");
     }
 }
@@ -134,9 +147,9 @@ struct Ctx {
     rx_dst: u32,
 }
 
-fn wait_clear(p: *mut u8, off: usize, mask: u32) -> bool {
+fn wait_clear(p: Mmio, off: usize, mask: u32) -> bool {
     for _ in 0..200 {
-        if rd(p, off) & mask == 0 {
+        if rd_quiet(p, off) & mask == 0 {
             return true;
         }
         sleep(Duration::from_millis(1));
@@ -144,7 +157,7 @@ fn wait_clear(p: *mut u8, off: usize, mask: u32) -> bool {
     false
 }
 
-fn setup(c: &Ctx, done: &mut Done, trt: *mut u8, rrt: *mut u8, ring_rt: &[*mut u8; 4]) -> Result<(), String> {
+fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) -> Result<(), String> {
     for i in 0..4 {
         put(
             &format!("/scheme/tisci/ring/{}", c.rings[i]),
@@ -153,10 +166,6 @@ fn setup(c: &Ctx, done: &mut Done, trt: *mut u8, rrt: *mut u8, ring_rt: &[*mut u
         done.rings[i] = true;
     }
     say!("rings configured through TI-SCI (all ACKed): {:?}", c.rings);
-    for (i, r) in ring_rt.iter().enumerate() {
-        say!("step: reading ring {} occupancy", c.rings[i]);
-        say!("ring {} occupancy {}", c.rings[i], rd(*r, RING_OCC));
-    }
     put(&format!("/scheme/tisci/tchan/{}", c.tchan), &format!("cfg type=2 fetch={FETCH_WORDS} cq={}", c.rings[1]))?;
     done.tchan_cfg = true;
     put(
@@ -176,6 +185,14 @@ fn setup(c: &Ctx, done: &mut Done, trt: *mut u8, rrt: *mut u8, ring_rt: &[*mut u
     done.pair_rx = true;
     say!("PSI-L paired: tx {:#x} -> {CPSW_DST:#x}, rx {CPSW_SRC:#x} -> {:#x}", c.tx_src, c.rx_dst);
 
+    // All TI-SCI configuration is done and ACKed; only now are the RT pages of exactly these rings and
+    // channels touched (the Resource Manager opens their firewalls when it configures them).
+    say!("step: all TI-SCI configuration ACKed; reading the RT pages of the configured rings and channels");
+    for (i, r) in ring_rt.iter().enumerate() {
+        say!("ring {} occupancy {}", c.rings[i], rd(*r, RING_OCC));
+    }
+    say!("tchanrt CTL {:#x} PEER {:#x}", rd(trt, RT_CTL), rd(trt, RT_PEER_EN));
+    say!("rchanrt CTL {:#x} PEER {:#x}", rd(rrt, RT_CTL), rd(rrt, RT_PEER_EN));
     say!("step: enabling the channels");
     // Clear any stale state (as U-Boot's stop_hard), then enable: RX channel first, TX peer before TX channel.
     wr(trt, RT_CTL, 0);
@@ -189,7 +206,7 @@ fn setup(c: &Ctx, done: &mut Done, trt: *mut u8, rrt: *mut u8, ring_rt: &[*mut u
     wr(trt, RT_CTL, CTL_EN);
     done.tx_en = true;
     sleep(Duration::from_millis(100));
-    let (tc, tp, rc, rp) = (rd(trt, RT_CTL), rd(trt, RT_PEER_EN), rd(rrt, RT_CTL), rd(rrt, RT_PEER_EN));
+    let (tc, tp, rc, rp) = (rd_quiet(trt, RT_CTL), rd_quiet(trt, RT_PEER_EN), rd_quiet(rrt, RT_CTL), rd_quiet(rrt, RT_PEER_EN));
     say!("enabled: tchanrt CTL {tc:#x} PEER {tp:#x}, rchanrt CTL {rc:#x} PEER {rp:#x}");
     if tc & CTL_EN == 0 || rc & CTL_EN == 0 {
         return Err("a channel did not stay enabled".into());
@@ -203,13 +220,13 @@ fn setup(c: &Ctx, done: &mut Done, trt: *mut u8, rrt: *mut u8, ring_rt: &[*mut u
     Ok(())
 }
 
-fn teardown(c: &Ctx, done: &Done, trt: *mut u8, rrt: *mut u8) -> bool {
+fn teardown(c: &Ctx, done: &Done, trt: Mmio, rrt: Mmio) -> bool {
     let mut ok = true;
     say!("step: teardown");
     if done.tx_en {
         wr(trt, RT_CTL, CTL_EN | CTL_TDOWN);
         let cleared = wait_clear(trt, RT_CTL, CTL_EN);
-        say!("tx teardown: channel stopped {cleared}, peer {:#x}", rd(trt, RT_PEER_EN));
+        say!("tx teardown: channel stopped {cleared}, peer {:#x}", rd_quiet(trt, RT_PEER_EN));
         ok &= cleared;
         wr(trt, RT_CTL, 0);
         wr(trt, RT_PEER_EN, 0);
@@ -217,7 +234,7 @@ fn teardown(c: &Ctx, done: &Done, trt: *mut u8, rrt: *mut u8) -> bool {
     if done.rx_en {
         wr(rrt, RT_PEER_EN, PEER_ENABLE | PEER_TDOWN);
         let cleared = wait_clear(rrt, RT_CTL, CTL_EN);
-        say!("rx teardown: channel stopped {cleared}, peer {:#x}", rd(rrt, RT_PEER_EN));
+        say!("rx teardown: channel stopped {cleared}, peer {:#x}", rd_quiet(rrt, RT_PEER_EN));
         ok &= cleared;
         wr(rrt, RT_PEER_EN, 0);
         wr(rrt, RT_CTL, 0);
@@ -270,13 +287,19 @@ fn run() -> Result<bool, String> {
     }
     // TX submit ring = the channel's own ring (tchan index); RX free descriptor ring = tchan + echan count + rchan.
     let rings = [tchan, 96, tcnt + ecnt + rchan, 97];
+    say!("rings {rings:?}");
+    if !args_full() {
+        say!("probe done (only the UDMAP gcfg registers were read; the channel and ring RT pages are not touched);");
+        say!("run `udma-test full` for the set-up");
+        return Ok(true);
+    }
     let dma = unsafe { Dma::<[u8; 4096]>::zeroed().map_err(|e| format!("dma: {e}"))?.assume_init() };
     let base = dma.physical() as u64;
     let ring_phys = [base, base + RING_BYTES, base + 2 * RING_BYTES, base + 3 * RING_BYTES];
     say!("rings {rings:?} memory {ring_phys:x?}");
     let trt = map(TCHANRT + tchan as u64 * 0x1000, 0x1000)?;
     let rrt = map(RCHANRT + rchan as u64 * 0x1000, 0x1000)?;
-    let mut ring_rt = [ptr::null_mut(); 4];
+    let mut ring_rt = [trt; 4];
     for i in 0..4 {
         ring_rt[i] = map(RINGRT + rings[i] as u64 * 0x1000, 0x1000)?;
     }
@@ -289,16 +312,6 @@ fn run() -> Result<bool, String> {
         tx_src: UDMA_PSIL_BASE + tchan,
         rx_dst: (UDMA_PSIL_BASE + rchan) | 0x8000,
     };
-    say!("step: reading the channel RT registers");
-    say!("before: tchanrt CTL {:#x} PEER {:#x}, rchanrt CTL {:#x} PEER {:#x}", rd(trt, RT_CTL), rd(trt, RT_PEER_EN), rd(rrt, RT_CTL), rd(rrt, RT_PEER_EN));
-    if !args_full() {
-        for (i, r) in ring_rt.iter().enumerate() {
-            say!("step: reading ring {} occupancy (probe)", c.rings[i]);
-            say!("ring {} occupancy {}", c.rings[i], rd(*r, RING_OCC));
-        }
-        say!("probe done; run `udma-test full` for the set-up");
-        return Ok(true);
-    }
     let mut done = Done::default();
     let r = setup(&c, &mut done, trt, rrt, &ring_rt);
     if let Err(e) = &r {
