@@ -61,7 +61,8 @@ pub fn layout(nr: u8, size: usize) -> Option<&'static Layout> {
 
 /// Ioctls that need no per-client file.
 pub fn is_device_query(nr: u8) -> bool {
-    nr == 0x40 || nr == 0x53
+    // VERSION and GET_CAP (generic), GETPARAM and GET_ZCULL_INFO (nouveau)
+    matches!(nr, 0x00 | 0x0c | 0x40 | 0x53)
 }
 
 /// Fields that must be 0 (none for nouveau).

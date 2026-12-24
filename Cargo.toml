@@ -52,6 +52,7 @@ members = [
     "drivers/graphics/console-draw",
     "drivers/graphics/drawbench",
     "drivers/graphics/drm-render",
+    "drivers/graphics/nouveaud",
     "drivers/graphics/fbbootlogd",
     "drivers/graphics/driver-graphics",
     "drivers/graphics/fbcond",

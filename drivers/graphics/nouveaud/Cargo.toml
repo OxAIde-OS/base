@@ -1,0 +1,16 @@
+[package]
+name = "nouveaud"
+description = "NVIDIA Tegra (GV11B) GPU driver: Linux nouveau through LinuxKPI (drivers/graphics/lkpi); serves the render node gpu.nouveau/renderD128"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+log.workspace = true
+redox_syscall.workspace = true
+libc.workspace = true
+common = { path = "../../common" }
+drm-render = { path = "../drm-render" }
+
+[lints]
+workspace = true
