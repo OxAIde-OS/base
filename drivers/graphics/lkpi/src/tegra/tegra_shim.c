@@ -17,6 +17,7 @@
 #include <linux/ioport.h>
 #include <linux/platform_device.h>
 #include <linux/kthread.h>
+#include <sys/pctrie.h>
 #include <linux/clk.h>
 #include <linux/reset.h>
 #include <linux/regulator/consumer.h>
@@ -428,6 +429,35 @@ static const struct nvkm_device_tegra_func gv11b_platform_data = {
 	.require_vdd = false,
 };
 
+/*
+ * LinuxKPI creates dev->dma_priv for PCI devices only (linux_pci.c, private struct), and lkpi_dma_map_phys()
+ * dereferences it: dma_map_page() on a platform device (TTM's pool does this) faults. This mirrors
+ * struct linux_dma_priv (must match vendor/.../linux_pci.c) and builds the default tags, as
+ * linux_pdev_dma_init() does for a pci_dev. The GPU is not behind an SMMU (CLIENTPD=1): 40-bit DMA, identity.
+ */
+struct tegra_dma_priv {
+	uint64_t	dma_mask;
+	bus_dma_tag_t	dmat;
+	uint64_t	dma_coherent_mask;
+	bus_dma_tag_t	dmat_coherent;
+	struct mtx	lock;
+	struct pctrie	ptree;
+};
+int linux_dma_tag_init(struct device *dev, u64 dma_mask);
+int linux_dma_tag_init_coherent(struct device *dev, u64 dma_mask);
+
+static void
+tegra_dma_priv_init(struct device *dev)
+{
+	struct tegra_dma_priv *priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+
+	mtx_init(&priv->lock, "lkpi-priv-dma", NULL, MTX_DEF);
+	pctrie_init(&priv->ptree);
+	dev->dma_priv = priv;
+	linux_dma_tag_init(dev, DMA_BIT_MASK(40));
+	linux_dma_tag_init_coherent(dev, DMA_BIT_MASK(40));
+}
+
 struct platform_device *
 lkpi_tegra_gpu_platform_device(const struct nvkm_device_tegra_func **func)
 {
@@ -435,11 +465,14 @@ lkpi_tegra_gpu_platform_device(const struct nvkm_device_tegra_func **func)
 
 	t->pdev.name = "gpu@17000000";
 	t->pdev.id = 0;
+	dev_set_name(&t->pdev.dev, "gpu@17000000");	/* drm_dev_init() duplicates dev_name(parent) */
 	t->res[0] = (struct resource){ .start = 0x17000000, .end = 0x17ffffff, .name = "bar0", .flags = IORESOURCE_MEM };
 	t->res[1] = (struct resource){ .start = 0x18000000, .end = 0x18ffffff, .name = "bar1", .flags = IORESOURCE_MEM };
 	/* nvkm/lkpi log and firmware paths dereference dev->bsddev */
 	if (root_bus != NULL)
 		t->pdev.dev.bsddev = device_add_child(root_bus, "nvgpu", 0);
+	if (t->pdev.dev.bsddev != NULL)
+		tegra_dma_priv_init(&t->pdev.dev);
 	*func = &gv11b_platform_data;
 	return &t->pdev;
 }

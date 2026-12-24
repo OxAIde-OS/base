@@ -38,6 +38,23 @@ of_device_get_match_data(const struct device *dev)
 	return NULL;
 }
 
+/* TTM API of newer kernels used by nouveau master's bo/gem code, mapped onto the 6.14-level TTM in drm-kmod. */
+#ifndef ttm_bo_fini
+#define ttm_bo_fini(bo) ttm_bo_put(bo)
+#endif
+#ifndef ttm_bo_setup_export
+#define ttm_bo_setup_export(bo, ctx) 0
+#endif
+
+/* Newer kernel APIs used by nouveau master's channel/abi16/exec/gem code (drm-kmod core is at the 6.14 level). */
+#ifndef __member_size
+#define __member_size(p) __builtin_object_size(p, 1)
+#endif
+/* 6.14 drm_sched_entity_fini() flushes and then kills the queue itself; master calls _kill() first. */
+#define drm_sched_entity_kill(entity) do { (void)(entity); } while (0)
+#define DRM_GPU_SCHED_STAT_RESET DRM_GPU_SCHED_STAT_NOMINAL
+#define vma_get_page_prot(vma) vm_get_page_prot((vma)->vm_flags)
+
 #ifndef WQ_MAX_ACTIVE
 #define WQ_MAX_ACTIVE 2048
 #endif

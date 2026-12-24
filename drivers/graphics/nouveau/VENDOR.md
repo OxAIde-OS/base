@@ -24,11 +24,16 @@ Upstream files are unmodified. Local changes (the `nvidia,gv11b` platform entry,
 
 `./fetch-drm.sh` builds `src-drm/` (the part of nouveau between nvkm and the DRM uapi that Mesa NVK needs
 for a headless GV11B render node; plan in `handoff/task54-nouveau-uapi-plan-1224.md`). Two pins, "drift
-option (a)": `nouveau_*.c/h` and the fence files come from **Linux v6.14** (`38fec10eb60d`), the level of
-the drm-kmod core we compile against; `nvif/*.c`, `nouveau_nvif.c`, `gv100_fence.c` and the uapi header
-`include/uapi/drm/nouveau_drm.h` come from the **nvkm master pin** (`8e6c3adc3a61`) so they match the vendored
-nvkm and `include/nvif`. `DRM_COMMIT=8e6c3adc3a617e5bc13163945af4cbece30ee0f3 ./fetch-drm.sh` builds the
-all-master set (option (b)); it does not compile against the 6.14 core (`ttm_bo_fini` and more).
+option (a)", measured: most `nouveau_*.c/h` and the fence files come from **Linux v6.14** (`38fec10eb60d`), the level
+of the drm-kmod core we compile against (TTM, drm_sched, drm_gpuvm). The files that talk to the nvif/nvkm channel
+interface come from the **nvkm master pin** (`8e6c3adc3a61`) together with `nvif/*.c` and the uapi header
+`include/uapi/drm/nouveau_drm.h`: `nouveau_nvif.c`, `gv100_fence.c`, `nouveau_chan.[ch]`, `nouveau_dma.[ch]`,
+`nouveau_abi16.[ch]`, `nouveau_gem.[ch]`, `nouveau_exec.[ch]`, `nouveau_bo.[ch]`, `nouveau_drv.h`. Reason: the 6.14
+channel code fails against master nvkm (channel creation returned -22 on GV11B). The small API differences of the
+master files against the 6.14 core are shimmed in `lkpi/include/redox/nouveau_compat.h` (`ttm_bo_fini`,
+`ttm_bo_setup_export`, `drm_sched_entity_kill`, `DRM_GPU_SCHED_STAT_RESET`, `vma_get_page_prot`, `__member_size`).
+`DRM_COMMIT=8e6c3adc3a617e5bc13163945af4cbece30ee0f3 ./fetch-drm.sh` builds the all-master set (option (b)); it needs
+a drm-kmod core bump (`ttm_device_init`/`drm_sched_init_args`/`drm_gpuvm_map_req`/`dma_fence_init` changed).
 `LICENSES-drm.tsv` lists the licences (0 GPL-only; `nouveau_ttm.c` `GPL-2.0 OR MIT`; 2 no-notice headers,
 see `PROVENANCE.md`). Not vendored: display/KMS, HMM (`nouveau_svm`, `nouveau_dmem` sources), bios, acpi,
 vga, hwmon, led, backlight, debugfs. `lkpi/check-nouveau-drm.sh` compiles it (41 files OK, 2 skipped: the

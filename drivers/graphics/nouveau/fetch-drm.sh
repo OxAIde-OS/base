@@ -32,7 +32,7 @@ DRM_FILES="nouveau_drm.c nouveau_drv.h nouveau_ioctl.h nouveau_reg.h nouveau_abi
  nouveau_dmem.h nouveau_encoder.h nouveau_hwmon.h nouveau_led.h nouveau_vga.h nv50_display.h"
 # Taken from NVKM_COMMIT even when DRM_COMMIT is older: they call the nvif <-> nvkm interface, which changed
 # between v6.14 and master (nvif_driver.suspend() got a "runtime" argument).
-MASTER_FILES="nouveau_nvif.c gv100_fence.c"
+MASTER_FILES="nouveau_nvif.c gv100_fence.c nouveau_chan.c nouveau_chan.h nouveau_dma.c nouveau_dma.h nouveau_abi16.c nouveau_abi16.h nouveau_gem.c nouveau_gem.h nouveau_exec.c nouveau_exec.h nouveau_bo.c nouveau_bo.h nouveau_drv.h"
 DISP_HEADERS="dispnv04/disp.h"   # pulled in by nouveau_encoder.h
 NVIF_FILES="client device driver event fifo mem mmu object timer user userc361 vmm chan chan506f chan906f chanc36f"
 
