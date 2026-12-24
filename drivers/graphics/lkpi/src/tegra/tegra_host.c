@@ -64,10 +64,10 @@ tegra_host_irq_wait(int fd, unsigned long long *count)
 	return read(fd, count, sizeof(*count)) == (ssize_t)sizeof(*count) ? 0 : -1;
 }
 
-void
+long
 tegra_host_irq_ack(int fd, unsigned long long count)
 {
-	(void)!write(fd, &count, sizeof(count));
+	return (long)write(fd, &count, sizeof(count));
 }
 
 /*

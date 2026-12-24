@@ -298,3 +298,25 @@ nvkm_chan_test(struct nvkm_device *device)
 	    *(volatile u32 *)sem2.cpu == 0x600d1deb ? "seen" : "not seen", *semp == 0x600d1dea ? "seen" : "not seen");
 	return *(volatile u32 *)sem2.cpu == 0x600d1deb ? 0 : -ETIMEDOUT;
 }
+
+/* Raise a real GPU interrupt (PTIMER alarm) with the polling thread off and see whether SPI 70 delivers it. */
+extern int lkpi_tegra_irq_poll;
+int
+nvkm_irq_test(struct nvkm_device *device)
+{
+	u32 t0, i;
+
+	lkpi_tegra_irq_poll = 0;
+	printf("chan-test: irq test: PMC pending %#x, 0x180 %#x 0x184 %#x, timer INTR %#x EN %#x\n", nvkm_rd32(device, 0x100),
+	    nvkm_rd32(device, 0x180), nvkm_rd32(device, 0x184), nvkm_rd32(device, 0x9100), nvkm_rd32(device, 0x9140));
+	for (i = 0; i < 3; i++) {
+		t0 = nvkm_rd32(device, 0x9400);
+		nvkm_wr32(device, 0x9420, t0 + 5000000);	/* 5 ms from now */
+		nvkm_wr32(device, 0x9140, 1);
+		usleep_range(50000, 60000);
+		printf("chan-test: irq test %u: PMC pending %#x timer INTR %#x EN %#x\n", i, nvkm_rd32(device, 0x100),
+		    nvkm_rd32(device, 0x9100), nvkm_rd32(device, 0x9140));
+	}
+	lkpi_tegra_irq_poll = 1;
+	return 0;
+}

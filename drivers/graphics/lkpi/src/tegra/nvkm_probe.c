@@ -81,6 +81,14 @@ main(int argc, char **argv)
 				printf("nvkm-probe: %-18s [%#08x] = %#x\n", r[i].n, r[i].a, nvkm_rd32(device, r[i].a));
 		}
 	}
+	if (ret == 0 && argc > 2 && strcmp(argv[2], "irq") == 0) {
+		extern int nvkm_irq_test(struct nvkm_device *);
+
+		ret = nvkm_device_init_for_test(device);
+		if (ret == 0)
+			ret = nvkm_irq_test(device);
+		printf("nvkm-probe: irq test = %d\n", ret);
+	}
 	if (ret == 0 && argc > 2 && strcmp(argv[2], "chan") == 0) {
 		extern int nvkm_chan_test(struct nvkm_device *);
 

@@ -313,7 +313,7 @@ platform_get_irq_byname(struct platform_device *pdev, const char *name)
 /* ---- interrupts: one thread per request, reading /scheme/irq/phandle-<gic>/0,<spi>,4 ---- */
 int tegra_host_irq_open(unsigned int spi);
 int tegra_host_irq_wait(int fd, unsigned long long *count);
-void tegra_host_irq_ack(int fd, unsigned long long count);
+long tegra_host_irq_ack(int fd, unsigned long long count);
 
 struct tegra_irq {
 	int fd;
@@ -339,12 +339,19 @@ tegra_irq_thread(void *data)
 		if (ti->count <= 8)
 			printf("tegra_shim: irq SPI %u fired (%llu), count %u\n", ti->irq, n, ti->count);
 		ti->handler((int)ti->irq, ti->arg);
-		tegra_host_irq_ack(ti->fd, n);
+		{
+			long w = tegra_host_irq_ack(ti->fd, n);
+
+			if (ti->count <= 12 || w != 8)
+				printf("tegra_shim: irq SPI %u read count %llu, wrote %llu, write returned %ld\n", ti->irq, n, n, w);
+		}
 	}
 	return 0;
 }
 
 /* Diagnostic: also run the handler by polling (the handler reads the interrupt status itself). */
+int lkpi_tegra_irq_poll = 1;
+
 static int
 tegra_irq_poll_thread(void *data)
 {
@@ -352,7 +359,8 @@ tegra_irq_poll_thread(void *data)
 
 	while (!ti->stop) {
 		usleep_range(1000, 2000);
-		ti->handler((int)ti->irq, ti->arg);
+		if (lkpi_tegra_irq_poll)
+			ti->handler((int)ti->irq, ti->arg);
 	}
 	return 0;
 }
