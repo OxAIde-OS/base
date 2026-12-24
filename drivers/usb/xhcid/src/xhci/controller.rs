@@ -156,6 +156,16 @@ impl<const N: usize> Xhci<N> {
                         Error::new(EIO)
                     })?;
                 }
+                // Only USBSTS may be touched until Controller Not Ready clears
+                // (on the Cadence controller other registers can hang the bus).
+                let timeout = Timeout::from_secs(1);
+                while op.usb_sts.readf(USB_STS_CNR) {
+                    timeout.run().map_err(|()| {
+                        log::error!("timeout on USB_STS_CNR after HCRST");
+                        Error::new(EIO)
+                    })?;
+                }
+                log::info!("xhcid: xHC reset done, USBSTS {:#x}", op.usb_sts.read());
             }
 
             debug!("Reading max slots.");
@@ -278,7 +288,7 @@ impl<const N: usize> Xhci<N> {
 
         // Set device context address array pointer
         let dcbaap = self.dev_ctx.dcbaap();
-        debug!("Writing DCBAAP: {:X}", dcbaap);
+        log::info!("xhcid: Writing DCBAAP: {:X}", dcbaap);
         self.op.get_mut().unwrap().dcbaap_low.write(dcbaap as u32);
         self.op
             .get_mut()
@@ -289,7 +299,7 @@ impl<const N: usize> Xhci<N> {
         // Set command ring control register
         let crcr = self.cmd.get_mut().unwrap().register();
         assert_eq!(crcr & 0xFFFF_FFFF_FFFF_FFC1, crcr, "unaligned CRCR");
-        debug!("Writing CRCR: {:X}", crcr);
+        log::info!("xhcid: Writing CRCR: {:X}", crcr);
         self.op.get_mut().unwrap().crcr_low.write(crcr as u32);
         self.op
             .get_mut()
@@ -310,12 +320,12 @@ impl<const N: usize> Xhci<N> {
             int.erstsz.write(erstz);
 
             let erdp = self.primary_event_ring.get_mut().unwrap().erdp();
-            debug!("Writing ERDP: {:X}", erdp);
+            log::info!("xhcid: Writing ERDP: {:X}", erdp);
             int.erdp_low.write(erdp as u32 | (1 << 3));
             int.erdp_high.write((erdp as u64 >> 32) as u32);
 
             let erstba = self.primary_event_ring.get_mut().unwrap().erstba();
-            debug!("Writing ERSTBA: {:X}", erstba);
+            log::info!("xhcid: Writing ERSTBA: {:X}", erstba);
             int.erstba_low.write(erstba as u32);
             int.erstba_high.write((erstba as u64 >> 32) as u32);
 

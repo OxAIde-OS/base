@@ -286,6 +286,28 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
         let cmd = unsafe { std::ptr::read_volatile((address + usbsts_off) as *const u32) };
         log::info!("xhcid: cdns xhci cap {caplen:#010x} USBCMD {cmd:#010x} USBSTS {sts:#010x}");
     }
+    let stage = if is_cdns { xhci_stage() } else { 4 };
+    log::info!("xhcid: bring-up stage {stage}");
+    if stage == 1 {
+        log::info!("xhcid: stage 1: stopping after the register dump");
+        std::process::exit(0);
+    }
+    if stage == 2 {
+        let op = (address + (unsafe { std::ptr::read_volatile(address as *const u32) } & 0xff) as usize) as *mut u32;
+        unsafe {
+            let sts = |o: *mut u32| std::ptr::read_volatile(o.add(1));
+            log::info!("xhcid: stage 2: USBCMD {:#x} USBSTS {:#x}", std::ptr::read_volatile(op), sts(op));
+            std::ptr::write_volatile(op, std::ptr::read_volatile(op) & !1); // RS = 0
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::ptr::write_volatile(op, 1 << 1); // HCRST
+            let start = std::time::Instant::now();
+            // during the reset read nothing but USBCMD/USBSTS
+            while std::ptr::read_volatile(op) & (1 << 1) != 0 && start.elapsed().as_secs() < 2 {}
+            while sts(op) & (1 << 11) != 0 && start.elapsed().as_secs() < 3 {}
+            log::info!("xhcid: stage 2: after HCRST USBCMD {:#x} USBSTS {:#x}", std::ptr::read_volatile(op), sts(op));
+        }
+        std::process::exit(0);
+    }
     let is_fsl_dwc3 = device
         .compatible
         .iter()
@@ -294,7 +316,7 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
         unsafe { dwc3::init_host(address, is_fsl_dwc3) };
     }
     // DWC3 lists host/peripheral/otg/wakeup interrupts; the first is the host's.
-    let (irq_file, interrupt_method) = if std::path::Path::new("/etc/xhcid-polling").exists() {
+    let (irq_file, interrupt_method) = if std::path::Path::new("/etc/xhcid-polling").exists() || stage == 3 {
         (None, InterruptMethod::Polling)
     } else {
         match device.open_irq(0) {
@@ -426,4 +448,18 @@ fn ti_usb_wrapper(path: &str) -> Result<(), String> {
     std::thread::sleep(std::time::Duration::from_millis(20));
     log::info!("xhcid: wrapper configured (refclk {hz} Hz code {code}): W1 {:#010x} STATIC {:#010x}", rd(4), rd(8));
     Ok(())
+}
+
+/// Bring-up bisect knob: `xhcistage=N` in /chosen/bootargs (U-Boot: `fdt set /chosen bootargs xhcistage=2`).
+/// 1: stop after the register dump; 2: stop after one HCRST + CNR wait; 3: run without interrupts
+/// (polling); 4 (default): normal.
+fn xhci_stage() -> u32 {
+    let dtb = match dt_interface::read_dtb() { Ok(d) => d, Err(_) => return 4 };
+    let Ok(tree) = dt_interface::Tree::parse(&dtb) else { return 4 };
+    let Some(chosen) = tree.find_path("/chosen") else { return 4 };
+    tree.strings(chosen, "bootargs")
+        .iter()
+        .flat_map(|a| a.split_whitespace())
+        .find_map(|w| w.strip_prefix("xhcistage=").and_then(|v| v.parse().ok()))
+        .unwrap_or(4)
 }
