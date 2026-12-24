@@ -335,6 +335,30 @@ test_vmap(void)
 	CHECK(t_vmap_bad == 0, "concurrent vmap: %d mismatches", t_vmap_bad);
 }
 
+/* Cache maintenance and barrier instructions of the architecture (DC CIVAC and DSB on aarch64). */
+static void
+test_cache(void)
+{
+	static char buf[512] __attribute__((aligned(64)));
+	uint64_t t0, t1;
+	int i;
+
+	for (i = 0; i < (int)sizeof(buf); i++)
+		buf[i] = (char)i;
+	for (i = 0; i < (int)sizeof(buf); i += 64)
+		clflush((u_long)&buf[i]);
+	mfence();
+	sfence();
+	lfence();
+	for (i = 0; i < (int)sizeof(buf); i++)
+		CHECK(buf[i] == (char)i, "byte %d changed by the cache flush", i);
+	t0 = rdtsc();
+	for (i = 0; i < 1000; i++)
+		cpu_spinwait();
+	t1 = rdtsc();
+	CHECK(t1 > t0, "timestamp counter did not advance");
+}
+
 #define RUN(t) do { if (verbose) printf("lkpi-test: %s\n", #t); t(); } while (0)
 
 static void
@@ -347,6 +371,7 @@ run_tests(void)
 	t_flag = 0;
 	RUN(test_locks);
 	RUN(test_rcu);
+	RUN(test_cache);
 	RUN(test_vmap);
 	RUN(test_dev);
 	RUN(test_drm);
