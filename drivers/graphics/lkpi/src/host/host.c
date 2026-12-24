@@ -859,20 +859,24 @@ lkpi_host_unreserve(void *va, unsigned long size)
 		holder_free(va, size);
 }
 
+#ifdef __aarch64__
+/*
+ * Physical addresses below this are device MMIO, at or above are RAM. Tegra
+ * (and most arm64 SoCs here) put DRAM at 0x80000000 and up. Overridable by the
+ * embedding program before the first map.
+ */
+unsigned long long lkpi_host_ram_base = 0x80000000ULL;
+#endif
+
 void *
 lkpi_host_physmap(unsigned long long phys, unsigned long long size, int type)
 {
 	static const char *const path[] = {
-#ifdef __aarch64__
-		/* @uc is Normal-NC on aarch64 and raises fatal bus errors on Tegra MMIO blocks;
-		 * uncached device registers need Device-nGnRnE (@dev). */
-		[LKPI_HOST_MEM_UC] = "/scheme/memory/physical@dev",
-#else
 		[LKPI_HOST_MEM_UC] = "/scheme/memory/physical@uc",
-#endif
 		[LKPI_HOST_MEM_WC] = "/scheme/memory/physical@wc",
 		[LKPI_HOST_MEM_WB] = "/scheme/memory/physical@wb",
 	};
+	const char *p;
 	unsigned long long off = phys & (HOST_PAGE - 1);
 	void *va;
 	int fd;
@@ -880,7 +884,18 @@ lkpi_host_physmap(unsigned long long phys, unsigned long long size, int type)
 	if (type < 0 || type > LKPI_HOST_MEM_WB || phys == 0)
 		return NULL;
 	size = (size + off + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
-	fd = open(path[type], O_RDWR | O_CLOEXEC);
+	p = path[type];
+#ifdef __aarch64__
+	/*
+	 * @uc is Normal-NC on aarch64 and raises fatal bus errors on Tegra MMIO
+	 * blocks: uncached MMIO needs Device-nGnRnE (@dev). RAM mapped uncached
+	 * (TTM uncached pages, coherent buffers) must stay Normal-NC: Device
+	 * memory faults on unaligned and memcpy-style access.
+	 */
+	if (type == LKPI_HOST_MEM_UC && phys < lkpi_host_ram_base)
+		p = "/scheme/memory/physical@dev";
+#endif
+	fd = open(p, O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		return NULL;
 	va = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)(phys - off));
