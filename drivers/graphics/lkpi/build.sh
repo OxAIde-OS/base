@@ -29,6 +29,11 @@ if [ ! -f out/status.txt ] || [ -n "$(find include flags.sh lists -newer out/sta
     fi
 fi
 
+# src/kern/kern_platform.c copies struct linux_dma_priv (private to linux_pci.c): fail if the vendor one moved.
+vend=$(awk '/^struct linux_dma_priv \{/{p=1;next} p&&/^\};/{exit} p' vendor/freebsd/sys/compat/linuxkpi/common/src/linux_pci.c | tr -s ' \t' ' ')
+ours=$(awk '/LKPI_DMA_PRIV_BEGIN/{getline;p=1;next} /LKPI_DMA_PRIV_END/{exit} p&&!/^\};/' src/kern/kern_platform.c | tr -s ' \t' ' ')
+[ "$vend" = "$ours" ] || { echo "kern_platform.c: lkpi_platform_dma_priv no longer matches linux_dma_priv in linux_pci.c"; exit 1; }
+
 kobjs=()
 for f in src/kern/*.c; do
     o=$B/$(basename "${f%.c}").o
