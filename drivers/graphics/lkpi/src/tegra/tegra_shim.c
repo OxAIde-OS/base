@@ -338,6 +338,9 @@ lkpi_tegra_gpu_platform_device(const struct nvkm_device_tegra_func **func)
 	t->pdev.id = 0;
 	t->res[0] = (struct resource){ .start = 0x17000000, .end = 0x17ffffff, .name = "bar0", .flags = IORESOURCE_MEM };
 	t->res[1] = (struct resource){ .start = 0x18000000, .end = 0x18ffffff, .name = "bar1", .flags = IORESOURCE_MEM };
+	/* nvkm/lkpi log and firmware paths dereference dev->bsddev */
+	if (root_bus != NULL)
+		t->pdev.dev.bsddev = device_add_child(root_bus, "nvgpu", 0);
 	*func = &gv11b_platform_data;
 	return &t->pdev;
 }
