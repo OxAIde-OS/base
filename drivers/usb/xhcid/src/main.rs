@@ -329,6 +329,22 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     };
     log::info!("XHCI {} at {:#x}", device.path, phys);
 
+    if is_cdns {
+        // IRQ bring-up: sample the controller's interrupt state every 5 s for a minute.
+        std::thread::spawn(move || {
+            let rd = |a: usize| unsafe { std::ptr::read_volatile(a as *const u32) };
+            let caplen = (rd(address) & 0xff) as usize;
+            let op = address + caplen;
+            let rt = address + rd(address + 0x18) as usize;
+            for i in 0..12 {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                log::info!(
+                    "xhcid: irq-watch {}: USBCMD {:#x} USBSTS {:#x} IMAN {:#x} IMOD {:#x} ERDP {:#x}{:08x}",
+                    i, rd(op), rd(op + 4), rd(rt + 0x20), rd(rt + 0x24), rd(rt + 0x3c), rd(rt + 0x38)
+                );
+            }
+        });
+    }
     let cap = unsafe { &mut *(address as *mut xhci::CapabilityRegs) };
     if cap.csz() {
         run::<{ xhci::CONTEXT_64 }>(daemon, name, address, irq_file, interrupt_method, None)
