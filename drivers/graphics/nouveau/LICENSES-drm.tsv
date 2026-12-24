@@ -1,4 +1,4 @@
-# path	licence as found in the file (nouveau_* from 38fec10eb60d687e30c8c6b5420d86e8149f7557; nvif/*.c and uapi header from 8e6c3adc3a617e5bc13163945af4cbece30ee0f3)
+# path	licence as found in the file (nouveau_* from 38fec10eb60d687e30c8c6b5420d86e8149f7557; nvif/*.c, the uapi header and the nvif-facing files [nouveau_nvif.c gv100_fence.c nouveau_chan.c nouveau_chan.h nouveau_dma.c nouveau_dma.h nouveau_abi16.c nouveau_abi16.h nouveau_gem.c nouveau_gem.h nouveau_exec.c nouveau_exec.h nouveau_bo.c nouveau_bo.h nouveau_drv.h] from 8e6c3adc3a617e5bc13163945af4cbece30ee0f3)
 include/uapi/drm/nouveau_drm.h	MIT (notice text)
 nouveau/dispnv04/disp.h	MIT
 nouveau/gv100_fence.c	MIT

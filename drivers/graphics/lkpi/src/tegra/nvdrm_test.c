@@ -22,6 +22,8 @@
 #include "nouveau_uvmm.h"
 #include "nouveau_exec.h"
 #include "nouveau_bo.h"
+#include "nouveau_chan.h"
+#include <linux/delay.h>
 #include <drm/nouveau_drm.h>
 
 extern int printf(const char *, ...);
@@ -46,6 +48,169 @@ __cyg_profile_func_exit(void *fn, void *site)
 {
 	if (nvdrm_fn_trace)
 		printf("F: < %p\n", fn);
+}
+
+extern struct drm_file *drm_file_alloc(struct drm_minor *minor);
+
+/* Pushbuf encoding (Volta): header = (1 << 29) | (count << 16) | (subch << 13) | (method >> 2). */
+#define PUSH_HDR(subch, mthd, n) ((1u << 29) | ((n) << 16) | ((subch) << 13) | ((mthd) >> 2))
+
+static int
+nvdrm_ioctls(struct drm_device *dev)
+{
+	struct drm_file *f;
+	struct drm_nouveau_getparam gp = { .param = NOUVEAU_GETPARAM_CHIPSET_ID };
+	struct drm_nouveau_vm_init vi = { .kernel_managed_addr = 0xff00000000ULL, .kernel_managed_size = 0x10000000ULL };
+	struct drm_nouveau_channel_alloc ca;
+	struct drm_nouveau_grobj_alloc go;
+	struct drm_nouveau_gem_new gn[2];
+	struct drm_nouveau_vm_bind vb;
+	struct drm_nouveau_vm_bind_op ops[2];
+	struct drm_nouveau_exec ex;
+	struct drm_nouveau_exec_push pu;
+	struct drm_gem_object *gobj[2];
+	volatile u32 *buf, *push;
+	const u64 va_push = 0x1000000, va_buf = 0x2000000;
+	int ret, k, bad;
+	u32 *p;
+
+	f = drm_file_alloc(dev->render);
+	if (IS_ERR_OR_NULL(f)) {
+		printf("nvdrm: drm_file_alloc = %ld\\n", (long)PTR_ERR_OR_ZERO(f));
+		return 1;
+	}
+	printf("nvdrm: drm_file ok, cli %p\\n", f->driver_priv);
+
+	ret = nouveau_abi16_ioctl_getparam(dev, &gp, f);
+	printf("nvdrm: GETPARAM chipset = %d value %#llx\\n", ret, (unsigned long long)gp.value);
+	gp.param = NOUVEAU_GETPARAM_PTIMER_TIME;
+	ret = nouveau_abi16_ioctl_getparam(dev, &gp, f);
+	printf("nvdrm: GETPARAM ptimer = %d value %#llx\\n", ret, (unsigned long long)gp.value);
+
+	ret = nouveau_uvmm_ioctl_vm_init(dev, &vi, f);
+	printf("nvdrm: VM_INIT = %d\\n", ret);
+	if (ret)
+		return 1;
+
+	memset(&ca, 0, sizeof(ca));
+	ca.pushbuf_domains = NOUVEAU_GEM_DOMAIN_GART;
+	ret = nouveau_abi16_ioctl_channel_alloc(dev, &ca, f);
+	printf("nvdrm: CHANNEL_ALLOC = %d channel %d nr_subchan %u\\n", ret, ca.channel, ca.nr_subchan);
+	if (ret)
+		return 1;
+	for (k = 0; k < (int)ca.nr_subchan && k < 8; k++)
+		printf("nvdrm:   subchan %d handle %#x class %#x\\n", k, ca.subchan[k].handle, ca.subchan[k].grclass);
+
+	{
+		struct nouveau_abi16 *a16 = nouveau_abi16_get(f);
+		struct nouveau_abi16_chan *ac;
+
+		if (a16) {
+			list_for_each_entry(ac, &a16->channels, head)
+				printf("nvdrm: chan push.addr %#llx sema.addr %#llx gpfifo cur/max %u/%u\\n",
+				    (unsigned long long)ac->chan->push.addr,
+				    (unsigned long long)ac->chan->sema.vma->addr,
+				    ac->chan->chan.gpfifo.cur, ac->chan->chan.gpfifo.max);
+			nouveau_abi16_put(a16, 0);
+		}
+	}
+	memset(&go, 0, sizeof(go));
+	go.channel = ca.channel;
+	go.handle = 0xe0;
+	go.class = 0xc3b5;	/* VOLTA_DMA_COPY_A */
+	ret = nouveau_abi16_ioctl_grobj_alloc(dev, &go, f);
+	printf("nvdrm: GROBJ_ALLOC copy = %d\\n", ret);
+
+	memset(gn, 0, sizeof(gn));
+	for (k = 0; k < 2; k++) {
+		gn[k].info.size = 0x1000;
+		gn[k].info.domain = NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT | NOUVEAU_GEM_DOMAIN_MAPPABLE;
+		gn[k].align = 0x1000;
+		ret = nouveau_gem_ioctl_new(dev, &gn[k], f);
+		printf("nvdrm: GEM_NEW %d = %d handle %u map_handle %#llx\\n", k, ret, gn[k].info.handle,
+		    (unsigned long long)gn[k].info.map_handle);
+		if (ret)
+			return 1;
+		gobj[k] = drm_gem_object_lookup(f, gn[k].info.handle);
+		if (!gobj[k]) {
+			printf("nvdrm: lookup %d failed\\n", k);
+			return 1;
+		}
+		ret = nouveau_bo_map(nouveau_gem_object(gobj[k]));
+		printf("nvdrm: bo_map %d = %d\\n", k, ret);
+	}
+	push = nvbo_kmap_obj_iovirtual(nouveau_gem_object(gobj[0]));
+	buf = nvbo_kmap_obj_iovirtual(nouveau_gem_object(gobj[1]));
+	printf("nvdrm: cpu push %p buf %p\\n", push, buf);
+	for (k = 0; k < 0x1000 / 4; k++)
+		buf[k] = 0xdeadbeef;
+
+	memset(ops, 0, sizeof(ops));
+	ops[0].op = DRM_NOUVEAU_VM_BIND_OP_MAP;
+	ops[0].handle = gn[0].info.handle;
+	ops[0].addr = va_push;
+	ops[0].range = 0x1000;
+	ops[1].op = DRM_NOUVEAU_VM_BIND_OP_MAP;
+	ops[1].handle = gn[1].info.handle;
+	ops[1].addr = va_buf;
+	ops[1].range = 0x1000;
+	memset(&vb, 0, sizeof(vb));
+	vb.op_count = 2;
+	vb.op_ptr = (u64)(uintptr_t)ops;
+	ret = nouveau_uvmm_ioctl_vm_bind(dev, &vb, f);
+	printf("nvdrm: VM_BIND = %d\\n", ret);
+	if (ret)
+		return 1;
+
+	/* Copy engine: memset 64 words at va_buf with a pattern, copy them to va_buf + 0x100. */
+	p = (u32 *)push;
+	k = 0;
+	p[k++] = PUSH_HDR(4, 0, 1);
+	p[k++] = 0xc3b5;
+	p[k++] = PUSH_HDR(4, 0x408, 2);
+	p[k++] = (u32)(va_buf >> 32);
+	p[k++] = (u32)va_buf;
+	p[k++] = PUSH_HDR(4, 0x700, 3);
+	p[k++] = 0xc0ffee00;
+	p[k++] = 0;
+	p[k++] = 4 | (3 << 16);
+	p[k++] = PUSH_HDR(4, 0x418, 2);
+	p[k++] = 64;
+	p[k++] = 1;
+	p[k++] = PUSH_HDR(4, 0x300, 1);
+	p[k++] = 2 | (1 << 2) | (1 << 7) | (1 << 8) | (1 << 10);
+	p[k++] = PUSH_HDR(4, 0x400, 4);
+	p[k++] = (u32)(va_buf >> 32);
+	p[k++] = (u32)va_buf;
+	p[k++] = (u32)((va_buf + 0x100) >> 32);
+	p[k++] = (u32)(va_buf + 0x100);
+	p[k++] = PUSH_HDR(4, 0x418, 1);
+	p[k++] = 256;
+	p[k++] = PUSH_HDR(4, 0x300, 1);
+	p[k++] = 2 | (1 << 2) | (1 << 7) | (1 << 8);
+	pu.va = va_push;
+	pu.va_len = k * 4;
+	pu.flags = 0;
+	memset(&ex, 0, sizeof(ex));
+	ex.channel = ca.channel;
+	ex.push_count = 1;
+	ex.push_ptr = (u64)(uintptr_t)&pu;
+	ret = nouveau_exec_ioctl_exec(dev, &ex, f);
+	printf("nvdrm: EXEC = %d\\n", ret);
+	if (ret)
+		return 1;
+	for (k = 0; k < 2000; k++) {
+		if (buf[0x100 / 4 + 63] == 0xc0ffee00)
+			break;
+		usleep_range(1000, 2000);
+	}
+	bad = 0;
+	for (k = 0; k < 64; k++)
+		if (buf[k] != 0xc0ffee00 || buf[0x100 / 4 + k] != 0xc0ffee00)
+			bad++;
+	printf("nvdrm: RESULT: EXEC copy-engine memset+copy %s (%d of 64 words wrong, first %#x copy %#x)\\n",
+	    bad == 0 ? "WORKS" : "FAILED", bad, buf[0], buf[0x100 / 4]);
+	return bad != 0;
 }
 
 int
@@ -116,5 +281,7 @@ main(int argc, char **argv)
 			}
 		}
 	}
+	if (argc > 2 && strstr(argv[2], "ioctl") != NULL)
+		return nvdrm_ioctls(dev);
 	return 0;
 }

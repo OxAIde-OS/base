@@ -72,5 +72,5 @@ if [ "${1:-}" = --check ]; then
     diff <(tail -n +2 LICENSES-drm.tsv) "$work/lic.tsv" && echo "LICENSES-drm.tsv is current"
     rm -rf "$OUT"
 else
-    { echo "# path	licence as found in the file (nouveau_* from $DRM_COMMIT; nvif/*.c and uapi header from $NVKM_COMMIT)"; cat "$work/lic.tsv"; } > LICENSES-drm.tsv
+    { echo "# path	licence as found in the file (nouveau_* from $DRM_COMMIT; nvif/*.c, the uapi header and the nvif-facing files [$MASTER_FILES] from $NVKM_COMMIT)"; cat "$work/lic.tsv"; } > LICENSES-drm.tsv
 fi
