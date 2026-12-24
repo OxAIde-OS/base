@@ -1,0 +1,5 @@
+# NVIDIA Tegra194 DesignWare EQOS Ethernet (Jetson Xavier NX). Rootfs pass (hwd --spawn).
+[[drivers]]
+name = "NVIDIA Tegra EQOS"
+compatible = ["nvidia,tegra194-eqos", "nvidia,tegra186-eqos"]
+command = ["eqosd"]
