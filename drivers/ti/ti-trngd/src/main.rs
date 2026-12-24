@@ -32,15 +32,17 @@
 //! (`inside-secure,safexcel-eip76`, J721E: `rng@4e10000` inside `crypto@4e00000`).
 //!
 //! The parent node's TI-SCI power domain is switched on through `tiscid`, the TRNG is
-//! configured (all free-running oscillators, conservative health thresholds) and its
+//! configured (all free-running oscillators) and its
 //! 128-bit blocks are written to `/scheme/rand`, which `randd` mixes into its CSPRNG
 //! (a write reseeds it from the old state plus the new bytes). There is no other entropy
 //! source on this platform; the log says how much was fed.
 //!
-//! Registers (32-bit, offsets from the TI TRM TRNG chapter, public text):
-//! `0x00..0x0c` OUTPUT 0-3, `0x10` STATUS (read) / INTACK (write), `0x14` INTMASK,
-//! `0x18` CONTROL, `0x20` CONFIG, `0x24` ALARMCNT, `0x28` FROENABLE, `0x2c` FRODETUNE,
-//! `0x30` ALARMMASK, `0x34` ALARMSTOP, `0x7c` REV.
+//! Registers (32-bit) and init/alarm sequence: Texas Instruments K3 EIP76D TRNG driver in OP-TEE
+//! (`core/arch/arm/plat-k3/drivers/eip76d_trng.c`, SPDX BSD-2-Clause, Copyright (C) 2022 Texas
+//! Instruments Incorporated, Andrew Davis), checked against the file itself. Offsets: `0x00..0x0c`
+//! OUTPUT 0-3, `0x10` STATUS (read) / INTACK (write), `0x14` CONTROL, `0x18` CONFIG, `0x1c`
+//! ALARMCNT, `0x20` FROENABLE, `0x24` FRODETUNE, `0x28` ALARMMASK, `0x2c` ALARMSTOP, `0x78`
+//! OPTIONS, `0x7c` EIP REV. The code below is our own implementation of that sequence.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -53,21 +55,21 @@ use dt_interface::{DtDevice, Tree};
 const OUT0: usize = 0x00;
 const STATUS: usize = 0x10;
 const INTACK: usize = 0x10;
-const CONTROL: usize = 0x18;
-const CONFIG: usize = 0x20;
-const ALARMCNT: usize = 0x24;
-const FROENABLE: usize = 0x28;
-const FRODETUNE: usize = 0x2c;
-const ALARMMASK: usize = 0x30;
-const ALARMSTOP: usize = 0x34;
+const CONTROL: usize = 0x14;
+const CONFIG: usize = 0x18;
+const ALARMCNT: usize = 0x1c;
+const FROENABLE: usize = 0x20;
+const FRODETUNE: usize = 0x24;
+const ALARMMASK: usize = 0x28;
+const ALARMSTOP: usize = 0x2c;
+const OPTIONS: usize = 0x78;
 const REV: usize = 0x7c;
 
 const STATUS_READY: u32 = 1 << 0;
 const STATUS_SHUTDOWN_OFLO: u32 = 1 << 1;
 const CONTROL_ENABLE: u32 = 1 << 10;
-const CONTROL_STARTUP_CYCLES: u32 = 0xff << 16;
-const CONFIG_REFILL: u32 = (0x21 << 16) | 0x22;
-const ALARMCNT_THRESHOLDS: u32 = (0x4 << 16) | 0xff;
+/// MIN_REFIL_CYCLES (bits 7:0) = 0x5, MAX_REFIL_CYCLES (bits 31:16) = 0x22.
+const CONFIG_REFILL: u32 = (0x22 << 16) | 0x5;
 const FRO_ALL: u32 = 0x00ff_ffff;
 
 /// Bytes fed to randd at start and then per round.
@@ -85,48 +87,57 @@ impl Trng {
         unsafe { ptr::write_volatile(self.0.add(off) as *mut u32, v) }
     }
 
+    /// The OP-TEE sequence: refill latency, FRO detune 0, all 24 FROs, enable.
     fn init(&self) {
-        self.wr(CONTROL, 0);
-        self.wr(INTACK, 0x3);
         self.wr(CONFIG, CONFIG_REFILL);
         self.wr(FRODETUNE, 0);
         self.wr(FROENABLE, FRO_ALL);
+        self.wr(CONTROL, CONTROL_ENABLE);
+    }
+
+    /// FRO shutdown alarm: clear the alarm, detune the offending FROs, re-enable all, ack.
+    fn fix_shutdown(&self) {
+        let alarm = self.rd(ALARMSTOP);
+        let tune = self.rd(FRODETUNE);
         self.wr(ALARMMASK, 0);
         self.wr(ALARMSTOP, 0);
-        self.wr(ALARMCNT, ALARMCNT_THRESHOLDS);
-        self.wr(CONTROL, CONTROL_STARTUP_CYCLES | CONTROL_ENABLE);
+        self.wr(FRODETUNE, tune ^ alarm);
+        self.wr(FROENABLE, FRO_ALL);
+        self.wr(INTACK, STATUS_SHUTDOWN_OFLO);
+        log::warn!("ti-trngd: fixed FRO shutdown (alarm {alarm:#x}, detune {tune:#x} -> {:#x})", tune ^ alarm);
     }
 
     fn dump(&self, what: &str) {
         log::info!(
-            "ti-trngd: {what}: REV={:#x} STATUS={:#x} CONTROL={:#x} CONFIG={:#x} ALARMCNT={:#x} FROENABLE={:#x} ALARMMASK={:#x} ALARMSTOP={:#x}",
+            "ti-trngd: {what}: REV={:#x} OPTIONS={:#x} STATUS={:#x} CONTROL={:#x} CONFIG={:#x} ALARMCNT={:#x} FROENABLE={:#x} FRODETUNE={:#x} ALARMMASK={:#x} ALARMSTOP={:#x}",
             self.rd(REV),
+            self.rd(OPTIONS),
             self.rd(STATUS),
             self.rd(CONTROL),
             self.rd(CONFIG),
             self.rd(ALARMCNT),
             self.rd(FROENABLE),
+            self.rd(FRODETUNE),
             self.rd(ALARMMASK),
             self.rd(ALARMSTOP)
         );
     }
 
-    /// One 128-bit block, or None on timeout. Re-initialises after a shutdown (alarm).
+    /// One 128-bit block, or None on timeout. Repairs a FRO shutdown alarm on the way.
     fn block(&self, timeout: Duration) -> Option<[u8; 16]> {
         let start = Instant::now();
         loop {
             let st = self.rd(STATUS);
-            if st & STATUS_SHUTDOWN_OFLO != 0 {
-                log::warn!("ti-trngd: FRO shutdown overflow (STATUS={st:#x}); re-initialising");
-                self.dump("before re-init");
-                self.init();
-            } else if st & STATUS_READY != 0 {
+            if st & STATUS_READY != 0 {
                 let mut out = [0u8; 16];
                 for i in 0..4 {
                     out[i * 4..i * 4 + 4].copy_from_slice(&self.rd(OUT0 + i * 4).to_le_bytes());
                 }
                 self.wr(INTACK, STATUS_READY);
                 return Some(out);
+            } else if st & STATUS_SHUTDOWN_OFLO != 0 {
+                self.dump("shutdown overflow");
+                self.fix_shutdown();
             }
             if start.elapsed() > timeout {
                 return None;
