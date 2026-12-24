@@ -221,8 +221,12 @@ impl Eqos {
         self.wr(MMC_CONTROL, MMC_CONTROL_CNTFREEZ | MMC_CONTROL_CNTPRST | MMC_CONTROL_CNTPRSTLVL);
 
         // Store-and-forward queues.
-        self.wr(MTL_TXQ0_OPERATION_MODE, MTL_TXQ0_TSF | MTL_TXQ0_TXQEN_EN);
-        self.wr(MTL_RXQ0_OPERATION_MODE, MTL_RXQ0_RSF | MTL_RXQ0_FEP | MTL_RXQ0_FUP);
+        // Queue sizes as nvethernetrm eqos_configure_mtl_queue sets them for
+        // this MAC (9 KiB each, in units of 256 bytes minus one); the reset
+        // value is too small to store-and-forward a full frame.
+        let q = (9 * 1024 / 256) - 1;
+        self.wr(MTL_TXQ0_OPERATION_MODE, MTL_TXQ0_TSF | MTL_TXQ0_TXQEN_EN | q << 16);
+        self.wr(MTL_RXQ0_OPERATION_MODE, MTL_RXQ0_RSF | MTL_RXQ0_FEP | MTL_RXQ0_FUP | q << 20);
         // RX queue 0 in DCB mode.
         self.wr(RXQ_CTRL0, (0x3 << 16) | 0x2);
 
@@ -514,6 +518,8 @@ impl Eqos {
     }
 
     pub fn service(&mut self) -> bool {
+        // Polled mode never calls irq_status otherwise: clear latched bits.
+        let _ = self.irq_status();
         self.rx_drain();
         self.tx_reclaim();
         !self.rx_queue.is_empty()
