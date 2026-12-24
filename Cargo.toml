@@ -50,6 +50,7 @@ members = [
     "drivers/graphics/drawbench",
     "drivers/graphics/fbbootlogd",
     "drivers/graphics/driver-graphics",
+    "drivers/graphics/drm-render",
     "drivers/graphics/fbcond",
     "drivers/graphics/graphics-ipc",
     "drivers/graphics/i915d",
