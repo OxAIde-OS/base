@@ -4,7 +4,11 @@
 //! `--render-test` / `--hang-test` / `--relay-test` clients.
 
 use drm_render::{layout::Layout, DrmFile, RenderDriver};
+use redox_scheme::scheme::SchemeSync;
+use redox_scheme::{CallerCtx, OpenResult, Socket};
 use syscall::error::{Error, Result, EINVAL};
+use syscall::flag::MapFlags;
+use syscall::schemev2::NewFdFlags;
 
 pub use drm_render::DMABUF_DRIVER_FD;
 
@@ -20,6 +24,9 @@ const I915_MMAP_OFFSET_WB: u64 = 2;
 
 use crate::gpu_layouts;
 
+fn rd_u32(p: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(p[at..at + 4].try_into().unwrap())
+}
 fn rd_u64(p: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(p[at..at + 8].try_into().unwrap())
 }
