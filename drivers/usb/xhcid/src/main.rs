@@ -330,7 +330,17 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     log::info!("XHCI {} at {:#x}", device.path, phys);
 
     if is_cdns {
-        // IRQ bring-up: sample the controller's interrupt state every 5 s for a minute.
+        // IRQ bring-up: sample the controller's interrupt state every 5 s for a minute, together
+        // with the GICv3 distributor's view of the xHCI SPI (INTID 32 + first DT interrupt).
+        let gicd: Option<(usize, usize)> = (|| {
+            let dtb = dt_interface::read_dtb().ok()?;
+            let tree = dt_interface::Tree::parse(&dtb).ok()?;
+            let gic = (0..tree.nodes.len()).find(|&n| tree.strings(n, "compatible").iter().any(|c| c.starts_with("arm,gic-v3")))?;
+            let base = tree.regs(gic).first()?.0 as usize;
+            let intid = 32 + 104; // SPI 104 (the usb1 host interrupt in the J721E DT)
+            let p = unsafe { common::physmap(base, 0x10000, common::Prot::RO, common::MemoryType::DeviceMemory) }.ok()? as usize;
+            Some((p, intid))
+        })();
         std::thread::spawn(move || {
             let rd = |a: usize| unsafe { std::ptr::read_volatile(a as *const u32) };
             let caplen = (rd(address) & 0xff) as usize;
@@ -342,6 +352,17 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
                     "xhcid: irq-watch {}: USBCMD {:#x} USBSTS {:#x} IMAN {:#x} IMOD {:#x} ERDP {:#x}{:08x}",
                     i, rd(op), rd(op + 4), rd(rt + 0x20), rd(rt + 0x24), rd(rt + 0x3c), rd(rt + 0x38)
                 );
+                if let Some((g, intid)) = gicd {
+                    let w = intid / 32;
+                    let bit = 1u32 << (intid % 32);
+                    let f = |off: usize| (rd(g + off + w * 4) & bit != 0) as u8;
+                    log::info!(
+                        "xhcid: gicd INTID {intid}: enabled {} pending {} active {} cfg {:#x} route {:#x}{:08x}",
+                        f(0x100), f(0x200), f(0x300),
+                        (rd(g + 0xc00 + (intid / 16) * 4) >> ((intid % 16) * 2)) & 3,
+                        rd(g + 0x6000 + intid * 8 + 4), rd(g + 0x6000 + intid * 8)
+                    );
+                }
             }
         });
     }
