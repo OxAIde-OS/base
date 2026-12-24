@@ -50,10 +50,189 @@ __cyg_profile_func_exit(void *fn, void *site)
 		printf("F: < %p\n", fn);
 }
 
+static int nvdrm_do_compute, nvdrm_exit_only, nvdrm_imad;
 extern struct drm_file *drm_file_alloc(struct drm_minor *minor);
 
 /* Pushbuf encoding (Volta): header = (1 << 29) | (count << 16) | (subch << 13) | (method >> 2). */
 #define PUSH_HDR(subch, mthd, n) ((1u << 29) | ((n) << 16) | ((subch) << 13) | ((mthd) >> 2))
+
+/* Set bits hi..lo (inclusive, may span dwords, at most 32 wide) of a QMD (MW() ranges of clc3c0qmd.h). */
+static void
+qmd_set(u32 *q, unsigned int hi, unsigned int lo, u64 v)
+{
+	unsigned int b;
+
+	for (b = lo; b <= hi; b++) {
+		u32 bit = (v >> (b - lo)) & 1;
+
+		q[b / 32] = (q[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32));
+	}
+}
+
+static int
+nvdrm_compute(struct drm_device *dev, struct drm_file *f, struct nouveau_channel *unused, int channel,
+    volatile u32 *push, u64 va_push, volatile u32 *buf, u64 va_buf)
+{
+	struct drm_nouveau_gem_new gn;
+	struct drm_nouveau_grobj_alloc go;
+	struct drm_nouveau_vm_bind vb;
+	struct drm_nouveau_vm_bind_op op[2];
+	struct drm_nouveau_gem_new gl;
+	struct drm_nouveau_exec ex;
+	struct drm_nouveau_exec_push pu;
+	struct drm_gem_object *gobj;
+	const u64 va_cmp = 0x3000000;
+	const u64 va_lmem = 0x10000000;
+	const u64 lmem_total = 0x800000, lmem_per_sm = 0x100000;
+	const u64 out_va = va_buf + 0x200;
+	volatile u32 *out = buf + 0x200 / 4;
+	volatile u32 *cmp;
+	/* Volta SASS: MOV R2,lo; MOV R3,hi; MOV R5,0xcafe0001; STG.E.SYS [R2],R5; EXIT; BRA self. Stall 15 on each. */
+	u64 code[] = {
+		((u64)(u32)out_va << 32) | 0x00027802ULL, 0x000ffe0000000f00ULL,
+		((u64)(u32)(out_va >> 32) << 32) | 0x00037802ULL, 0x000ffe0000000f00ULL,
+		(0xcafe0001ULL << 32) | 0x00057802ULL, 0x000ffe0000000f00ULL,
+		0x0000000502007386ULL, 0x000ffe000c10e900ULL,
+		0x000000000000794dULL, 0x000fea0003800000ULL,
+		0xfffffff000007947ULL, 0x000fc0000383ffffULL,
+	};
+	u32 qmd[64] = { 0 };
+	u32 *p;
+	int ret, k;
+
+	memset(&gn, 0, sizeof(gn));
+	gn.info.size = 0x1000;
+	gn.info.domain = NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT | NOUVEAU_GEM_DOMAIN_MAPPABLE;
+	gn.align = 0x1000;
+	ret = nouveau_gem_ioctl_new(dev, &gn, f);
+	if (ret)
+		return ret;
+	gobj = drm_gem_object_lookup(f, gn.info.handle);
+	ret = nouveau_bo_map(nouveau_gem_object(gobj));
+	cmp = nvbo_kmap_obj_iovirtual(nouveau_gem_object(gobj));
+	printf("nvdrm: compute BO handle %u cpu %p (map %d)\n", gn.info.handle, cmp, ret);
+
+	memset(&gl, 0, sizeof(gl));
+	gl.info.size = lmem_total;
+	gl.info.domain = NOUVEAU_GEM_DOMAIN_GART;
+	gl.align = 0x1000;
+	ret = nouveau_gem_ioctl_new(dev, &gl, f);
+	printf("nvdrm: local memory GEM_NEW = %d\n", ret);
+	if (ret)
+		return ret;
+	memset(op, 0, sizeof(op));
+	op[0].op = DRM_NOUVEAU_VM_BIND_OP_MAP;
+	op[0].handle = gn.info.handle;
+	op[0].addr = va_cmp;
+	op[0].range = 0x1000;
+	op[1].op = DRM_NOUVEAU_VM_BIND_OP_MAP;
+	op[1].handle = gl.info.handle;
+	op[1].addr = va_lmem;
+	op[1].range = lmem_total;
+	memset(&vb, 0, sizeof(vb));
+	vb.op_count = 2;
+	vb.op_ptr = (u64)(uintptr_t)op;
+	ret = nouveau_uvmm_ioctl_vm_bind(dev, &vb, f);
+	printf("nvdrm: compute VM_BIND = %d\n", ret);
+	if (ret)
+		return ret;
+
+	memset(&go, 0, sizeof(go));
+	go.channel = channel;
+	go.handle = 0xe1;
+	go.class = 0xc3c0;	/* VOLTA_COMPUTE_A */
+	ret = nouveau_abi16_ioctl_grobj_alloc(dev, &go, f);
+	printf("nvdrm: GROBJ_ALLOC compute = %d\n", ret);
+	if (ret)
+		return ret;
+
+	if (nvdrm_imad) {	/* IMAD.MOV.U32 Rd, RZ, RZ, imm: what ptxas emits for an immediate load */
+		code[0] = ((u64)(u32)out_va << 32) | 0xff027424ULL;
+		code[1] = 0x000ffe00078e00ffULL;
+		code[2] = ((u64)(u32)(out_va >> 32) << 32) | 0xff037424ULL;
+		code[3] = 0x000ffe00078e00ffULL;
+		code[4] = (0xcafe0001ULL << 32) | 0xff057424ULL;
+		code[5] = 0x000ffe00078e00ffULL;
+	}
+	if (nvdrm_exit_only) {	/* skip the three MOVs and the STG: program = EXIT; BRA */
+		code[0] = code[8];
+		code[1] = code[9];
+		code[2] = code[10];
+		code[3] = code[11];
+	}
+	for (k = 0; k < (int)(sizeof(code) / 4); k++)
+		cmp[k] = ((u32 *)code)[k];
+	/* QMD v2.2 at +0x100 (256 byte aligned): 1x1x1 grid of 1x1x1 threads, program at va_cmp. */
+	qmd_set(qmd, 1023, 1016, 0x72);			/* SASS_VERSION */
+	qmd_set(qmd, 134, 134, 1);			/* SM_GLOBAL_CACHING_ENABLE */
+	qmd_set(qmd, 378, 378, 1);			/* API_VISIBLE_CALL_LIMIT: no check */
+	qmd_set(qmd, 382, 382, 1);			/* SAMPLER_INDEX via header index */
+	qmd_set(qmd, 415, 384, 1);			/* CTA_RASTER_WIDTH */
+	qmd_set(qmd, 431, 416, 1);			/* HEIGHT */
+	qmd_set(qmd, 463, 448, 1);			/* DEPTH */
+	qmd_set(qmd, 561, 544, 0x100);			/* SHARED_MEMORY_SIZE */
+	qmd_set(qmd, 568, 562, 3);			/* MIN_SM_CONFIG_SHARED_MEM_SIZE */
+	qmd_set(qmd, 575, 569, 25);			/* MAX */
+	qmd_set(qmd, 579, 576, 2);			/* QMD_VERSION */
+	qmd_set(qmd, 583, 580, 2);			/* QMD_MAJOR_VERSION */
+	qmd_set(qmd, 607, 592, 1);			/* CTA_THREAD_DIMENSION0 */
+	qmd_set(qmd, 623, 608, 1);
+	qmd_set(qmd, 639, 624, 1);
+	qmd_set(qmd, 656, 648, 16);			/* REGISTER_COUNT_V */
+	qmd_set(qmd, 663, 657, 3);			/* TARGET_SM_CONFIG_SHARED_MEM_SIZE */
+	qmd_set(qmd, 959, 955, 1);			/* BARRIER_COUNT */
+	qmd_set(qmd, 991, 984, 16);			/* REGISTER_COUNT */
+	qmd_set(qmd, 1015, 992, 0x800);			/* SHADER_LOCAL_MEMORY_CRS_SIZE */
+	qmd_set(qmd, 1567, 1536, (u32)va_cmp);		/* PROGRAM_ADDRESS_LOWER */
+	qmd_set(qmd, 1584, 1568, va_cmp >> 32);		/* PROGRAM_ADDRESS_UPPER */
+	for (k = 0; k < 64; k++)
+		cmp[0x100 / 4 + k] = qmd[k];
+
+	out[0] = 0;
+	p = (u32 *)push + 0x200 / 4;
+	k = 0;
+	p[k++] = PUSH_HDR(1, 0x0000, 1);		/* SET_OBJECT */
+	p[k++] = 0xc3c0;
+	p[k++] = PUSH_HDR(1, 0x02a0, 2);		/* SHARED_MEMORY_WINDOW A,B */
+	p[k++] = 0;
+	p[k++] = 0xfe000000;
+	p[k++] = PUSH_HDR(1, 0x07b0, 2);		/* LOCAL_MEMORY_WINDOW A,B */
+	p[k++] = 0;
+	p[k++] = 0xff000000;
+	p[k++] = PUSH_HDR(1, 0x0790, 2);		/* SET_SHADER_LOCAL_MEMORY A,B */
+	p[k++] = (u32)(va_lmem >> 32);
+	p[k++] = (u32)va_lmem;
+	p[k++] = PUSH_HDR(1, 0x02e4, 3);		/* NON_THROTTLED A (size upper), B (size lower), C (max sm count) */
+	p[k++] = (u32)(lmem_per_sm >> 32);
+	p[k++] = (u32)lmem_per_sm;
+	p[k++] = 0xff;
+	p[k++] = PUSH_HDR(1, 0x021c, 1);		/* INVALIDATE_SHADER_CACHES: instruction, data, constant */
+	p[k++] = (1 << 0) | (1 << 4) | (1 << 12);
+	p[k++] = PUSH_HDR(1, 0x02b4, 1);		/* SEND_PCAS_A */
+	p[k++] = (u32)((va_cmp + 0x100) >> 8);
+	p[k++] = PUSH_HDR(1, 0x02bc, 1);		/* SEND_SIGNALING_PCAS_B: invalidate + schedule */
+	p[k++] = 3;
+	pu.va = va_push + 0x200;
+	pu.va_len = k * 4;
+	pu.flags = 0;
+	memset(&ex, 0, sizeof(ex));
+	ex.channel = channel;
+	ex.push_count = 1;
+	ex.push_ptr = (u64)(uintptr_t)&pu;
+	ret = nouveau_exec_ioctl_exec(dev, &ex, f);
+	printf("nvdrm: compute EXEC = %d\n", ret);
+	if (ret)
+		return ret;
+	for (k = 0; k < 3000; k++) {
+		if (out[0] != 0)
+			break;
+		usleep_range(1000, 2000);
+	}
+	printf("nvdrm: out[0..3] = %#x %#x %#x %#x\n", out[0], out[1], out[2], out[3]);
+	printf("nvdrm: RESULT: compute dispatch %s (out = %#x after %d polls)\n",
+	    out[0] == 0xcafe0001 ? "WORKS" : "FAILED", out[0], k);
+	return out[0] != 0xcafe0001;
+}
 
 static int
 nvdrm_ioctls(struct drm_device *dev)
@@ -210,6 +389,8 @@ nvdrm_ioctls(struct drm_device *dev)
 			bad++;
 	printf("nvdrm: RESULT: EXEC copy-engine memset+copy %s (%d of 64 words wrong, first %#x copy %#x)\\n",
 	    bad == 0 ? "WORKS" : "FAILED", bad, buf[0], buf[0x100 / 4]);
+	if (bad == 0 && nvdrm_do_compute)
+		return nvdrm_compute(dev, f, NULL, ca.channel, push, va_push, buf, va_buf);
 	return bad != 0;
 }
 
@@ -281,6 +462,9 @@ main(int argc, char **argv)
 			}
 		}
 	}
+	nvdrm_imad = argc > 2 && strstr(argv[2], "imad") != NULL;
+	nvdrm_exit_only = argc > 2 && strstr(argv[2], "exitonly") != NULL;
+	nvdrm_do_compute = argc > 2 && strstr(argv[2], "compute") != NULL;
 	if (argc > 2 && strstr(argv[2], "ioctl") != NULL)
 		return nvdrm_ioctls(dev);
 	return 0;
