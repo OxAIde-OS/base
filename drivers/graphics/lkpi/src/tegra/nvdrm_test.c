@@ -53,7 +53,7 @@ __cyg_profile_func_exit(void *fn, void *site)
 		printf("F: < %p\n", fn);
 }
 
-static int nvdrm_do_compute, nvdrm_exit_only, nvdrm_imad;
+static int nvdrm_do_compute, nvdrm_exit_only, nvdrm_imad, nvdrm_hang, nvdrm_hold, nvdrm_badva;
 extern struct drm_file *drm_file_alloc(struct drm_minor *minor);
 
 /* Pushbuf encoding (Volta): header = (1 << 29) | (count << 16) | (subch << 13) | (method >> 2). */
@@ -164,6 +164,10 @@ nvdrm_compute(struct drm_device *dev, struct drm_file *f, struct nouveau_channel
 		code[2] = code[10];
 		code[3] = code[11];
 	}
+	if (nvdrm_hang) {	/* BRA self: a CTA that never finishes */
+		code[0] = code[10];
+		code[1] = code[11];
+	}
 	for (k = 0; k < (int)(sizeof(code) / 4); k++)
 		cmp[k] = ((u32 *)code)[k];
 	/* QMD v2.2 at +0x100 (256 byte aligned): 1x1x1 grid of 1x1x1 threads, program at va_cmp. */
@@ -227,6 +231,11 @@ nvdrm_compute(struct drm_device *dev, struct drm_file *f, struct nouveau_channel
 	printf("nvdrm: compute EXEC = %d\n", ret);
 	if (ret)
 		return ret;
+	if (nvdrm_hold) {
+		printf("nvdrm: HOLDING with the job in flight (kill me)\n");
+		for (;;)
+			msleep(1000);
+	}
 	for (k = 0; k < 3000; k++) {
 		if (out[0] != 0)
 			break;
@@ -276,6 +285,8 @@ nvdrm_ioctls(struct drm_device *dev)
 	ret = nouveau_abi16_ioctl_getparam(dev, &gp, f);
 	printf("nvdrm: GETPARAM ptimer = %d value %#llx\\n", ret, (unsigned long long)gp.value);
 
+	if (nvdrm_badva)
+		vi.kernel_managed_addr = 0x100000000000ULL;	/* beyond the 40-bit VA: the GPFIFO base truncates, HOST faults */
 	ret = nouveau_uvmm_ioctl_vm_init(dev, &vi, f);
 	printf("nvdrm: VM_INIT = %d\\n", ret);
 	if (ret)
@@ -445,7 +456,7 @@ main(int argc, char **argv)
 	}
 	if (argc > 2 && strstr(argv[2], "noaccel") != NULL)
 		nouveau_noaccel = 1;
-	if (argc > 2 && strstr(argv[2], "pgcycle") != NULL)
+	if (!(argc > 2 && strstr(argv[2], "nopg") != NULL))
 		printf("nvdrm: power cycle = %d\n", lkpi_tegra_gpu_power_cycle());
 	printf("nvdrm: nouveau_platform_device_create\n");
 	dev = nouveau_platform_device_create(func, pdev, &device);
@@ -476,6 +487,9 @@ main(int argc, char **argv)
 			}
 		}
 	}
+	nvdrm_badva = argc > 2 && strstr(argv[2], "badva") != NULL;
+	nvdrm_hang = argc > 2 && strstr(argv[2], "hang") != NULL;
+	nvdrm_hold = argc > 2 && strstr(argv[2], "hold") != NULL;
 	nvdrm_imad = argc > 2 && strstr(argv[2], "imad") != NULL;
 	nvdrm_exit_only = argc > 2 && strstr(argv[2], "exitonly") != NULL;
 	nvdrm_do_compute = argc > 2 && strstr(argv[2], "compute") != NULL;
