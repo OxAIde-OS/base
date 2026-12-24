@@ -106,6 +106,25 @@ fn uart_wr(reg: usize, v: u32) {
     unsafe { write_volatile((UART + reg * 4) as *mut u32, v) }
 }
 const LSR: usize = 5;
+const MB_PAD: usize = 27; // pad config readback (RX, TX)
+/// Pad mux (mode 0 = WKUP_UART0 RXD/TXD), unlock the pad partition, then 115200 8N1 from the 48 MHz clock.
+fn uart_setup() {
+    const CTRL: usize = 0x4301_c000; // WKUP_CTRL_MMR0 padconfig base
+    unsafe {
+        // the pad partition is expected to be unlocked already (U-Boot); the readback below shows whether the write stuck
+        write_volatile((CTRL + 0xa0) as *mut u32, 0x0005_0000); // RX: input enable, pull disabled, mode 0
+        write_volatile((CTRL + 0xa4) as *mut u32, 0x0001_0000); // TX: output, pull disabled, mode 0
+        mb_set(MB_PAD, read_volatile((CTRL + 0xa0) as *const u32));
+        mb_set(MB_PAD + 1, read_volatile((CTRL + 0xa4) as *const u32));
+    }
+    uart_wr(1, 0); // IER off
+    uart_wr(3, 0x83); // LCR: DLAB, 8N1
+    uart_wr(0, 26); // DLL: 48 MHz / 16 / 26 = 115384 baud
+    uart_wr(1, 0); // DLH
+    uart_wr(3, 0x03);
+    uart_wr(2, 0x07); // FCR: enable and clear FIFOs
+    uart_wr(4, 0x03); // MCR
+}
 fn uart_put(b: u8) {
     let mut n = 0u32;
     while uart_rd(LSR) & 0x20 == 0 {
@@ -212,6 +231,7 @@ extern "C" fn main() -> ! {
     mb_set(MB_MAGIC, 0x0A64_0001);
     mb_set(MB_STATE, 1);
     pmu_start();
+    uart_setup();
     uart_puts("\r\nai64-r5-reset: up (host 40)\r\n");
 
     // Prove the Secure Proxy path early, with a harmless request.
