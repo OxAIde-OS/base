@@ -20,6 +20,20 @@ node is built, against the drm-kmod core.
 Upstream files are unmodified. Local changes (the `nvidia,gv11b` platform entry, shims) live outside
 `src/`.
 
+## DRM layer (`src-drm/`)
+
+`./fetch-drm.sh` builds `src-drm/` (the part of nouveau between nvkm and the DRM uapi that Mesa NVK needs
+for a headless GV11B render node; plan in `handoff/task54-nouveau-uapi-plan-1224.md`). Two pins, "drift
+option (a)": `nouveau_*.c/h` and the fence files come from **Linux v6.14** (`38fec10eb60d`), the level of
+the drm-kmod core we compile against; `nvif/*.c`, `nouveau_nvif.c`, `gv100_fence.c` and the uapi header
+`include/uapi/drm/nouveau_drm.h` come from the **nvkm master pin** (`8e6c3adc3a61`) so they match the vendored
+nvkm and `include/nvif`. `DRM_COMMIT=8e6c3adc3a617e5bc13163945af4cbece30ee0f3 ./fetch-drm.sh` builds the
+all-master set (option (b)); it does not compile against the 6.14 core (`ttm_bo_fini` and more).
+`LICENSES-drm.tsv` lists the licences (0 GPL-only; `nouveau_ttm.c` `GPL-2.0 OR MIT`; 2 no-notice headers,
+see `PROVENANCE.md`). Not vendored: display/KMS, HMM (`nouveau_svm`, `nouveau_dmem` sources), bios, acpi,
+vga, hwmon, led, backlight, debugfs. `lkpi/check-nouveau-drm.sh` compiles it (41 files OK, 2 skipped: the
+PCI/OF probe `nouveau_drm.c` and `nouveau_platform.c`, which the Tegra platform probe replaces).
+
 ## Removed from upstream
 
 - `nvkm/subdev/gsp/rm/r535/` and `nvkm/subdev/gsp/rm/r570/`: the GSP-RM firmware protocol

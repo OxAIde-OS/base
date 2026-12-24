@@ -78,3 +78,21 @@ ones that would have to be rewritten first.
 | `nvkm/subdev/mmu/ummu.h` | `eea5cf0f0170` 2017-11-01 | Ben Skeggs | Ben Skeggs(1) | new file |
 | `nvkm/subdev/mmu/uvmm.h` | `920d2b5ef215` 2017-11-01 | Ben Skeggs | Ben Skeggs(1) | new file |
 | `nvkm/subdev/mmu/vmm.h` | `806a73356537` 2017-11-01 | Ben Skeggs | Ben Skeggs(28); Dave Airlie(3); Zheng Bin(1); Ralph Campbell(1); Danilo Krummrich(1); Alistair Popple(1) | new file |
+
+## DRM layer (`src-drm/`, added with `fetch-drm.sh`)
+
+Two headers of the nouveau DRM layer carry no notice. They are treated as MIT on the same evidence and
+rule as the 42 files above (decision of the project orchestrator, 2026-12-24: single original author Ben
+Skeggs, no notice at any point in the history). History read through the GitHub commits API for the
+Linux tree; both files are new files (not moved out of a licensed file) added by Ben Skeggs with no notice
+in their first version, and no later commit adds, removes or changes a notice.
+
+| file (under `src-drm/nouveau/`) | first added | author | contributors (commits) | origin |
+|---|---|---|---|---|
+| `nouveau_vmm.h` | `24e8375b1bfd` 2017-10-31 | Ben Skeggs | Ben Skeggs(7) | new file |
+| `nouveau_mem.h` | `9ce523cc3bf2` 2017-10-31 | Ben Skeggs | Ben Skeggs(9); Christian König(5); Dave Airlie(1); Danilo Krummrich(1); Arunpravin Paneer Selvam(1) | new file (later commits are TTM API renames and the VM_BIND change) |
+
+`nouveau_svm.h` has no notice either, was written by several authors (Ben Skeggs, Jérôme Glisse, Ralph
+Campbell, Balbir Singh) and is **not vendored**: `lkpi/include/redox/nouveau-drm/nouveau_svm.h` is a small
+stand-in of our own (BSD-2-Clause) that disables SVM.
+`nouveau_ttm.c` is `GPL-2.0 OR MIT` and is used under the MIT option, as recorded above.

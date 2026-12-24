@@ -1,0 +1,75 @@
+# path	licence as found in the file (nouveau_* from 38fec10eb60d687e30c8c6b5420d86e8149f7557; nvif/*.c and uapi header from 8e6c3adc3a617e5bc13163945af4cbece30ee0f3)
+include/uapi/drm/nouveau_drm.h	MIT (notice text)
+nouveau/dispnv04/disp.h	MIT
+nouveau/gv100_fence.c	MIT
+nouveau/nouveau_abi16.c	MIT (notice text)
+nouveau/nouveau_abi16.h	MIT
+nouveau/nouveau_acpi.h	MIT
+nouveau/nouveau_bios.h	MIT (notice text)
+nouveau/nouveau_bo85b5.c	MIT (notice text)
+nouveau/nouveau_bo90b5.c	MIT (notice text)
+nouveau/nouveau_boa0b5.c	MIT (notice text)
+nouveau/nouveau_bo.c	MIT (notice text)
+nouveau/nouveau_bo.h	MIT
+nouveau/nouveau_chan.c	MIT (notice text)
+nouveau/nouveau_chan.h	MIT
+nouveau/nouveau_connector.h	MIT (notice text)
+nouveau/nouveau_crtc.h	MIT (notice text)
+nouveau/nouveau_debugfs.h	MIT
+nouveau/nouveau_display.h	MIT
+nouveau/nouveau_dma.c	MIT (notice text)
+nouveau/nouveau_dma.h	MIT (notice text)
+nouveau/nouveau_dmem.h	MIT (notice text)
+nouveau/nouveau_drm.c	MIT (notice text)
+nouveau/nouveau_drv.h	MIT
+nouveau/nouveau_encoder.h	MIT (notice text)
+nouveau/nouveau_exec.c	MIT
+nouveau/nouveau_exec.h	MIT
+nouveau/nouveau_fence.c	MIT (notice text)
+nouveau/nouveau_fence.h	MIT
+nouveau/nouveau_gem.c	MIT (notice text)
+nouveau/nouveau_gem.h	MIT
+nouveau/nouveau_hwmon.h	MIT (notice text)
+nouveau/nouveau_ioctl.h	MIT
+nouveau/nouveau_led.h	MIT (notice text)
+nouveau/nouveau_mem.c	MIT (notice text)
+nouveau/nouveau_mem.h	NO NOTICE
+nouveau/nouveau_nvif.c	MIT (notice text)
+nouveau/nouveau_platform.c	MIT (notice text)
+nouveau/nouveau_platform.h	MIT (notice text)
+nouveau/nouveau_prime.c	MIT (notice text)
+nouveau/nouveau_reg.h	MIT
+nouveau/nouveau_sched.c	MIT
+nouveau/nouveau_sched.h	MIT
+nouveau/nouveau_sgdma.c	MIT
+nouveau/nouveau_ttm.c	GPL-2.0 OR MIT
+nouveau/nouveau_ttm.h	MIT
+nouveau/nouveau_uvmm.c	MIT
+nouveau/nouveau_uvmm.h	MIT
+nouveau/nouveau_vga.h	MIT
+nouveau/nouveau_vmm.c	MIT (notice text)
+nouveau/nouveau_vmm.h	NO NOTICE
+nouveau/nv04_fence.c	MIT (notice text)
+nouveau/nv10_fence.c	MIT (notice text)
+nouveau/nv10_fence.h	MIT
+nouveau/nv17_fence.c	MIT (notice text)
+nouveau/nv50_display.h	MIT (notice text)
+nouveau/nv50_fence.c	MIT (notice text)
+nouveau/nv84_fence.c	MIT (notice text)
+nouveau/nvc0_fence.c	MIT (notice text)
+nvif/chan506f.c	MIT
+nvif/chan906f.c	MIT
+nvif/chan.c	MIT
+nvif/chanc36f.c	MIT
+nvif/client.c	MIT (notice text)
+nvif/device.c	MIT (notice text)
+nvif/driver.c	MIT (notice text)
+nvif/event.c	MIT (notice text)
+nvif/fifo.c	MIT (notice text)
+nvif/mem.c	MIT (notice text)
+nvif/mmu.c	MIT (notice text)
+nvif/object.c	MIT (notice text)
+nvif/timer.c	MIT (notice text)
+nvif/user.c	MIT (notice text)
+nvif/userc361.c	MIT (notice text)
+nvif/vmm.c	MIT (notice text)

@@ -17,6 +17,56 @@
 #include <linux/dma-mapping.h>
 #include <linux/ioport.h>
 #include <linux/platform_device.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
+#include <linux/hrtimer.h>
+#include <linux/sched.h>
+
+/* Linux APIs the nouveau DRM layer (nouveau_*.c) uses and LinuxKPI lacks. */
+#ifndef unrcu_pointer
+#define unrcu_pointer(p) ((__typeof__(p))(uintptr_t)(p))
+#endif
+/* alloc_workqueue(fmt, flags, max_active, args...): the printf-style name is only a label here. */
+#undef alloc_workqueue
+#define alloc_workqueue(name, flags, max_active, ...) \
+	linux_create_workqueue_common(name, max_active)
+
+/* Platform match data comes from our own Tegra probe (src/tegra), not the device tree. */
+static inline const void *
+of_device_get_match_data(const struct device *dev)
+{
+	return NULL;
+}
+
+#ifndef WQ_MAX_ACTIVE
+#define WQ_MAX_ACTIVE 2048
+#endif
+/* Sleep for a relative ktime with usleep_range. */
+static inline int
+schedule_hrtimeout(ktime_t *expires, const enum hrtimer_mode mode)
+{
+	s64 ns = ktime_to_ns(*expires);
+
+	/* LinuxKPI has only HRTIMER_MODE_REL, which is what nouveau passes. */
+	if (ns > 0)
+		usleep_range(ns / 1000, ns / 1000 + 50);
+	set_current_state(TASK_RUNNING);
+	return 0;
+}
+
+/* Linux's TRAILING_OVERLAP(): a struct whose NAME member (TYPE with a flexible array FLEX) overlays MEMBERS. */
+#ifndef TRAILING_OVERLAP
+#define TRAILING_OVERLAP(TYPE, NAME, FLEX, ...) \
+	struct { \
+		union { \
+			TYPE NAME; \
+			struct { \
+				unsigned char __offset_to_##FLEX[offsetof(TYPE, FLEX)]; \
+				__VA_ARGS__ \
+			}; \
+		}; \
+	}
+#endif
 
 /* LinuxKPI's kmalloc_objs() passes one argument to size_mul(). */
 #undef kmalloc_objs
