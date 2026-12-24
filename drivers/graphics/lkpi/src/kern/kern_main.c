@@ -164,6 +164,19 @@ time_update(long long now)
 	time_second = (time_t)(lkpi_host_realtime_ns() / 1000000000LL);
 }
 
+/*
+ * Move jiffies to now. The hardclock thread does this every 4 ms, but if its nanosleep is ever
+ * lost (the A2 hang) jiffies freezes, and a Linux `do { usleep_range(); } while (time_before(
+ * jiffies, expires))` loop then never ends: i915d's connector probe (intel_digital_port_connected
+ * _locked) spun at 100% CPU for minutes (old-tracker#5). The short-sleep loops in the host
+ * backend call this, so jiffies advances whenever a thread polls.
+ */
+void
+lkpi_time_tick(void)
+{
+	time_update(lkpi_host_monotonic_ns());
+}
+
 int
 lkpi_ticks(void)
 {
@@ -466,6 +479,7 @@ arc4random_uniform(uint32_t upper)
 u_int cpu_feature, cpu_feature2, cpu_stdext_feature, cpu_stdext_feature2;
 u_int cpu_high, cpu_exthigh, cpu_id, cpu_procinfo, cpu_vendor_id, cpu_clflush_line_size = 64;
 
+#if defined(__x86_64__)
 static void
 cpu_identify(void)
 {
@@ -492,6 +506,15 @@ cpu_identify(void)
 	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000), "c"(0));
 	cpu_exthigh = a;
 }
+#else
+/* aarch64: no CPUID; the cores used so far have 64-byte cache lines. */
+static void
+cpu_identify(void)
+{
+
+	cpu_clflush_line_size = 64;
+}
+#endif
 
 /* ---- bring-up ---- */
 

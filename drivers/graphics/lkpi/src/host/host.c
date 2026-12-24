@@ -241,6 +241,8 @@ lkpi_host_realtime_ns(void)
 	return clock_ns(CLOCK_REALTIME);
 }
 
+extern void lkpi_time_tick(void);
+
 void
 lkpi_host_sleep_ns(long long ns)
 {
@@ -256,9 +258,40 @@ lkpi_host_sleep_ns(long long ns)
 	 */
 	if (ns < 2000000) {
 		long long end = lkpi_host_monotonic_ns() + ns;
+		/*
+		 * A thread that lives in these yield loops burns a whole CPU (the SP3's i915d showed
+		 * one thread at 100% from login on, old-tracker#5). Report the first thread that
+		 * does thousands of short sleeps in 2 s, once per thread, with a backtrace.
+		 */
+		{
+			static __thread long long win_start;
+			static __thread unsigned long win_count;
+			static __thread int reported;
 
-		while (lkpi_host_monotonic_ns() < end)
+			if (!reported) {
+				if (end - win_start > 2000000000LL) {
+					win_start = end;
+					win_count = 0;
+				}
+				if (++win_count == 3000) {
+					void *bt[BT_DEPTH];
+					int i;
+
+					reported = 1;
+					bt_capture(bt);
+					fprintf(stderr, "lkpi: SPIN: thread %lu did %lu short sleeps (<2 ms, last %lld ns) in 2 s; base %p; bt:",
+					    (unsigned long)pthread_self(), win_count, ns, (void *)&lkpi_host_sleep_ns);
+					for (i = 0; i < BT_DEPTH && bt[i] != NULL; i++)
+						fprintf(stderr, " %p", bt[i]);
+					fprintf(stderr, "\n");
+				}
+			}
+		}
+
+		while (lkpi_host_monotonic_ns() < end) {
+			lkpi_time_tick();
 			sched_yield();
+		}
 		return;
 	}
 	ts.tv_sec = ns / 1000000000LL;
