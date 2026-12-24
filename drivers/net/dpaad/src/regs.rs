@@ -99,6 +99,7 @@ pub const QM_MR_VERB_VBIT: u8 = 0x80;
 
 pub const QM_MCC_VERB_VBIT: u8 = 0x80;
 pub const QM_MCC_VERB_INITFQ_SCHED: u8 = 0x41;
+pub const QM_MCC_VERB_QUERYFQ_NP: u8 = 0x45;
 pub const QM_MCR_RESULT_OK: u8 = 0xf0;
 
 pub const QM_INITFQ_WE_FQCTRL: u16 = 0x0020;
@@ -139,6 +140,7 @@ pub const BM_RCR_VERB_VBIT: u8 = 0x80;
 pub const BM_RCR_VERB_CMD_BPID_SINGLE: u8 = 0x20;
 pub const BM_MCC_VERB_VBIT: u8 = 0x80;
 pub const BM_MCC_VERB_CMD_ACQUIRE: u8 = 0x10;
+pub const BM_MCC_VERB_CMD_QUERY: u8 = 0x40;
 
 // ---------------------------------------------------------------------------
 // FMan v3H controller & port registers (relative to FMan base 0x01a0_0000)
