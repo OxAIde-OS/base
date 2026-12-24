@@ -3,7 +3,7 @@
 //! Resource Manager calls of tiscid), pairs the channels with the MCU CPSW2G PSI-L threads, enables
 //! them, looks at the real-time registers, then tears everything down again. No packets are sent.
 //!
-//! usage: `udma-test [probe|cfg|full] [tchan rchan flow]` (`cfg`: TI-SCI config + ring read-back + teardown, no RT access; default `probe`: power the devices and only READ the
+//! usage: `udma-test [probe|cfg|cfg2|cfg3 [rt|proxy|fifo]|full] [tchan rchan flow]` (`cfg`: TI-SCI config + ring read-back + teardown, no RT access; default `probe`: power the devices and only READ the
 //! capability, channel RT and ring RT registers, one by one with a trail on stderr; `full` does the whole set-up)
 //!
 //! (old usage line follows) `udma-test [tchan rchan flow]` (defaults 2 2 48: the A72 host's ranges on this board; the
@@ -258,6 +258,23 @@ fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) ->
         let r = std::fs::read_to_string("/scheme/sys/mmiopeek_result").unwrap_or_else(|e| format!("error {e}"));
         say!("EL1 peek result: {}", r.trim());
     }
+    if std::env::args().any(|a| a == "cfg3") {
+        // Which windows may EL0 use? EL1 peek first (kernel diag), then ONE EL0 read of the same word.
+        let which = std::env::args().find(|a| ["rt", "proxy", "fifo"].contains(&a.as_str())).unwrap_or_else(|| "rt".into());
+        let addr = match which.as_str() {
+            "proxy" => 0x2a50_0000u64,
+            "fifo" => 0x2b00_0000u64 + 0x1000 * u64::from(c.rings[0]),
+            _ => 0x2b80_0000u64 + 0x1000 * u64::from(c.rings[0]) + 0x18,
+        };
+        say!("cfg3 [{which}]: EL1 peek of {addr:#x}");
+        put("/scheme/sys/mmiopeek", &format!("{addr:x}"))?;
+        let r = std::fs::read_to_string("/scheme/sys/mmiopeek_result").unwrap_or_else(|e| format!("error {e}"));
+        say!("cfg3 [{which}]: EL1 peek result {}", r.trim());
+        let m = map(addr & !0xfff, 0x1000)?;
+        say!("cfg3 [{which}]: now ONE EL0 read of {addr:#x}");
+        let v = rd(Mmio { phys: m.phys, p: m.p }, (addr & 0xfff) as usize);
+        say!("cfg3 [{which}]: EL0 read OK: {v:#x}");
+    }
     if args_cfg_only() {
         say!("cfg mode: TI-SCI configuration only, the RT pages are not touched");
         return Ok(());
@@ -341,12 +358,12 @@ fn teardown(c: &Ctx, done: &Done, trt: Mmio, rrt: Mmio) -> bool {
 }
 
 fn args_full() -> bool {
-    std::env::args().any(|a| a == "full" || a == "cfg" || a == "cfg2")
+    std::env::args().any(|a| a == "full" || a == "cfg" || a == "cfg2" || a == "cfg3")
 }
 
 /// `cfg`: everything through TI-SCI (config, read-back of the ring configuration, unpair, free) but no RT access.
 fn args_cfg_only() -> bool {
-    std::env::args().any(|a| a == "cfg" || a == "cfg2")
+    std::env::args().any(|a| a == "cfg" || a == "cfg2" || a == "cfg3")
 }
 
 fn run() -> Result<bool, String> {
