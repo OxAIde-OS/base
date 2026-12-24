@@ -12,24 +12,12 @@ use common::io::{Io, Mmio};
 /// in memory.
 #[repr(C, packed)]
 pub struct CapabilityRegs {
-    /// The length of the Capability Registers data structure in XHCI memory.
+    /// CAPLENGTH (bits 7:0), reserved (15:8) and HCIVERSION (31:16), read as ONE 32-bit
+    /// register: the Cadence/TI xHCI faults (SError) on byte and halfword accesses.
     ///
-    /// While only the registers in this structure are defined by the XHCI standard,
-    /// the standard defines an arbitrary amount of space following those registers that
-    /// are reserved for the standard. As such, you need to know the offset to the operational
-    /// registers, which immediately follow.
-    ///
-    /// CAPLENGTH in XHC Table 5-9. See XHC 5.3.1
-    pub len: Mmio<u8>,
-    /// Reserved byte
-    ///
-    /// Rsvd in XHC Table 5-9
-    _rsvd: Mmio<u8>,
-    /// The XHCI interface version number in Binary-Encoded Decimal.
-    ///
-    /// This specifies the version of the XHCI specification that is supported by this controller.
-    /// HCIVERSION in XHC Table 5-9
-    pub hci_ver: Mmio<u16>,
+    /// CAPLENGTH is the length of the capability registers, i.e. the offset of the
+    /// operational registers (XHC Table 5-9, 5.3.1); HCIVERSION is the BCD interface version.
+    len_ver: Mmio<u32>,
     /// The HCI Structural Parameters 1 Register.
     ///
     /// -Bits 0 - 7 describe the number of device slots supported by this controller
@@ -160,6 +148,15 @@ pub const HCS_PARAMS2_MAX_SCRATCHPAD_BUFS_HI_MASK: u32 = 0x03E0_0000;
 pub const HCS_PARAMS2_MAX_SCRATCHPAD_BUFS_HI_SHIFT: u8 = 21;
 
 impl CapabilityRegs {
+    /// CAPLENGTH.
+    pub fn len(&self) -> u8 {
+        self.len_ver.read() as u8
+    }
+    /// HCIVERSION.
+    pub fn hci_ver(&self) -> u16 {
+        (self.len_ver.read() >> 16) as u16
+    }
+
     /// Gets the ACS64 bit from HCCParams1.
     pub fn ac64(&self) -> bool {
         self.hcc_params1.readf(HCC_PARAMS1_AC64_BIT)

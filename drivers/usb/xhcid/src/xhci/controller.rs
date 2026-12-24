@@ -114,7 +114,7 @@ impl<const N: usize> Xhci<N> {
         //let page_size = ...
 
         //The operational registers appear immediately after the capability registers.
-        let op_base = address + cap.len.read() as usize;
+        let op_base = address + cap.len() as usize;
         let op = unsafe { &mut *(op_base as *mut OperationalRegs) };
         debug!("OP REGS BASE {:X}", op_base);
 
