@@ -462,34 +462,7 @@ static const struct nvkm_device_tegra_func gv11b_platform_data = {
 	.require_vdd = false,
 };
 
-/*
- * LinuxKPI creates dev->dma_priv for PCI devices only (linux_pci.c, private struct), and lkpi_dma_map_phys()
- * dereferences it: dma_map_page() on a platform device (TTM's pool does this) faults. This mirrors
- * struct linux_dma_priv (must match vendor/.../linux_pci.c) and builds the default tags, as
- * linux_pdev_dma_init() does for a pci_dev. The GPU is not behind an SMMU (CLIENTPD=1): 40-bit DMA, identity.
- */
-struct tegra_dma_priv {
-	uint64_t	dma_mask;
-	bus_dma_tag_t	dmat;
-	uint64_t	dma_coherent_mask;
-	bus_dma_tag_t	dmat_coherent;
-	struct mtx	lock;
-	struct pctrie	ptree;
-};
-int linux_dma_tag_init(struct device *dev, u64 dma_mask);
-int linux_dma_tag_init_coherent(struct device *dev, u64 dma_mask);
-
-static void
-tegra_dma_priv_init(struct device *dev)
-{
-	struct tegra_dma_priv *priv = kzalloc(sizeof(*priv), GFP_KERNEL);
-
-	mtx_init(&priv->lock, "lkpi-priv-dma", NULL, MTX_DEF);
-	pctrie_init(&priv->ptree);
-	dev->dma_priv = priv;
-	linux_dma_tag_init(dev, DMA_BIT_MASK(40));
-	linux_dma_tag_init_coherent(dev, DMA_BIT_MASK(40));
-}
+int lkpi_platform_dma_init(struct device *dev, int bits);
 
 struct platform_device *
 lkpi_tegra_gpu_platform_device(const struct nvkm_device_tegra_func **func)
@@ -505,7 +478,7 @@ lkpi_tegra_gpu_platform_device(const struct nvkm_device_tegra_func **func)
 	if (root_bus != NULL)
 		t->pdev.dev.bsddev = device_add_child(root_bus, "nvgpu", 0);
 	if (t->pdev.dev.bsddev != NULL)
-		tegra_dma_priv_init(&t->pdev.dev);
+		lkpi_platform_dma_init(&t->pdev.dev, 40);
 	*func = &gv11b_platform_data;
 	return &t->pdev;
 }
