@@ -55,7 +55,15 @@ tegra_host_irq_open(unsigned int spi)
 	const char *ph = getenv("TEGRA_GIC_PHANDLE");
 
 	snprintf(path, sizeof(path), "/scheme/irq/phandle-%s/0,%u,4", ph ? ph : "1", spi);
-	return open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	{
+		int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		unsigned long long zero = 0;
+
+		/* The kernel unmasks the line when the current count is acknowledged (0 at open). */
+		if (fd >= 0)
+			(void)!write(fd, &zero, sizeof(zero));
+		return fd;
+	}
 }
 
 int
@@ -110,4 +118,37 @@ tegra_host_smmu_dump(unsigned int sid)
 {
 	smmu_dump_one(0x12000000ULL, sid);
 	smmu_dump_one(0x11000000ULL, sid);
+}
+
+/* Read-only GIC-400 dump (distributor state of two SPIs, CPU interface of the calling CPU). */
+int tegra_gic_cpu_if;	/* 0: distributor only, 1: also GICC */
+
+void
+tegra_host_gic_dump(const char *tag)
+{
+	volatile uint32_t *d = tegra_host_mmio(0x3881000ULL, 0x1000);
+	volatile uint32_t *c = tegra_gic_cpu_if ? tegra_host_mmio(0x3882000ULL, 0x2000) : (volatile uint32_t *)d;
+	static const unsigned int ids[2] = { 102, 226 };	/* SPI 70 (gpu), SPI 194 (eqos) */
+	unsigned int k;
+
+	if (d == NULL || c == NULL) {
+		printf("gic: map failed\n");
+		return;
+	}
+	printf("gic[%s]: GICD_CTLR %#x TYPER %#x\n", tag, d[0], d[4 / 4]);
+	if (tegra_gic_cpu_if)
+		printf("gic[%s]: GICC_CTLR %#x PMR %#x BPR %#x RPR %#x HPPIR %#x\n", tag, c[0], c[4 / 4], c[8 / 4], c[0x14 / 4], c[0x18 / 4]);
+	for (k = 0; k < 2; k++) {
+		unsigned int n = ids[k];
+		uint32_t b = 1u << (n % 32), cfg = (d[(0xc00 + 4 * (n / 16)) / 4] >> (2 * (n % 16))) & 3;
+
+		printf("gic[%s]: INTID %u: enabled %d pending %d active %d | target %#x prio %#x | ICFGR %u (%s)\n", tag, n,
+		    !!(d[(0x100 + 4 * (n / 32)) / 4] & b), !!(d[(0x200 + 4 * (n / 32)) / 4] & b),
+		    !!(d[(0x300 + 4 * (n / 32)) / 4] & b),
+		    (d[(0x800 + (n & ~3u)) / 4] >> (8 * (n & 3))) & 0xff,
+		    (d[(0x400 + (n & ~3u)) / 4] >> (8 * (n & 3))) & 0xff, cfg, cfg & 2 ? "edge" : "level");
+	}
+	munmap((void *)d, 0x1000);
+	if (tegra_gic_cpu_if)
+		munmap((void *)c, 0x2000);
 }

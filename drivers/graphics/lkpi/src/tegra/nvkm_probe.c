@@ -33,6 +33,11 @@ main(int argc, char **argv)
 	struct nvkm_device *device = NULL;
 	int ret;
 
+	if (argc > 2 && strcmp(argv[2], "gicc") == 0) {
+		extern int tegra_gic_cpu_if;
+
+		tegra_gic_cpu_if = 1;
+	}
 	if (argc > 1 && strcmp(argv[1], "smmu") == 0) {
 		extern void tegra_host_smmu_dump(unsigned int sid);
 
@@ -81,7 +86,7 @@ main(int argc, char **argv)
 				printf("nvkm-probe: %-18s [%#08x] = %#x\n", r[i].n, r[i].a, nvkm_rd32(device, r[i].a));
 		}
 	}
-	if (ret == 0 && argc > 2 && strcmp(argv[2], "irq") == 0) {
+	if (ret == 0 && argc > 2 && strncmp(argv[2], "irq", 3) == 0) {
 		extern int nvkm_irq_test(struct nvkm_device *);
 
 		ret = nvkm_device_init_for_test(device);
