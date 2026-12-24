@@ -63,7 +63,11 @@ static HELPER: OnceLock<Mutex<Option<Helper>>> = OnceLock::new();
 
 /// Start the helper if `flag_file` exists. Call while the daemon has only one thread.
 pub fn init(flag_file: &str) {
-    let enabled = std::path::Path::new(flag_file).exists();
+    // The Cadence USB3 controller (TI J721E) is started from the initfs, where there is no /etc flag
+    // file, and its USB disk can be the root: forking the multi-threaded xhcid directly can deadlock
+    // (see above), so the helper is always used there.
+    let cdns = std::env::var("HWD_DT_COMPATIBLE").is_ok_and(|c| c.contains("cdns,usb3"));
+    let enabled = cdns || std::path::Path::new(flag_file).exists();
     if !enabled {
         log::info!("driver spawning: in process (no {flag_file})");
         return;
