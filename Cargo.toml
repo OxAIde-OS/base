@@ -97,6 +97,7 @@ members = [
     "drivers/ti/tiscid",
     "drivers/usb/xhcid",
     "drivers/watchdog/imxwdt",
+    "drivers/watchdog/rtiwdt",
     "drivers/usb/usbctl",
     "drivers/usb/usbhubd",
 

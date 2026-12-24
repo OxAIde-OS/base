@@ -1,0 +1,5 @@
+# TI K3 RTI digital windowed watchdog (J721E main RTI0/RTI1). Rootfs pass. Armed only by /etc/rtiwdt.conf.
+[[drivers]]
+name = "TI K3 RTI watchdog"
+compatible = ["ti,j7-rti-wdt"]
+command = ["rtiwdt"]

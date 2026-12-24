@@ -1,0 +1,16 @@
+[package]
+name = "rtiwdt"
+description = "TI K3 RTI windowed watchdog (ti,j7-rti-wdt) daemon"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+log.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+dt-interface = { path = "../../dt-interface" }
+
+[lints]
+workspace = true
