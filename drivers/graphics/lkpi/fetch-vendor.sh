@@ -44,4 +44,5 @@ if [ -n "$gpl" ]; then
     echo "removed $(echo "$gpl" | wc -l) GPL-only files:"
     echo "$gpl" | sed 's/^/  /'
 fi
+"$(dirname "$0")/apply-patches.sh"
 echo "vendor ready"
