@@ -1,6 +1,9 @@
 //! `rtiwdt`: TI K3 RTI digital windowed watchdog (`ti,j7-rti-wdt`, J721E main RTI0/RTI1).
 //!
-//! Registers (32-bit, TI TRM RTI chapter, public text): `0x90` DWDCTRL (write `0xA98559DA` to
+//! Register offsets, key values and the preload formula were checked against U-Boot's
+//! `drivers/watchdog/rti_wdt.c` (GPL-2.0+, facts only; U-Boot itself arms with reaction NMI,
+//! 50 % window and relies on an R5F firmware to turn the NMI into a reset).
+//! Registers (32-bit): `0x90` DWDCTRL (write `0xA98559DA` to
 //! enable, it cannot be disabled again), `0x94` DWDPRLD (preload, counter ticks = value << 13),
 //! `0x98` WDSTATUS, `0x9c` WDKEY (write `0xE51A` then `0xA35C` to service), `0xa0` DWDCNTR,
 //! `0xa4` WWDRXNCTRL (reaction: `0x5` reset, anything else NMI), `0xa8` WWDSIZECTRL (window:
@@ -185,10 +188,16 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
     };
     rti.dump("before");
-    rti.wr(WWDSIZECTRL, conf.window);
-    rti.wr(WWDRXNCTRL, conf.reaction);
-    rti.wr(DWDPRLD, preload as u32);
-    rti.wr(DWDCTRL, ENABLE_MAGIC);
+    if rti.rd(DWDCTRL) == ENABLE_MAGIC {
+        // Already running (firmware): the preload cannot be changed, only serviced.
+        log::warn!("rtiwdt: already enabled by firmware; keeping its configuration");
+    } else {
+        rti.wr(WWDSIZECTRL, conf.window);
+        rti.wr(WWDRXNCTRL, conf.reaction);
+        rti.wr(DWDPRLD, preload as u32);
+        let _ = rti.rd(WWDSIZECTRL);
+        rti.wr(DWDCTRL, ENABLE_MAGIC);
+    }
     rti.pet();
     rti.dump("armed");
     log::info!(
