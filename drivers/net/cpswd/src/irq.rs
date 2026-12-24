@@ -66,6 +66,28 @@ fn probe() {
     }
 }
 
+/// Optional (file /etc/cpswd-inta-el0-test): ONE EL0 read of the vint's masked-status register, printed before and
+/// after, to learn whether the INTA registers need the kernel call at all (an SError here means yes). Run last, after
+/// the interrupt set-up has been logged.
+fn el0_probe(vint: u32) {
+    if !std::path::Path::new("/etc/cpswd-inta-el0-test").exists() {
+        return;
+    }
+    let phys = INTA_BASE + u64::from(vint) * 0x1000;
+    let p = match unsafe { common::physmap(phys as usize, 0x1000, common::Prot::RW, common::MemoryType::DeviceMemory) } {
+        Ok(p) => p as *const u8,
+        Err(e) => {
+            log::warn!("cpswd: INTA EL0 probe: physmap {phys:#x}: {e}");
+            return;
+        }
+    };
+    eprintln!("cpswd: INTA EL0 probe: reading STATUSM of vint {vint} at {:#x} from EL0", phys + VINT_STATUSM);
+    let v = unsafe { std::ptr::read_volatile(p.add(VINT_STATUSM as usize) as *const u32) };
+    unsafe { std::arch::asm!("dsb sy", "isb") };
+    eprintln!("cpswd: INTA EL0 probe: STATUSM = {v:#x}: EL0 can read the INTA registers");
+    log::info!("cpswd: INTA EL0 probe: STATUSM = {v:#x}: EL0 can read the INTA registers");
+}
+
 pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
     probe();
     let (vint, _) = tisci::range(DEV_INTA, SUBTYPE_IA_VINT)?;
@@ -133,6 +155,7 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
     }
     regs.wr(base + VINT_STATUS_CLEAR, BITS);
     regs.wr(base + VINT_ENABLE_SET, BITS);
+    el0_probe(vint);
     Ok(Irq { file, vint, base, spi, events })
 }
 
