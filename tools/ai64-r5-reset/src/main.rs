@@ -4,6 +4,16 @@
 //! through its own Secure Proxy threads. Also writes a status block (the "mailbox") at the start of its BTCM so
 //! the A72 side (U-Boot `md`) can see that it is alive, even without a UART adapter.
 //!
+//! Heartbeat watchdog (the A72 side is `rtiwdt` in `mode=r5`): the A72 maps this core's BTCM (system address
+//! 0x5e10000 = R5 address 0x41010000) and uses the mailbox words 32..37:
+//! - `MB_WD_COUNT` (A72 writes): a counter the A72 increments every few seconds;
+//! - `MB_WD_TIMEOUT` (A72 writes): seconds without a counter change before the reset (0 = 60, limited to 10..3600);
+//! - `MB_WD_ARM` (A72 writes): `WD_MAGIC` arms (after COUNT and TIMEOUT are set), anything else disarms;
+//! - `MB_WD_STATE` (R5 writes): 0 unarmed, 1 armed, 2 reset sent, 0x80+n send error n;
+//! - `MB_WD_SINCE` (R5 writes): half seconds since the counter last changed; `MB_WD_FIRES`: resets attempted.
+//! Unarmed (Debian, U-Boot) there is no watchdog. The time base is the R5 cycle counter assuming 1 GHz, so
+//! "seconds" are approximate (+-25 %). All mailbox words are cleared when the listener starts.
+//!
 //! Register/ABI facts only from TI's public TISCI user guide and the Secure Proxy layout already used by tiscid.
 #![no_std]
 #![no_main]
@@ -75,6 +85,16 @@ const MB_REPLY: usize = 8; // 8..23: last TISCI reply words (15)
 const MB_UART_RX: usize = 24; // count of bytes received on the UART
 const MB_SYNC_REPLY: usize = 25; // reply type/seq of the SYS_RESET attempt
 const MB_LOOP: usize = 26; // free-running loop counter
+const MB_WD_ARM: usize = 32;
+const MB_WD_COUNT: usize = 33;
+const MB_WD_TIMEOUT: usize = 34;
+const MB_WD_STATE: usize = 35;
+const MB_WD_SINCE: usize = 36;
+const MB_WD_FIRES: usize = 37;
+const MB_WORDS: usize = 64; // the 0x100-byte mailbox
+const WD_MAGIC: u32 = 0x5744_4F47; // "WDOG"
+const WD_TICK: u32 = 500_000_000; // 0.5 s at an assumed 1 GHz R5 clock
+const WD_DEFAULT_S: u32 = 60;
 
 fn mb_set(i: usize, v: u32) {
     unsafe { write_volatile(MAILBOX.add(i), v) }
@@ -225,7 +245,7 @@ const MAGIC: &[u8] = b"RESET-AI64-7F3A";
 
 #[no_mangle]
 extern "C" fn main() -> ! {
-    for i in 0..32 {
+    for i in 0..MB_WORDS {
         mb_set(i, 0);
     }
     mb_set(MB_MAGIC, 0x0A64_0001);
@@ -241,6 +261,13 @@ extern "C" fn main() -> ! {
     let mut matched = 0usize;
     let mut last_hb = cycles();
     let mut seq: u8 = 2;
+    // heartbeat watchdog state
+    let mut wd_armed = false;
+    let mut wd_last_count = 0u32;
+    let mut wd_since = 0u32; // half seconds
+    let mut wd_limit = 0u32; // half seconds
+    let mut wd_fired = false;
+    let mut wd_tick = cycles();
     loop {
         if let Some(b) = uart_get() {
             if b == MAGIC[matched] {
@@ -279,6 +306,51 @@ extern "C" fn main() -> ! {
             seq = seq.wrapping_add(1);
             mb_set(MB_SYNC_REPLY, tisci(MSG_SYS_RESET, 0, seq, true));
             mb_set(MB_STATE, 0x101);
+        }
+        // ---- heartbeat watchdog ----
+        let arm = mb_get(MB_WD_ARM) == WD_MAGIC;
+        if arm && !wd_armed {
+            let t = mb_get(MB_WD_TIMEOUT);
+            let t = if t == 0 { WD_DEFAULT_S } else { t.clamp(10, 3600) };
+            wd_limit = t * 2;
+            wd_last_count = mb_get(MB_WD_COUNT);
+            wd_since = 0;
+            wd_fired = false;
+            wd_armed = true;
+            wd_tick = cycles();
+            mb_set(MB_WD_SINCE, 0);
+            mb_set(MB_WD_STATE, 1);
+            uart_puts("ai64-r5-reset: watchdog armed\r\n");
+        } else if !arm && wd_armed {
+            wd_armed = false;
+            mb_set(MB_WD_STATE, 0);
+            uart_puts("ai64-r5-reset: watchdog disarmed\r\n");
+        }
+        if wd_armed {
+            let c = mb_get(MB_WD_COUNT);
+            if c != wd_last_count {
+                wd_last_count = c;
+                wd_since = 0;
+                wd_fired = false;
+                mb_set(MB_WD_SINCE, 0);
+                mb_set(MB_WD_STATE, 1);
+            }
+            let t = cycles();
+            if t.wrapping_sub(wd_tick) >= WD_TICK {
+                wd_tick = t;
+                wd_since = wd_since.saturating_add(1);
+                mb_set(MB_WD_SINCE, wd_since);
+                // fire once the limit is reached, then retry every 10 s if the reset did not take effect
+                if wd_since >= wd_limit && (!wd_fired || (wd_since - wd_limit) % 20 == 0) {
+                    wd_fired = true;
+                    uart_puts("ai64-r5-reset: watchdog expired, RESET\r\n");
+                    seq = seq.wrapping_add(1);
+                    let r = tisci(MSG_SYS_RESET, 0, seq, true);
+                    mb_set(MB_SYNC_REPLY, r);
+                    mb_set(MB_WD_FIRES, mb_get(MB_WD_FIRES).wrapping_add(1));
+                    mb_set(MB_WD_STATE, if r == 0 { 2 } else { 0x80 + r });
+                }
+            }
         }
         let now = cycles();
         if now.wrapping_sub(last_hb) > 1_000_000_000 {
