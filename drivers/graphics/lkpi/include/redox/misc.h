@@ -100,6 +100,10 @@ typedef void (*shutdown_fn)(void *, int);
 #define RB_NOSYNC 0x004
 #define RB_HALT 0x008
 #define RB_POWEROFF 0x4000
+/* Power policy hooks used by the LinuxKPI reboot.h / power_supply.h wrappers. */
+static inline void shutdown_nice(int howto) { (void)howto; }
+#define POWER_PROFILE_PERFORMANCE 0
+static inline int power_profile_get_state(void) { return POWER_PROFILE_PERFORMANCE; }
 
 /* ---- sysctl(9): no sysctl tree; parameters keep their defaults ---- */
 struct sysctl_oid;
