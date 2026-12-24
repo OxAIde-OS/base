@@ -3,7 +3,7 @@
 //! Resource Manager calls of tiscid), pairs the channels with the MCU CPSW2G PSI-L threads, enables
 //! them, looks at the real-time registers, then tears everything down again. No packets are sent.
 //!
-//! usage: `udma-test [probe|full] [tchan rchan flow]` (default `probe`: power the devices and only READ the
+//! usage: `udma-test [probe|cfg|full] [tchan rchan flow]` (`cfg`: TI-SCI config + ring read-back + teardown, no RT access; default `probe`: power the devices and only READ the
 //! capability, channel RT and ring RT registers, one by one with a trail on stderr; `full` does the whole set-up)
 //!
 //! (old usage line follows) `udma-test [tchan rchan flow]` (defaults 2 2 48: the A72 host's ranges on this board; the
@@ -185,6 +185,14 @@ fn setup(c: &Ctx, done: &mut Done, trt: Mmio, rrt: Mmio, ring_rt: &[Mmio; 4]) ->
     done.pair_rx = true;
     say!("PSI-L paired: tx {:#x} -> {CPSW_DST:#x}, rx {CPSW_SRC:#x} -> {:#x}", c.tx_src, c.rx_dst);
 
+    for (i, ring) in c.rings.iter().enumerate() {
+        let got = std::fs::read_to_string(format!("/scheme/tisci/ring/{ring}")).map(|t| t.trim().to_string());
+        say!("ring {ring} read back through TI-SCI: {} (wanted addr={:#x} count={RING_COUNT} mode=0 size=1)", got.unwrap_or_else(|e| format!("error {e}")), c.ring_phys[i]);
+    }
+    if args_cfg_only() {
+        say!("cfg mode: TI-SCI configuration only, the RT pages are not touched");
+        return Ok(());
+    }
     // All TI-SCI configuration is done and ACKed; only now are the RT pages of exactly these rings and
     // channels touched (the Resource Manager opens their firewalls when it configures them).
     say!("step: all TI-SCI configuration ACKed; reading the RT pages of the configured rings and channels");
@@ -264,7 +272,12 @@ fn teardown(c: &Ctx, done: &Done, trt: Mmio, rrt: Mmio) -> bool {
 }
 
 fn args_full() -> bool {
-    std::env::args().any(|a| a == "full")
+    std::env::args().any(|a| a == "full" || a == "cfg")
+}
+
+/// `cfg`: everything through TI-SCI (config, read-back of the ring configuration, unpair, free) but no RT access.
+fn args_cfg_only() -> bool {
+    std::env::args().any(|a| a == "cfg")
 }
 
 fn run() -> Result<bool, String> {

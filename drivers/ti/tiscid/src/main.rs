@@ -33,6 +33,8 @@ enum Kind {
     Host,
     Rm(u32, u32),
     Ring(u32),
+    Fwl(u32, u32),
+    FwlScan,
     Tchan(u32),
     Rchan(u32),
     Flow(u32),
@@ -116,7 +118,25 @@ impl SciScheme {
                 let (maj, min, rev, desc) = s.version().map_err(map_err)?;
                 Ok(format!("abi={maj}.{min} rev={rev:#x} {desc}\n"))
             }
-            Kind::Ring(_) | Kind::Tchan(_) | Kind::Rchan(_) | Kind::Flow(_) | Kind::Psil => Ok("write-only\n".to_string()),
+            Kind::Ring(i) => {
+                let (addr, count, mode, size, order) = s.ring_get_cfg(NAV_RINGACC, i).map_err(map_err)?;
+                Ok(format!("addr={addr:#x} count={count} mode={mode} size={size} order_id={order}\n"))
+            }
+            Kind::Fwl(id, region) => {
+                let (c, p, start, end) = s.fwl_get(id, region).map_err(map_err)?;
+                Ok(format!("fwl {id:#x} region {region}: control={c:#x} perm=[{:#x},{:#x},{:#x}] start={start:#x} end={end:#x}\n", p[0], p[1], p[2]))
+            }
+            Kind::FwlScan => {
+                // Read-only walk over the firewall ids, region 0; NACKs (no such firewall) are silent.
+                let mut out = String::new();
+                for id in 0..0x1000u32 {
+                    if let Ok((c, p, start, end)) = s.fwl_get(id, 0) {
+                        out.push_str(&format!("fwl {id:#x} region 0: control={c:#x} perm=[{:#x},{:#x},{:#x}] start={start:#x} end={end:#x}\n", p[0], p[1], p[2]));
+                    }
+                }
+                Ok(out)
+            }
+            Kind::Tchan(_) | Kind::Rchan(_) | Kind::Flow(_) | Kind::Psil => Ok("write-only\n".to_string()),
             Kind::Host => Ok(format!("host={}\n", s.host())),
             Kind::Rm(dev, sub) => {
                 let (start, num) = s.resource_range(dev, sub).map_err(map_err)?;
@@ -144,6 +164,8 @@ impl SciScheme {
             Kind::Version => "version".to_string(),
             Kind::Host => "host".to_string(),
             Kind::Ring(i) => format!("ring {i}"),
+            Kind::Fwl(i, r) => format!("fwl {i}/{r}"),
+            Kind::FwlScan => "fwl scan".to_string(),
             Kind::Tchan(i) => format!("tchan {i}"),
             Kind::Rchan(i) => format!("rchan {i}"),
             Kind::Flow(i) => format!("flow {i}"),
@@ -222,6 +244,8 @@ impl SchemeSync for SciScheme {
             ["version"] => Kind::Version,
             ["host"] => Kind::Host,
             ["psil"] => Kind::Psil,
+            ["fwl", "scan"] => Kind::FwlScan,
+            ["fwl", id, region] => Kind::Fwl(parse_id(id).ok_or(Error::new(ENOENT))?, parse_id(region).ok_or(Error::new(ENOENT))?),
             ["ring", i] => Kind::Ring(parse_id(i).ok_or(Error::new(ENOENT))?),
             ["tchan", i] => Kind::Tchan(parse_id(i).ok_or(Error::new(ENOENT))?),
             ["rchan", i] => Kind::Rchan(parse_id(i).ok_or(Error::new(ENOENT))?),

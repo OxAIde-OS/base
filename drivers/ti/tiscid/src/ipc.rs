@@ -19,6 +19,10 @@ pub const MSG_SET_CLOCK_FREQ: u16 = 0x010c;
 pub const MSG_GET_CLOCK_FREQ: u16 = 0x010e;
 pub const MSG_GET_RESOURCE_RANGE: u16 = 0x1500;
 pub const MSG_RM_RING_CFG: u16 = 0x1110;
+/// RM_RING_GET_CFG: the request/response structs are in TI's ti_sci.h, the id is not defined there (0x1111
+/// in the public TISCI documentation, as far as I remember: unverified); a wrong id only gives a NACK.
+pub const MSG_RM_RING_GET_CFG: u16 = 0x1111;
+pub const MSG_FWL_GET: u16 = 0x9001;
 pub const MSG_RM_PSIL_PAIR: u16 = 0x1280;
 pub const MSG_RM_PSIL_UNPAIR: u16 = 0x1281;
 pub const MSG_RM_UDMAP_TX_CH_CFG: u16 = 0x1205;
@@ -354,5 +358,34 @@ impl Sci {
             b[24 + 2 * i..26 + 2 * i].copy_from_slice(&fdq.to_le_bytes());
         }
         self.transfer(MSG_RM_UDMAP_FLOW_CFG, 0, &b).map(|_| ())
+    }
+
+    /// RM_RING_GET_CFG: (addr, count, mode, size, order_id). Request body: nav_id u16 @0, index u16 @2.
+    /// Response body: addr_lo u32 @0, addr_hi u32 @4, count u32 @8, mode u8 @12, size u8 @13, order_id u8 @14.
+    pub fn ring_get_cfg(&mut self, nav: u32, index: u32) -> Result<(u64, u32, u8, u8, u8), Error> {
+        let mut b = [0u8; 4];
+        b[0..2].copy_from_slice(&(nav as u16).to_le_bytes());
+        b[2..4].copy_from_slice(&(index as u16).to_le_bytes());
+        let r = self.transfer(MSG_RM_RING_GET_CFG, 0, &b)?;
+        let b4 = r[5].to_le_bytes();
+        Ok((u64::from(r[2]) | (u64::from(r[3]) << 32), r[4], b4[0], b4[1], b4[2]))
+    }
+
+    /// FWL_GET (0x9001, read-only): `(control, permissions[3], start, end)` of firewall `fwl_id`, region (or
+    /// channel) `region`. Request body: fwl_id u16 @0, region u16 @2, n_permission_regs u32 @4 (3). Response
+    /// body: fwl_id u16 @0, region u16 @2, n_permission_regs u32 @4, control u32 @8, permissions[3] @12,
+    /// start u64 @24, end u64 @32.
+    pub fn fwl_get(&mut self, fwl_id: u32, region: u32) -> Result<(u32, [u32; 3], u64, u64), Error> {
+        let mut b = [0u8; 8];
+        b[0..2].copy_from_slice(&(fwl_id as u16).to_le_bytes());
+        b[2..4].copy_from_slice(&(region as u16).to_le_bytes());
+        b[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let r = self.transfer(MSG_FWL_GET, 0, &b)?;
+        Ok((
+            r[4],
+            [r[5], r[6], r[7]],
+            u64::from(r[8]) | (u64::from(r[9]) << 32),
+            u64::from(r[10]) | (u64::from(r[11]) << 32),
+        ))
     }
 }
