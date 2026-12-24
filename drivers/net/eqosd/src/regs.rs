@@ -15,7 +15,7 @@ pub const MAC_CONFIGURATION_DCRS: u32 = 1 << 9;
 pub const MAC_CONFIGURATION_TE: u32 = 1 << 1;
 pub const MAC_CONFIGURATION_RE: u32 = 1 << 0;
 
-pub const MAC_PACKET_FILTER: u32 = 0x0008;
+pub const MAC_PACKET_FILTER: usize = 0x0008;
 pub const MAC_PACKET_FILTER_PR: u32 = 1 << 0; // promiscuous
 pub const MAC_PACKET_FILTER_PM: u32 = 1 << 4; // pass all multicast
 pub const MAC_PACKET_FILTER_PCF_ALL: u32 = 2 << 6;
