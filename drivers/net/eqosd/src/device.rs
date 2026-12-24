@@ -566,15 +566,27 @@ impl Eqos {
     }
 
     pub fn dump_state(&self) -> String {
+        let d = |i| unsafe { u32::from_le(ptr::read_volatile(self.desc_word(TX_RING_OFF, 0, i))) };
         format!(
-            "dma status {:#x} mac cfg {:#x} tx head {} tail {} rx head {} cur tx {:#x} cur rx {:#x}",
+            "dma status {:#x} dbg {:#x} mac cfg {:#x} tx head {} tail {} rx head {} cur tx {:#x} cur rx {:#x} txctl {:#x} txend {:#x} txbase {:#x} txlen {} mtltx {:#x} mtldbg {:#x} tx0 {:08x} {:08x} {:08x} {:08x}",
             self.rd(DMA_CHAN0_STATUS),
+            self.rd(0x100c),
             self.rd(MAC_CONFIGURATION),
             self.tx_head,
             self.tx_tail,
             self.rx_head,
             self.rd(0x1144),
-            self.rd(0x114c)
+            self.rd(0x114c),
+            self.rd(DMA_CHAN0_TX_CONTROL),
+            self.rd(DMA_CHAN0_TX_END_ADDR),
+            self.rd(DMA_CHAN0_TX_BASE_ADDR),
+            self.rd(DMA_CHAN0_TX_RING_LEN),
+            self.rd(MTL_TXQ0_OPERATION_MODE),
+            self.rd(0x0d08),
+            d(0),
+            d(1),
+            d(2),
+            d(3)
         )
     }
 }
