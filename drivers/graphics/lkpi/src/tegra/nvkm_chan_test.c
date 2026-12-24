@@ -320,7 +320,6 @@ nvkm_irq_test(struct nvkm_device *device)
 		printf("chan-test: irq test %u: PMC pending %#x timer INTR %#x EN %#x\n", i, nvkm_rd32(device, 0x100),
 		    nvkm_rd32(device, 0x9100), nvkm_rd32(device, 0x9140));
 	}
-	tegra_host_gic_dump("stuck");
-	lkpi_tegra_irq_poll = 1;
+	tegra_host_gic_dump("end");
 	return 0;
 }

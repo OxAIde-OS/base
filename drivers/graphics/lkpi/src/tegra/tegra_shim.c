@@ -350,7 +350,7 @@ tegra_irq_thread(void *data)
 }
 
 /* Diagnostic: also run the handler by polling (the handler reads the interrupt status itself). */
-int lkpi_tegra_irq_poll = 1;
+int lkpi_tegra_irq_poll = 0;	/* diagnostic: also run the handler by polling */
 
 static int
 tegra_irq_poll_thread(void *data)

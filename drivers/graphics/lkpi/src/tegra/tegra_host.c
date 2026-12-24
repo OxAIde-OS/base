@@ -4,6 +4,7 @@
  * the text interface of the bpmp scheme served by bpmpd (clk/<id>, reset/<id>, pg/<id>).
  */
 #include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -66,10 +67,23 @@ tegra_host_irq_open(unsigned int spi)
 	}
 }
 
+/*
+ * The irq scheme's read() never blocks: it returns 0 bytes while the count equals the last
+ * acknowledged one. Wait for an event with poll() and read again.
+ */
 int
 tegra_host_irq_wait(int fd, unsigned long long *count)
 {
-	return read(fd, count, sizeof(*count)) == (ssize_t)sizeof(*count) ? 0 : -1;
+	for (;;) {
+		ssize_t r = read(fd, count, sizeof(*count));
+		struct pollfd p = { .fd = fd, .events = POLLIN };
+
+		if (r == (ssize_t)sizeof(*count))
+			return 0;
+		if (r < 0)
+			return -1;
+		(void)poll(&p, 1, 20);
+	}
 }
 
 long
