@@ -234,6 +234,14 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
             log::info!("xhcid: {} dr_mode {:?}: not a host controller, exiting", device.path, mode);
             std::process::exit(0);
         }
+        // The block is powered by the DMSC System Firmware, which U-Boot's
+        // teardown left off: any access faults (SError). Power the wrapper
+        // (TI-SCI device 289 = USB1) and its clocks through tiscid first.
+        // Ids are the J721E ones (power-domains/clocks of usbss1 in the DT).
+        if let Err(e) = tisci_power_usb1() {
+            log::error!("xhcid: cannot power the USB wrapper through tiscid: {e}");
+            std::process::exit(1);
+        }
         // Cadence USBSS OTG block (register map from the controller documentation / U-Boot
         // drd.h facts): DID 0x0, RID 0x4, CAPABILITIES 0x8, CMD 0x10, STS 0x14, STATE 0x18.
         // Firmware (U-Boot `usb start`) may or may not have left the host side running, so
@@ -338,4 +346,34 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     } else {
         daemon_with_context_size::<{ xhci::CONTEXT_32 }>(daemon, pcid_handle)
     }
+}
+
+/// Wait for `/scheme/tisci` (tiscid starts first, but be safe) and bring up
+/// USB1 on the J721E: device 289 on, USB2_REFCLK (clock 15) parented to HFOSC0
+/// (clock 16) and enabled, the low-power clock (3) enabled.
+fn tisci_power_usb1() -> Result<(), String> {
+    use std::io::Write;
+    let start = std::time::Instant::now();
+    while !std::path::Path::new("/scheme/tisci/version").exists() {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            return Err("no /scheme/tisci".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let put = |path: &str, cmd: &str| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new().write(true).open(path).map_err(|e| format!("{path}: {e}"))?;
+        f.write_all(cmd.as_bytes()).map_err(|e| format!("{path} <- {cmd}: {e}"))?;
+        Ok(())
+    };
+    put("/scheme/tisci/dev/289", "on")?;
+    put("/scheme/tisci/clk/289/15", "parent 16")?;
+    put("/scheme/tisci/clk/289/15", "enable")?;
+    put("/scheme/tisci/clk/289/3", "enable")?;
+    for p in ["/scheme/tisci/version", "/scheme/tisci/dev/289", "/scheme/tisci/clk/289/15", "/scheme/tisci/clk/289/3"] {
+        match std::fs::read_to_string(p) {
+            Ok(t) => log::info!("xhcid: {p}: {}", t.trim()),
+            Err(e) => log::warn!("xhcid: {p}: {e}"),
+        }
+    }
+    Ok(())
 }

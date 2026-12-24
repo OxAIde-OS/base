@@ -1,0 +1,20 @@
+[package]
+name = "tiscid"
+description = "TI K3 System Firmware (TI-SCI) client: device power state and clocks over Secure Proxy"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+redox_syscall.workspace = true
+redox-scheme.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+dt-interface = { path = "../../dt-interface" }
+scheme-utils = { path = "../../../scheme-utils" }
+
+[lints]
+workspace = true
