@@ -23,6 +23,12 @@ main(int argc, char **argv)
 	struct nvkm_device *device = NULL;
 	int ret;
 
+	if (argc > 1 && strcmp(argv[1], "smmu") == 0) {
+		extern void tegra_host_smmu_dump(unsigned int sid);
+
+		tegra_host_smmu_dump(2);	/* TEGRA194_SID_GPU */
+		return 0;
+	}
 	printf("nvkm-probe: init\n");
 	lkpi_init();
 	pdev = lkpi_tegra_gpu_platform_device(&func);
@@ -48,6 +54,22 @@ main(int argc, char **argv)
 	if (ret == 0) {
 		printf("nvkm-probe: PMC_BOOT_0 = %#x, chipset %#x (%s)\n", nvkm_rd32(device, 0),
 		    device->chipset, device->chip ? device->chip->name : "?");
+	}
+	if (ret == 0 && argc > 2 && strcmp(argv[2], "init") == 0) {
+		extern int nvkm_device_init(struct nvkm_device *);
+
+		printf("nvkm-probe: nvkm_device_init\n");
+		ret = nvkm_device_init(device);
+		printf("nvkm-probe: nvkm_device_init = %d\n", ret);
+		if (ret == 0) {
+			static const struct { const char *n; u32 a; } r[] = {
+				{ "PMC_ENABLE", 0x200 }, { "PTIMER time0", 0x9400 }, { "PFIFO intr", 0x2100 },
+			};
+			unsigned int i;
+
+			for (i = 0; i < sizeof(r) / sizeof(r[0]); i++)
+				printf("nvkm-probe: %-18s [%#08x] = %#x\n", r[i].n, r[i].a, nvkm_rd32(device, r[i].a));
+		}
 	}
 	exit(ret != 0);
 }

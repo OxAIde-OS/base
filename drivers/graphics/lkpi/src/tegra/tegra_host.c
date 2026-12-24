@@ -69,3 +69,45 @@ tegra_host_irq_ack(int fd, unsigned long long count)
 {
 	(void)!write(fd, &count, sizeof(count));
 }
+
+/*
+ * Read-only dump of an ARM MMU-500 SMMU's global register space 0 (no writes): sCR0/1/2, the ID
+ * registers, the fault status, and every SMR/S2CR entry that matches `sid` (the GPU's stream ID).
+ */
+static void
+smmu_dump_one(unsigned long long base, unsigned int sid)
+{
+	volatile uint32_t *r = tegra_host_mmio(base, 0x1000);
+	uint32_t idr0, n, i, cnt = 0;
+	uint32_t type[4] = { 0, 0, 0, 0 };
+
+	if (r == NULL) {
+		printf("smmu %llx: map failed\n", base);
+		return;
+	}
+	idr0 = r[0x20 / 4];
+	n = idr0 & 0xff;
+	printf("smmu %llx: sCR0 %08x sCR1 %08x sCR2 %08x sACR %08x\n", base, r[0], r[1], r[2], r[0x10 / 4]);
+	printf("smmu %llx: sIDR0 %08x sIDR1 %08x sIDR2 %08x (NUMSMRG %u)\n", base, idr0, r[0x24 / 4], r[0x28 / 4], n);
+	printf("smmu %llx: sGFSR %08x sGFSYNR0 %08x GBPA %08x\n", base, r[0x48 / 4], r[0x50 / 4], r[0x44 / 4]);
+	for (i = 0; i < n && i < 128; i++) {
+		uint32_t smr = r[(0x800 + 4 * i) / 4], s2cr = r[(0xc00 + 4 * i) / 4];
+
+		type[(s2cr >> 16) & 3]++;
+		if ((smr >> 31) && ((sid ^ (smr & 0x7fff)) & ~((smr >> 16) & 0x7fff)) == 0) {
+			printf("smmu %llx: SMR[%u] %08x S2CR[%u] %08x  matches SID %u (S2CR type %u: 0 translate, 1 bypass, 2 fault)\n",
+			    base, i, smr, i, s2cr, sid, (s2cr >> 16) & 3);
+			cnt++;
+		}
+	}
+	printf("smmu %llx: %u matching entries for SID %u; S2CR types over %u groups: translate %u bypass %u fault %u\n",
+	    base, cnt, sid, n, type[0], type[1], type[2]);
+	munmap((void *)r, 0x1000);
+}
+
+void
+tegra_host_smmu_dump(unsigned int sid)
+{
+	smmu_dump_one(0x12000000ULL, sid);
+	smmu_dump_one(0x11000000ULL, sid);
+}
