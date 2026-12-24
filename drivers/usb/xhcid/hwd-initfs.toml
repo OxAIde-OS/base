@@ -1,0 +1,6 @@
+# Cadence USB3 (TI J721E usb1) started from the initfs so that a USB disk can be the root filesystem.
+# Needs tiscid (hwd-initfs.toml of tiscid) for power, clocks and the SERDES lane.
+[[drivers]]
+name = "xHCI (Cadence USB3)"
+compatible = ["cdns,usb3"]
+command = ["xhcid"]

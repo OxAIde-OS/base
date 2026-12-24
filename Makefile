@@ -42,9 +42,11 @@ endif
 ifeq ($(TARGET),aarch64-unknown-redox)
 	INITFS_BINS += bcm2835-sdhcid
 	# devicetree platform drivers (started by hwd from hwd.d/*.toml)
-	DRIVERS_BINS += pl061d genetd cpswd dpaad imxwdt rtiwdt tiscid udma-test
+	DRIVERS_BINS += pl061d genetd cpswd dpaad imxwdt rtiwdt udma-test
 	# SD card (root filesystem): from the initfs hwd.d (hwd-initfs.toml)
 	INITFS_DRIVERS_BINS += sdhcid zynqmp-gpiod wilcd bwfmd
+	# TI K3: tiscid (power/clocks) and the Cadence USB3 xHCI (usb1 root disk) from the initfs hwd.d
+	INITFS_DRIVERS_BINS += tiscid
 endif
 
 # i915d links drivers/graphics/lkpi/out/liblkpi.a, built for x86_64 by
