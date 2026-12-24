@@ -3,7 +3,10 @@
 //! Resource Manager calls of tiscid), pairs the channels with the MCU CPSW2G PSI-L threads, enables
 //! them, looks at the real-time registers, then tears everything down again. No packets are sent.
 //!
-//! usage: `udma-test [tchan rchan flow]` (defaults 2 2 48: the A72 host's ranges on this board; the
+//! usage: `udma-test [probe|full] [tchan rchan flow]` (default `probe`: power the devices and only READ the
+//! capability, channel RT and ring RT registers, one by one with a trail on stderr; `full` does the whole set-up)
+//!
+//! (old usage line follows) `udma-test [tchan rchan flow]` (defaults 2 2 48: the A72 host's ranges on this board; the
 //! completion rings are GP rings 96 and 97). Prints `UDMA-TEST RESULT: PASS` or `FAIL`.
 //!
 //! Register facts: J721E TRM (UDMAP and ring accelerator chapters); the channel enable/teardown
@@ -54,11 +57,17 @@ fn map(addr: u64, size: u64) -> Result<*mut u8, String> {
     Ok(unsafe { (p as *mut u8).add((addr - base) as usize) })
 }
 
+/// Register access followed by a barrier, so that a bus error is taken at (or very near) the faulting access.
 fn rd(p: *mut u8, off: usize) -> u32 {
-    unsafe { ptr::read_volatile(p.add(off) as *const u32) }
+    let v = unsafe { ptr::read_volatile(p.add(off) as *const u32) };
+    unsafe { std::arch::asm!("dsb sy", "isb") };
+    v
 }
 fn wr(p: *mut u8, off: usize, v: u32) {
-    unsafe { ptr::write_volatile(p.add(off) as *mut u32, v) }
+    unsafe {
+        ptr::write_volatile(p.add(off) as *mut u32, v);
+        std::arch::asm!("dsb sy", "isb");
+    }
 }
 
 fn put(path: &str, cmd: &str) -> Result<(), String> {
@@ -66,8 +75,41 @@ fn put(path: &str, cmd: &str) -> Result<(), String> {
     f.write_all(cmd.as_bytes()).map_err(|e| format!("{path} <- {cmd}: {e}"))
 }
 
+/// Unbuffered (stderr), so that a crash leaves a trail.
 macro_rules! say {
-    ($($a:tt)*) => {{ println!($($a)*); }};
+    ($($a:tt)*) => {{ eprintln!($($a)*); }};
+}
+
+/// The MCU NAVSS (0xe8), ringacc (0xeb), UDMAP (0xec) and CPSW2G (0x12) TI-SCI devices. U-Boot leaves them
+/// powered, but ExitBootServices-style hand-over may switch them off: on step 2's first run the first
+/// UDMAP MMIO access ended in an asynchronous SError. Nothing is touched before all four report `hw=1`.
+const DEVICES: [u32; 4] = [0xe8, 0xeb, 0xec, 0x12];
+
+fn power_up() -> Result<(), String> {
+    for id in DEVICES {
+        let path = format!("/scheme/tisci/dev/{id}");
+        say!("power: device {id:#x} before: {}", std::fs::read_to_string(&path).map(|t| t.trim().to_string()).unwrap_or_else(|e| e.to_string()));
+        put(&path, "on")?;
+    }
+    for id in DEVICES {
+        let path = format!("/scheme/tisci/dev/{id}");
+        let mut state = String::new();
+        for _ in 0..100 {
+            state = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+            if state.contains("hw=1") {
+                break;
+            }
+            sleep(Duration::from_millis(5));
+        }
+        say!("power: device {id:#x} after: {}", state.trim());
+        if !state.contains("hw=1") {
+            return Err(format!("device {id:#x} is not on ({}); not touching any register", state.trim()));
+        }
+    }
+    // The CPSW2G functional clock (device 0x12, clock 0x16): needed for its PSI-L threads to answer.
+    put("/scheme/tisci/clk/0x12/0x16", "enable")?;
+    say!("power: cpsw fck: {}", std::fs::read_to_string("/scheme/tisci/clk/0x12/0x16").unwrap_or_default().trim());
+    Ok(())
 }
 
 #[derive(Default)]
@@ -110,7 +152,11 @@ fn setup(c: &Ctx, done: &mut Done, trt: *mut u8, rrt: *mut u8, ring_rt: &[*mut u
         )?;
         done.rings[i] = true;
     }
-    say!("rings configured: {:?}, occupancy {:?}", c.rings, ring_rt.map(|r| rd(r, RING_OCC)));
+    say!("rings configured through TI-SCI (all ACKed): {:?}", c.rings);
+    for (i, r) in ring_rt.iter().enumerate() {
+        say!("step: reading ring {} occupancy", c.rings[i]);
+        say!("ring {} occupancy {}", c.rings[i], rd(*r, RING_OCC));
+    }
     put(&format!("/scheme/tisci/tchan/{}", c.tchan), &format!("cfg type=2 fetch={FETCH_WORDS} cq={}", c.rings[1]))?;
     done.tchan_cfg = true;
     put(
@@ -130,6 +176,7 @@ fn setup(c: &Ctx, done: &mut Done, trt: *mut u8, rrt: *mut u8, ring_rt: &[*mut u
     done.pair_rx = true;
     say!("PSI-L paired: tx {:#x} -> {CPSW_DST:#x}, rx {CPSW_SRC:#x} -> {:#x}", c.tx_src, c.rx_dst);
 
+    say!("step: enabling the channels");
     // Clear any stale state (as U-Boot's stop_hard), then enable: RX channel first, TX peer before TX channel.
     wr(trt, RT_CTL, 0);
     wr(trt, RT_PEER_EN, 0);
@@ -150,12 +197,15 @@ fn setup(c: &Ctx, done: &mut Done, trt: *mut u8, rrt: *mut u8, ring_rt: &[*mut u
     if (tc | rc) & 1 != 0 {
         return Err("a channel reports the error bit".into());
     }
-    say!("rings after enable: occupancy {:?}", ring_rt.map(|r| rd(r, RING_OCC)));
+    for (i, r) in ring_rt.iter().enumerate() {
+        say!("ring {} occupancy {}", c.rings[i], rd(*r, RING_OCC));
+    }
     Ok(())
 }
 
 fn teardown(c: &Ctx, done: &Done, trt: *mut u8, rrt: *mut u8) -> bool {
     let mut ok = true;
+    say!("step: teardown");
     if done.tx_en {
         wr(trt, RT_CTL, CTL_EN | CTL_TDOWN);
         let cleared = wait_clear(trt, RT_CTL, CTL_EN);
@@ -196,6 +246,10 @@ fn teardown(c: &Ctx, done: &Done, trt: *mut u8, rrt: *mut u8) -> bool {
     ok
 }
 
+fn args_full() -> bool {
+    std::env::args().any(|a| a == "full")
+}
+
 fn run() -> Result<bool, String> {
     let args: Vec<u32> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
     let (tchan, rchan, flow) = (
@@ -205,6 +259,8 @@ fn run() -> Result<bool, String> {
     );
     let host = std::fs::read_to_string("/scheme/tisci/host").map_err(|e| format!("tiscid not running: {e}"))?;
     say!("tiscid {}", host.trim());
+    power_up()?;
+    say!("step: reading the UDMAP capability registers");
     let gcfg = map(GCFG, 0x100)?;
     let (cap2, cap3) = (rd(gcfg, 0x28), rd(gcfg, 0x2c));
     let (tcnt, ecnt, rcnt) = (cap2 & 0x1ff, (cap2 >> 9) & 0x1ff, (cap2 >> 18) & 0x1ff);
@@ -233,7 +289,16 @@ fn run() -> Result<bool, String> {
         tx_src: UDMA_PSIL_BASE + tchan,
         rx_dst: (UDMA_PSIL_BASE + rchan) | 0x8000,
     };
+    say!("step: reading the channel RT registers");
     say!("before: tchanrt CTL {:#x} PEER {:#x}, rchanrt CTL {:#x} PEER {:#x}", rd(trt, RT_CTL), rd(trt, RT_PEER_EN), rd(rrt, RT_CTL), rd(rrt, RT_PEER_EN));
+    if !args_full() {
+        for (i, r) in ring_rt.iter().enumerate() {
+            say!("step: reading ring {} occupancy (probe)", c.rings[i]);
+            say!("ring {} occupancy {}", c.rings[i], rd(*r, RING_OCC));
+        }
+        say!("probe done; run `udma-test full` for the set-up");
+        return Ok(true);
+    }
     let mut done = Done::default();
     let r = setup(&c, &mut done, trt, rrt, &ring_rt);
     if let Err(e) = &r {
