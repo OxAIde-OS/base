@@ -9,12 +9,19 @@
 //! `0xa4` WWDRXNCTRL (reaction: `0x5` reset, anything else NMI), `0xa8` WWDSIZECTRL (window:
 //! `0x5` = 100 %, `0x50` 50 %, `0x500` 25 %, ...).
 //!
-//! Never armed by default: the watchdog cannot be stopped once enabled. The daemon reads
-//! `/etc/rtiwdt.conf` (`key=value` lines): `arm=<unit address, e.g. 2200000>` (or `all`) arms
-//! that RTI instance; `timeout=<s>` (default 60); `reaction=reset|nmi` (default reset);
-//! `window=100|50|25` (default 100). Without `arm=` it only logs the registers and exits.
-//! After arming, the watchdog is petted every `timeout/6` s until `/tmp/rtiwdt-stop` appears
-//! (then it stops, so the expiry can be tested) or the daemon dies.
+//! On the AI-64 an RTI expiry does not reset the board (measured), so the default mode is `r5`: a
+//! heartbeat to the Cortex-R5F listener (`tools/ai64-r5-reset`), which sends TISCI SYS_RESET when the
+//! counter stops. The RTI code is kept (`mode=rti`) but is off unless asked for.
+//!
+//! Never armed by default. The daemon reads `/etc/rtiwdt.conf` (`key=value` lines):
+//! `arm=<unit address, e.g. 2200000>` (or `all`) selects the hwd instance that runs the watchdog
+//! (hwd starts one per RTI node); `mode=r5|rti` (default r5); `timeout=<s>` (default 60);
+//! r5 mode: `r5_btcm=<hex system address of the R5F BTCM>` (default 0x5e10000, R5F address 0x41010000
+//! with loczrama = 1); rti mode: `reaction=reset|nmi` (default reset), `window=100|50|25` (default 100).
+//! Without `arm=` it only logs and exits. r5 mode does nothing (and exits) if the listener's mailbox magic is
+//! absent, so Debian/U-Boot-only boots and boots without the R5F program are never at risk.
+//! After arming, it is petted every few seconds until `/tmp/rtiwdt-stop` appears (then it stops, so
+//! the expiry can be tested) or the daemon dies.
 //!
 //! The functional clock and power domain come from the DT (`power-domains`, `clocks`,
 //! `assigned-clocks`/`assigned-clock-parents`) through `tiscid`.
@@ -42,6 +49,18 @@ const PRELOAD_SHIFT: u32 = 13;
 const PRELOAD_MAX: u64 = 0xfff;
 const REACTION_RESET: u32 = 0x5;
 const REACTION_NMI: u32 = 0xa;
+
+// R5F listener mailbox (tools/ai64-r5-reset), words in the BTCM
+const R5_BTCM: u64 = 0x5e1_0000;
+const MB_MAGIC: usize = 0;
+const MB_MAGIC_VAL: u32 = 0x0A64_0001;
+const MB_WD_ARM: usize = 32;
+const MB_WD_COUNT: usize = 33;
+const MB_WD_TIMEOUT: usize = 34;
+const MB_WD_STATE: usize = 35;
+const MB_WD_SINCE: usize = 36;
+const MB_WD_FIRES: usize = 37;
+const WD_MAGIC: u32 = 0x5744_4F47;
 
 const CONF: &str = "/etc/rtiwdt.conf";
 const STOP_FLAG: &str = "/tmp/rtiwdt-stop";
@@ -126,19 +145,23 @@ fn power_and_clock(device: &DtDevice) -> Result<u64, String> {
 
 struct Conf {
     arm: String,
+    rti: bool,
+    r5_btcm: u64,
     timeout: u64,
     reaction: u32,
     window: u32,
 }
 
 fn read_conf() -> Conf {
-    let mut c = Conf { arm: String::new(), timeout: 60, reaction: REACTION_RESET, window: 0x5 };
+    let mut c = Conf { arm: String::new(), rti: false, r5_btcm: R5_BTCM, timeout: 60, reaction: REACTION_RESET, window: 0x5 };
     let Ok(text) = std::fs::read_to_string(CONF) else { return c };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim();
         match k.trim() {
             "arm" => c.arm = v.to_string(),
+            "mode" => c.rti = v == "rti",
+            "r5_btcm" => c.r5_btcm = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(c.r5_btcm),
             "timeout" => c.timeout = v.parse().unwrap_or(c.timeout),
             "reaction" => c.reaction = if v == "nmi" { REACTION_NMI } else { REACTION_RESET },
             "window" => {
@@ -154,6 +177,64 @@ fn read_conf() -> Conf {
     c
 }
 
+/// Tell hwd we are up without panicking when nobody listens (started by hand, or hwd gone).
+fn ready(d: daemon::Daemon) {
+    use std::os::fd::FromRawFd;
+    let mut f = unsafe { std::fs::File::from_raw_fd(d.into_raw_fd()) };
+    let _ = f.write_all(&[0]);
+}
+
+fn run_r5(conf: &Conf, d: daemon::Daemon) -> ! {
+    let base = match unsafe {
+        common::physmap(conf.r5_btcm as usize, 0x1000, common::Prot::RW, common::MemoryType::DeviceMemory)
+    } {
+        Ok(p) => p as *mut u8,
+        Err(e) => {
+            log::error!("rtiwdt: physmap {:#x}: {e}", conf.r5_btcm);
+            ready(d);
+            std::process::exit(1);
+        }
+    };
+    let rd = |i: usize| unsafe { ptr::read_volatile(base.add(i * 4) as *const u32) };
+    let wr = |i: usize, v: u32| unsafe { ptr::write_volatile(base.add(i * 4) as *mut u32, v) };
+    let magic = rd(MB_MAGIC);
+    if magic != MB_MAGIC_VAL {
+        log::warn!("rtiwdt: no R5F listener at {:#x} (mailbox word 0 = {magic:#x}); not arming", conf.r5_btcm);
+        ready(d);
+        std::process::exit(0);
+    }
+    let timeout = conf.timeout.clamp(10, 3600) as u32;
+    let mut count = rd(MB_WD_COUNT).wrapping_add(1);
+    wr(MB_WD_TIMEOUT, timeout);
+    wr(MB_WD_COUNT, count);
+    wr(MB_WD_ARM, WD_MAGIC);
+    let start = Instant::now();
+    while rd(MB_WD_STATE) != 1 && start.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    log::info!(
+        "rtiwdt: R5F heartbeat armed: timeout {timeout} s, listener state {} (1 = armed), since {}",
+        rd(MB_WD_STATE),
+        rd(MB_WD_SINCE)
+    );
+    ready(d);
+    let interval = Duration::from_secs((timeout as u64 / 6).clamp(1, 5));
+    let mut stopped = false;
+    loop {
+        thread::sleep(interval);
+        if Path::new(STOP_FLAG).exists() {
+            if !stopped {
+                log::warn!("rtiwdt: {STOP_FLAG} present: heartbeat stopped; the R5F should reset the board in about {timeout} s");
+                stopped = true;
+            }
+            log::info!("rtiwdt: stopped: listener state {:#x}, since {} half s, fires {}", rd(MB_WD_STATE), rd(MB_WD_SINCE), rd(MB_WD_FIRES));
+            continue;
+        }
+        count = count.wrapping_add(1);
+        wr(MB_WD_COUNT, count);
+    }
+}
+
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("misc", "watchdog", "rtiwdt", common::output_level(), common::file_level());
     let device = DtDevice::from_env().expect("rtiwdt: no HWD_DT_PATH");
@@ -162,28 +243,31 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let armed = conf.arm == "all" || (!unit.is_empty() && conf.arm == unit);
     log::info!("rtiwdt: {} (arm in {CONF}: {:?}) -> {}", device.path, conf.arm, if armed { "arming" } else { "not armed" });
     if !armed {
-        daemon.ready();
+        ready(daemon);
         std::process::exit(0);
+    }
+    if !conf.rti {
+        run_r5(&conf, daemon);
     }
     let rate = match power_and_clock(&device) {
         Ok(r) if r > 0 => r,
         other => {
             log::error!("rtiwdt: clock: {other:?}; not arming");
-            daemon.ready();
+            ready(daemon);
             std::process::exit(1);
         }
     };
     let preload = (conf.timeout * rate) >> PRELOAD_SHIFT;
     if preload == 0 || preload > PRELOAD_MAX {
         log::error!("rtiwdt: timeout {} s at {rate} Hz gives preload {preload} (max {PRELOAD_MAX}); not arming", conf.timeout);
-        daemon.ready();
+        ready(daemon);
         std::process::exit(1);
     }
     let rti = match unsafe { device.map_reg(0) } {
         Ok(b) => Rti(b),
         Err(e) => {
             log::error!("rtiwdt: {e}");
-            daemon.ready();
+            ready(daemon);
             std::process::exit(1);
         }
     };
@@ -206,7 +290,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         conf.window,
         if conf.reaction == REACTION_RESET { "reset" } else { "nmi" }
     );
-    daemon.ready();
+    ready(daemon);
 
     let interval = Duration::from_secs((conf.timeout / 6).max(1));
     loop {
@@ -225,5 +309,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
 fn main() {
     common::init();
-    daemon::Daemon::new(daemon);
+    if std::env::var_os("INIT_NOTIFY").is_some() {
+        daemon::Daemon::new(daemon);
+    } else {
+        // started by hand: no notify pipe
+        daemon::Daemon::new_unsupervised(daemon);
+    }
 }
