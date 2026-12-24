@@ -13,6 +13,7 @@
 #include <redox/nouveau_compat.h>
 
 #include "nouveau_drv.h"
+#include <engine/gr.h>
 
 extern int printf(const char *, ...);
 void lkpi_init(void);
@@ -50,6 +51,15 @@ nouveaud_init(int power_cycle)
 	}
 	nvd_dev = dev;
 	printf("nouveaud: drm device up (%p)\n", dev);
+	{
+		struct nvkm_gr *gr = nvxx_gr(nouveau_drm(dev));
+
+		/* nvkm initialises an engine on its first user. NVK reads GRAPH_UNITS (GPC/TPC/ROP counts, set by the GR
+		 * engine's oneinit) before it creates any GR object, so keep GR referenced for the daemon's lifetime. */
+		if (gr != NULL)
+			nvkm_engine_ref(&gr->engine);
+
+	}
 	return 0;
 }
 

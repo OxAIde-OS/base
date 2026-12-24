@@ -39,6 +39,23 @@ struct GemInfo {
 }
 const DRM_NOUVEAU_GEM_INFO_NR: u32 = 0x84;
 
+/// DRM_COMMAND_BASE + DRM_NOUVEAU_NVIF: nvif ioctls (device/object NEW, MTHD, SCLASS, DEL). The struct is a header plus
+/// whatever the nvif method carries, so the size varies per call; none of them hold pointers (the data is inline).
+const NVIF_NR: u8 = 0x47;
+const NVIF_MAX: usize = 64 << 10;
+
+fn nvif_layout(size: usize) -> Option<&'static Layout> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<usize, &'static Layout>>> = Mutex::new(None);
+    if size == 0 || size > NVIF_MAX {
+        return None;
+    }
+    let mut g = CACHE.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    Some(*m.entry(size).or_insert_with(|| Box::leak(Box::new(Layout { nr: NVIF_NR, size, ptrs: &[] }))))
+}
+
 struct Nouveau;
 
 impl RenderDriver for Nouveau {
@@ -49,6 +66,9 @@ impl RenderDriver for Nouveau {
     const BLOCKING_WORKERS: bool = true;
 
     fn layout(nr: u8, size: usize) -> Option<&'static Layout> {
+        if nr == NVIF_NR {
+            return nvif_layout(size);
+        }
         nouveau_layouts::layout(nr, size).or_else(|| drm_render::generic::generic_layout(nr, size))
     }
 
@@ -63,6 +83,10 @@ impl RenderDriver for Nouveau {
             }
             _ => Ok(()),
         }
+    }
+
+    fn max_bytes(nr: u32, _size: usize) -> usize {
+        if nr == u32::from(NVIF_NR) { NVIF_MAX } else { drm_render::layout::MAX_ARRAY }
     }
 
     fn is_device_query(nr: u32) -> bool {
@@ -176,11 +200,120 @@ mod client {
         Ok(())
     }
 
+
+    fn ioctl_sz(fd: &libredox::Fd, nr: u32, size: usize, p: &mut [u8]) -> Result<(), String> {
+        let cmd = (3u32 << 30) | ((size as u32) << 16) | (u32::from(b'd') << 8) | nr;
+        fd.call_rw(p, syscall::CallFlags::empty(), &[u64::from(cmd)]).map(|_| ()).map_err(|e| format!("ioctl {nr:#x}: {e}"))
+    }
+
+    /// What Mesa's NVK winsys does at device and context creation (nouveau_ws_device_new, nouveau_ws_context_create),
+    /// byte for byte, over the render node.
+    fn nvk() -> Result<(), String> {
+        let fd = libredox::Fd::open(NODE, libredox::flag::O_RDWR, 0).map_err(|e| format!("{NODE}: {e}"))?;
+        // drmGetVersion: the struct, then three 64-byte buffers it points into (payload offsets)
+        let mut v = vec![0u8; 64 + 3 * 64];
+        for (i, at) in [(0usize, 16usize), (1, 32), (2, 48)] {
+            put(&mut v, at, 64, 8);
+            put(&mut v, at + 8, (64 + 64 * i) as u64, 8);
+        }
+        ioctl_sz(&fd, 0x00, 64, &mut v)?;
+        let nl = get(&v, 16, 8) as usize;
+        println!("nvk-test: VERSION {}.{}.{} name {:?}", get(&v, 0, 4), get(&v, 4, 4), get(&v, 8, 4), String::from_utf8_lossy(&v[64..64 + nl.min(64)]));
+        for (name, param) in [("PCI_DEVICE", 4u64), ("PCI_VENDOR", 3), ("GRAPH_UNITS", 13), ("EXEC_PUSH_MAX", 17), ("HAS_VMA_TILEMODE", 20), ("VRAM_USED", 19)] {
+            let mut gp = [0u8; 16];
+            put(&mut gp, 0, param, 8);
+            match ioctl(&fd, 0x40, &mut gp) {
+                Ok(()) => println!("nvk-test: GETPARAM {name} = {:#x}", get(&gp, 8, 8)),
+                Err(e) => println!("nvk-test: GETPARAM {name}: {e}"),
+            }
+        }
+        let mut vi = [0u8; 16];
+        put(&mut vi, 0, 1 << 39, 8);
+        put(&mut vi, 8, 1 << 39, 8);
+        ioctl(&fd, 0x50, &mut vi)?;
+        println!("nvk-test: VM_INIT kernel range 1<<39 + 1<<39 ok");
+        // nvif: device NEW { ioctl hdr(24) | new_v0(32) | nv_device_v0(16) }
+        let dev_obj = 0x1000u64;
+        let mut a = [0u8; 72];
+        a[1] = 2; // NEW
+        a[6] = 0xff; // owner ANY
+        put(&mut a, 16, 0, 8);
+        a[24 + 7] = 0; // route NVIF
+        put(&mut a, 24 + 8, dev_obj, 8); // token
+        put(&mut a, 24 + 16, dev_obj, 8); // object
+        put(&mut a, 24 + 28, 0x0080, 4); // oclass NV_DEVICE
+        put(&mut a, 56 + 8, u64::MAX, 8); // device = ~0
+        ioctl(&fd, 0x47, &mut a)?;
+        println!("nvk-test: NVIF device NEW ok");
+        let mut i = [0u8; 24 + 8 + 104];
+        i[1] = 4; // MTHD
+        i[6] = 0xff;
+        put(&mut i, 16, dev_obj, 8);
+        // mthd_v0: version 0, method 0 (NV_DEVICE_V0_INFO)
+        ioctl(&fd, 0x47, &mut i)?;
+        let inf = &i[32..];
+        let name = String::from_utf8_lossy(&inf[40..40 + 64]).trim_end_matches('\0').to_string();
+        println!("nvk-test: NVIF device INFO platform {} chipset {:#x} family {} ram_user {:#x} name {name:?}", inf[1], get(inf, 2, 2), inf[5], get(inf, 16, 8));
+        let mut ca = [0u8; 88];
+        ioctl(&fd, 0x42, &mut ca)?;
+        let chan = get(&ca, 8, 4);
+        println!("nvk-test: CHANNEL_ALLOC channel {chan}");
+        let mut sc = [0u8; 24 + 8 + 16 * 8];
+        sc[1] = 1; // SCLASS
+        sc[7] = 0xff; // route hidden
+        put(&mut sc, 8, chan, 8); // token = channel
+        sc[24 + 1] = 16; // count
+        ioctl(&fd, 0x47, &mut sc)?;
+        let count = sc[25] as usize;
+        let classes: Vec<u32> = (0..16).map(|k| get(&sc, 32 + 8 * k, 4) as u32).collect();
+        println!("nvk-test: NVIF sclass count {count}: {:x?}", &classes[..count.min(16)]);
+        let find = |ty: u32| classes.iter().copied().filter(|c| c & 0xff == ty).max().unwrap_or(0);
+        for (what, ty, alt) in [("eng2d", 0x2du32, 0u32), ("m2mf", 0x40, 0x39), ("copy", 0xb5, 0), ("eng3d", 0x97, 0), ("compute", 0xc0, 0)] {
+            let mut cls = find(ty);
+            if cls == 0 && alt != 0 {
+                cls = find(alt);
+            }
+            if cls == 0 {
+                println!("nvk-test: subchan {what}: NO CLASS (NVK passes oclass 0 and nouveau_ws_subchan_alloc returns -EINVAL)");
+                continue;
+            }
+            let mut n = [0u8; 24 + 32];
+            n[1] = 2;
+            n[6] = 0xff;
+            n[7] = 0xff; // route hidden
+            put(&mut n, 8, chan, 8);
+            let obj = 0x2000 + u64::from(cls);
+            put(&mut n, 24 + 8, obj, 8);
+            put(&mut n, 24 + 16, obj, 8);
+            put(&mut n, 24 + 24, (0xbeef + chan) << 16 | u64::from(cls & 0xffff), 4);
+            n[24 + 7] = 0; // new.route NVIF
+            put(&mut n, 24 + 28, u64::from(cls), 4);
+            match ioctl(&fd, 0x47, &mut n) {
+                Ok(()) => println!("nvk-test: subchan {what} class {cls:#x}: ok"),
+                Err(e) => println!("nvk-test: subchan {what} class {cls:#x}: {e}"),
+            }
+        }
+        let mut gp = [0u8; 16];
+        put(&mut gp, 0, 13, 8);
+        ioctl(&fd, 0x40, &mut gp)?;
+        println!("nvk-test: GETPARAM GRAPH_UNITS after the subchannels = {:#x}", get(&gp, 8, 8));
+        Ok(())
+    }
+
     fn args_has(a: &str) -> bool {
         std::env::args().any(|x| x == a)
     }
 
     pub fn main() -> ! {
+        if args_has("--nvk") {
+            match nvk() {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    println!("nvk-test: FAIL: {e}");
+                    std::process::exit(1)
+                }
+            }
+        }
         match run() {
             Ok(()) => std::process::exit(0),
             Err(e) => {

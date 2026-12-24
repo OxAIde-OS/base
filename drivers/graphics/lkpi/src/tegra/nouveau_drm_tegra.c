@@ -850,6 +850,12 @@ const unsigned int nouveau_tegra_num_ioctls = ARRAY_SIZE(nouveau_ioctls);
 static long
 nouveau_tegra_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+	struct drm_file *filp = file->private_data;
+
+	/* The nvif ioctl is not in the DRM ioctl table (nouveau_drm_ioctl special-cases it): Mesa's NVK uses it for
+	 * the device info, the class list and subchannel objects. */
+	if (_IOC_NR(cmd) - DRM_COMMAND_BASE == DRM_NOUVEAU_NVIF)
+		return nouveau_abi16_ioctl(filp, (void __user *)arg, _IOC_SIZE(cmd));
 	return drm_ioctl(file, cmd, arg);
 }
 
