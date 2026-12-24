@@ -27,6 +27,11 @@ use std::time::Duration;
 
 use common::dma::Dma;
 
+/// Unbuffered (stderr), so that a crash leaves a trail.
+macro_rules! say {
+    ($($a:tt)*) => {{ eprintln!($($a)*); }};
+}
+
 const GCFG: u64 = 0x285c_0000;
 const TCHANRT: u64 = 0x2aa0_0000;
 const RCHANRT: u64 = 0x2a80_0000;
@@ -86,11 +91,6 @@ fn wr(m: Mmio, off: usize, v: u32) {
 fn put(path: &str, cmd: &str) -> Result<(), String> {
     let mut f = OpenOptions::new().write(true).open(path).map_err(|e| format!("open {path}: {e}"))?;
     f.write_all(cmd.as_bytes()).map_err(|e| format!("{path} <- {cmd}: {e}"))
-}
-
-/// Unbuffered (stderr), so that a crash leaves a trail.
-macro_rules! say {
-    ($($a:tt)*) => {{ eprintln!($($a)*); }};
 }
 
 /// The MCU NAVSS (0xe8), ringacc (0xeb), UDMAP (0xec) and CPSW2G (0x12) TI-SCI devices. U-Boot leaves them
