@@ -19,6 +19,8 @@
 #include <nvif/if0020.h>
 #include <nvif/if0021.h>
 
+extern int lkpi_tegra_dma_trace;
+extern unsigned long long lkpi_host_virt_to_phys(const void *);
 static struct nvkm_client *cl;
 static u64 next_id = 1;
 
@@ -85,6 +87,16 @@ nvmthd(u64 object, u8 method, void *data, u32 dlen)
 	ret = nvc(NVIF_IOCTL_V0_MTHD, object, b, sizeof(*m) + dlen);
 	memcpy(data, m->data, dlen);
 	return ret;
+}
+
+static void
+cflush(void *p, unsigned long len)
+{
+	unsigned long a = (unsigned long)p & ~63UL, e = (unsigned long)p + len;
+
+	for (; a < e; a += 64)
+		__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 struct buf { s64 id; void *cpu; u64 va; u64 size; };
@@ -177,11 +189,14 @@ nvkm_chan_test(struct nvkm_device *device)
 	if (vmm < 0)
 		return vmm;
 	printf("chan-test: vmm ok\n");
+	lkpi_tegra_dma_trace = 1;
 	if ((ret = mem_new(mmu, type, vmm, 0x1000, &gpfifo)) ||
 	    (ret = mem_new(mmu, type, vmm, 0x1000, &push)) ||
 	    (ret = mem_new(mmu, ctype, vmm, 0x1000, &userd)) ||
 	    (ret = mem_new(mmu, type, vmm, 0x1000, &sem)))
 		return ret;
+	lkpi_tegra_dma_trace = 0;
+	printf("chan-test: cpu phys: gpfifo %#llx push %#llx userd %#llx sem %#llx\n", lkpi_host_virt_to_phys(gpfifo.cpu), lkpi_host_virt_to_phys(push.cpu), lkpi_host_virt_to_phys(userd.cpu), lkpi_host_virt_to_phys(sem.cpu));
 	printf("chan-test: memory ok (gpfifo va %#llx cpu %p, push va %#llx, sem va %#llx)\n",
 	    (unsigned long long)gpfifo.va, gpfifo.cpu, (unsigned long long)push.va, (unsigned long long)sem.va);
 	memset(gpfifo.cpu, 0, 0x1000);
@@ -223,24 +238,31 @@ nvkm_chan_test(struct nvkm_device *device)
 	/* Push: SET_OBJECT, then a 32-bit semaphore release via the host method SEM_*. */
 	p = push.cpu;
 	i = 0;
-	p[i++] = (1 << 29) | (1 << 16) | (0 << 13) | (0x0000 >> 2);	/* SET_OBJECT */
+	p[i++] = (1 << 29) | (1 << 16) | (1 << 13) | (0x0000 >> 2);	/* SET_OBJECT */
 	p[i++] = VOLTA_COMPUTE_A;
-	p[i++] = (1 << 29) | (4 << 16) | (0 << 13) | (0x5c >> 2);	/* SEM_ADDR_LO .. SEM_PAYLOAD_HI */
+	p[i++] = (1 << 29) | (4 << 16) | (1 << 13) | (0x5c >> 2);	/* SEM_ADDR_LO .. SEM_PAYLOAD_HI */
 	p[i++] = (u32)sem.va;
 	p[i++] = (u32)(sem.va >> 32);
 	p[i++] = 0x600d1dea;
 	p[i++] = 0;
-	p[i++] = (1 << 29) | (1 << 16) | (0 << 13) | (0x6c >> 2);	/* SEM_EXECUTE: release */
-	p[i++] = 1;
+	p[i++] = (1 << 29) | (1 << 16) | (1 << 13) | (0x6c >> 2);	/* SEM_EXECUTE: release */
+	p[i++] = 1 | (1u << 20);	/* RELEASE, release_wfi */
 	((u64 *)gpfifo.cpu)[0] = ((u64)push.va & ~3ULL) | ((u64)i << 42);
-	__asm__ volatile("dsb sy" ::: "memory");
+	cflush(push.cpu, 0x1000);
+	cflush(gpfifo.cpu, 0x1000);
+	cflush(sem.cpu, 0x1000);
 	((volatile u32 *)userd.cpu)[0x8c / 4] = 1;	/* GP_PUT */
-	__asm__ volatile("dsb sy" ::: "memory");
+	cflush(userd.cpu, 0x200);
 	nvkm_wr32(device, device->vfn->addr.user + 0x90, ch.c.token);	/* doorbell */
 
 	semp = (volatile u32 *)sem.cpu;
-	for (i = 0; i < 2000 && *semp != 0x600d1dea; i++)
+	for (i = 0; i < 2000; i++) {
+		cflush(sem.cpu, 64);
+		if (*semp == 0x600d1dea)
+			break;
 		usleep_range(1000, 2000);
+	}
+	cflush(userd.cpu, 0x200);
 	printf("chan-test: semaphore %#x after %d polls: %s\n", *semp, i,
 	    *semp == 0x600d1dea ? "RELEASED" : "not released");
 	printf("chan-test: GP_GET %u GP_PUT %u\n", ((volatile u32 *)userd.cpu)[0x88 / 4],

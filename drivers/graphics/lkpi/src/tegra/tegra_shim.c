@@ -260,9 +260,13 @@ lkpi_tegra_dma_set_mask(struct device *dev, u64 mask)
 	return 0;
 }
 
+int lkpi_tegra_dma_trace;
+
 dma_addr_t
 lkpi_tegra_dma_map_page(struct device *dev, struct page *page, size_t off, size_t size)
 {
+	if (lkpi_tegra_dma_trace)
+		printf("tegra_shim: dma_map_page page %p -> %#llx\n", page, (unsigned long long)(page_to_phys(page) + off));
 	return page_to_phys(page) + off;
 }
 
@@ -317,6 +321,7 @@ struct tegra_irq {
 	irq_handler_t handler;
 	void *arg;
 	volatile int stop;
+	unsigned int count;
 	struct tegra_irq *next;
 };
 static struct tegra_irq *tegra_irqs;
@@ -330,8 +335,24 @@ tegra_irq_thread(void *data)
 	while (!ti->stop && tegra_host_irq_wait(ti->fd, &n) == 0) {
 		if (ti->stop)
 			break;
+		ti->count++;
+		if (ti->count <= 8)
+			printf("tegra_shim: irq SPI %u fired (%llu), count %u\n", ti->irq, n, ti->count);
 		ti->handler((int)ti->irq, ti->arg);
 		tegra_host_irq_ack(ti->fd, n);
+	}
+	return 0;
+}
+
+/* Diagnostic: also run the handler by polling (the handler reads the interrupt status itself). */
+static int
+tegra_irq_poll_thread(void *data)
+{
+	struct tegra_irq *ti = data;
+
+	while (!ti->stop) {
+		usleep_range(1000, 2000);
+		ti->handler((int)ti->irq, ti->arg);
 	}
 	return 0;
 }
@@ -356,6 +377,7 @@ lkpi_tegra_request_irq(unsigned int irq, irq_handler_t handler, unsigned long fl
 	tegra_irqs = ti;
 	printf("tegra_shim: irq SPI %u (%s) wired\n", irq, name);
 	kthread_run(tegra_irq_thread, ti, "tegra-irq");
+	kthread_run(tegra_irq_poll_thread, ti, "tegra-irq-poll");
 	return 0;
 }
 

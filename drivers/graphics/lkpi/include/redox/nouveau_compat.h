@@ -173,4 +173,10 @@ void lkpi_tegra_free_irq(unsigned int irq, void *arg);
 #define request_irq(irq, h, fl, name, arg) lkpi_tegra_request_irq(irq, h, fl, name, arg)
 #define free_irq(irq, arg) lkpi_tegra_free_irq(irq, arg)
 
+
+/* nvkm debug/trace messages go through dev_dbg(); make them visible for bring-up */
+#include <linux/device.h>
+#undef dev_dbg
+#define dev_dbg(dev, fmt, ...) dev_info(dev, fmt, ##__VA_ARGS__)
+
 #endif
