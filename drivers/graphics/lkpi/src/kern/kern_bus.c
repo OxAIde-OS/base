@@ -877,19 +877,8 @@ lkpi_bus_init(void)
 /* ---- PCI accessors ---- */
 
 #define PCI_GET(fn, field, type) type fn(device_t dev) { return (type)dinfo_of(dev)->cfg.field; }
-/*
- * drm_dev_alias() (drm_os_freebsd.c, run by drm_dev_alloc) reads the PCI ids of the DRM parent for a sysctl.
- * A platform GPU (the Tegra GV11B) has none: answer 0 for the two id getters instead of panicking.
- */
-static bool
-under_pci(device_t dev)
-{
-	while (dev != NULL && device_get_parent(dev) != pci_bus)
-		dev = device_get_parent(dev);
-	return dev != NULL;
-}
-uint16_t pci_get_vendor(device_t dev) { return under_pci(dev) ? (uint16_t)dinfo_of(dev)->cfg.vendor : 0; }
-uint16_t pci_get_device(device_t dev) { return under_pci(dev) ? (uint16_t)dinfo_of(dev)->cfg.device : 0; }
+PCI_GET(pci_get_vendor, vendor, uint16_t)
+PCI_GET(pci_get_device, device, uint16_t)
 PCI_GET(pci_get_subvendor, subvendor, uint16_t)
 PCI_GET(pci_get_subdevice, subdevice, uint16_t)
 PCI_GET(pci_get_revid, revid, uint8_t)
