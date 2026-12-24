@@ -15,6 +15,16 @@ struct platform_device *lkpi_tegra_gpu_platform_device(const struct nvkm_device_
 
 static DEFINE_MUTEX(probe_mutex);
 
+extern int nvkm_device_init(struct nvkm_device *);
+static int
+nvkm_device_init_for_test(struct nvkm_device *device)
+{
+	int ret = nvkm_device_init(device);
+
+	printf("nvkm-probe: nvkm_device_init = %d\n", ret);
+	return ret;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -70,6 +80,14 @@ main(int argc, char **argv)
 			for (i = 0; i < sizeof(r) / sizeof(r[0]); i++)
 				printf("nvkm-probe: %-18s [%#08x] = %#x\n", r[i].n, r[i].a, nvkm_rd32(device, r[i].a));
 		}
+	}
+	if (ret == 0 && argc > 2 && strcmp(argv[2], "chan") == 0) {
+		extern int nvkm_chan_test(struct nvkm_device *);
+
+		ret = nvkm_device_init_for_test(device);
+		if (ret == 0)
+			ret = nvkm_chan_test(device);
+		printf("nvkm-probe: chan test = %d\n", ret);
 	}
 	exit(ret != 0);
 }

@@ -1,0 +1,249 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/*
+ * GR context + GPFIFO channel smoke test for nvkm on Xavier NX: drives nvkm through its ioctl
+ * ABI (no nvif library is vendored), creates a VMM, a channel group, a Volta channel and a
+ * compute object (which allocates the GR context), pushes a semaphore release and polls it.
+ */
+#include <linux/types.h>
+#include <linux/slab.h>
+#include <core/client.h>
+#include <core/device.h>
+#include <core/ioctl.h>
+#include <subdev/vfn.h>
+#include <nvif/ioctl.h>
+#include <nvif/class.h>
+#include <nvif/cl0080.h>
+#include <nvif/if0008.h>
+#include <nvif/if000a.h>
+#include <nvif/if000c.h>
+#include <nvif/if0020.h>
+#include <nvif/if0021.h>
+
+static struct nvkm_client *cl;
+static u64 next_id = 1;
+
+/* Send one ioctl: header + body; the body is updated in place by nvkm. */
+static int
+nvc(u8 type, u64 object, void *body, u32 blen)
+{
+	static u8 buf[1024] __attribute__((aligned(8)));
+	struct nvif_ioctl_v0 *h = (void *)buf;
+	int ret;
+
+	memset(buf, 0, sizeof(buf));
+	h->version = 0;
+	h->type = type;
+	h->owner = NVIF_IOCTL_V0_OWNER_ANY;
+	h->route = NVIF_IOCTL_V0_ROUTE_NVIF;
+	h->token = 0;
+	h->object = object;
+	memcpy(h->data, body, blen);
+	ret = nvkm_ioctl(cl, buf, sizeof(*h) + blen, NULL);
+	memcpy(body, h->data, blen);
+	return ret;
+}
+
+/* NEW child object: returns its id (>0) or a negative error. */
+static s64
+nvnew(u64 parent, s32 oclass, void *args, u32 alen)
+{
+	u8 b[256] __attribute__((aligned(8)));
+	struct nvif_ioctl_new_v0 *n = (void *)b;
+	u64 id = ++next_id;
+	int ret;
+
+	memset(b, 0, sizeof(b));
+	n->version = 0;
+	n->route = NVIF_IOCTL_V0_ROUTE_NVIF;
+	n->token = 0;
+	n->object = id;
+	n->handle = (u32)id;
+	n->oclass = oclass;
+	if (alen)
+		memcpy(n->data, args, alen);
+	ret = nvc(NVIF_IOCTL_V0_NEW, parent, b, sizeof(*n) + alen);
+	if (alen)
+		memcpy(args, n->data, alen);
+	if (ret) {
+		printf("chan-test: NEW class %#x parent %llu -> %d\n", oclass, (unsigned long long)parent, ret);
+		return ret;
+	}
+	return id;
+}
+
+static int
+nvmthd(u64 object, u8 method, void *data, u32 dlen)
+{
+	u8 b[256] __attribute__((aligned(8)));
+	struct nvif_ioctl_mthd_v0 *m = (void *)b;
+	int ret;
+
+	memset(b, 0, sizeof(b));
+	m->version = 0;
+	m->method = method;
+	memcpy(m->data, data, dlen);
+	ret = nvc(NVIF_IOCTL_V0_MTHD, object, b, sizeof(*m) + dlen);
+	memcpy(data, m->data, dlen);
+	return ret;
+}
+
+struct buf { s64 id; void *cpu; u64 va; u64 size; };
+
+static int
+mem_new(u64 mmu, int type, u64 vmm, u64 size, struct buf *o)
+{
+	struct nvif_mem_v0 a = { .version = 0, .type = type, .page = 12, .size = size };
+	struct { struct nvif_ioctl_map_v0 m; } map;
+	struct nvif_vmm_get_v0 get = { .version = 0, .type = NVIF_VMM_GET_V0_ADDR, .page = 12, .size = size };
+	struct { struct nvif_vmm_map_v0 m; } mp;
+	int ret;
+
+	o->id = nvnew(mmu, NVIF_CLASS_MEM_GF100, &a, sizeof(a));
+	if (o->id < 0)
+		return o->id;
+	o->size = a.size;
+
+	memset(&map, 0, sizeof(map));
+	map.m.version = 0;
+	map.m.type = NVIF_IOCTL_V0_MAP;
+	ret = nvc(NVIF_IOCTL_V0_MAP, o->id, &map, sizeof(map));
+	if (ret) {
+		printf("chan-test: MAP mem -> %d\n", ret);
+		return ret;
+	}
+	o->cpu = (void *)(unsigned long)map.m.handle;
+
+	ret = nvmthd(vmm, NVIF_VMM_V0_GET, &get, sizeof(get));
+	if (ret) {
+		printf("chan-test: vmm GET -> %d\n", ret);
+		return ret;
+	}
+	o->va = get.addr;
+	memset(&mp, 0, sizeof(mp));
+	mp.m.version = 0;
+	mp.m.addr = o->va;
+	mp.m.size = o->size;
+	mp.m.memory = o->id;
+	mp.m.offset = 0;
+	ret = nvmthd(vmm, NVIF_VMM_V0_MAP, &mp, sizeof(mp));
+	if (ret)
+		printf("chan-test: vmm MAP -> %d\n", ret);
+	return ret;
+}
+
+int
+nvkm_chan_test(struct nvkm_device *device)
+{
+	struct nvif_mmu_v0 mmu_a = { .version = 0 };
+	struct nvif_vmm_v0 vmm_a = { .version = 0, .type = NVIF_VMM_V0_TYPE_UNMANAGED, .addr = 0x1000, .size = 0 };
+	struct { struct nvif_cgrp_v0 c; char name[8]; } cg = { .c = { .version = 0, .namelen = 8, .runlist = 0 } };
+	struct { struct nvif_chan_v0 c; char name[8]; } ch;
+	struct buf gpfifo, push, userd, sem;
+	s64 dev, mmu, vmm, cgrp, chan, obj;
+	int type = -1, ctype = -1, i, ret;
+	volatile u32 *semp;
+	u32 *p;
+
+	ret = nvkm_client_new("probe", device->handle, NULL, NULL, NULL, &cl);
+	if (ret) {
+		printf("chan-test: nvkm_client_new = %d\n", ret);
+		return ret;
+	}
+	if ((dev = nvnew(0, NV_DEVICE, NULL, 0)) < 0)
+		return dev;
+	printf("chan-test: device object ok\n");
+	if ((mmu = nvnew(dev, NVIF_CLASS_MMU_GF100, &mmu_a, sizeof(mmu_a))) < 0)
+		return mmu;
+	printf("chan-test: mmu: %d heaps, %d types\n", mmu_a.heap_nr, mmu_a.type_nr);
+	for (i = 0; i < mmu_a.type_nr; i++) {
+		struct nvif_mmu_type_v0 t = { .version = 0, .index = i };
+
+		if (nvmthd(mmu, NVIF_MMU_V0_TYPE, &t, sizeof(t)))
+			continue;
+		printf("chan-test: type %d heap %d vram %d host %d comp %d mappable %d coherent %d uncached %d\n",
+		    i, t.heap, t.vram, t.host, t.comp, t.mappable, t.coherent, t.uncached);
+		if (t.host && t.mappable && !t.comp && (type < 0 || (t.coherent && t.uncached)))
+			type = i;
+		if (t.host && t.mappable && !t.comp && t.coherent && !t.uncached)
+			ctype = i;	/* cached coherent: the only kind nvkm accepts for USERD (kmap) */
+	}
+	if (type < 0) {
+		printf("chan-test: no host mappable memory type\n");
+		return -ENODEV;
+	}
+	printf("chan-test: using memory type %d\n", type);
+
+	vmm = nvnew(mmu, NVIF_CLASS_VMM_GP100, &vmm_a, sizeof(vmm_a));
+	if (vmm < 0)
+		return vmm;
+	printf("chan-test: vmm ok\n");
+	if ((ret = mem_new(mmu, type, vmm, 0x1000, &gpfifo)) ||
+	    (ret = mem_new(mmu, type, vmm, 0x1000, &push)) ||
+	    (ret = mem_new(mmu, ctype, vmm, 0x1000, &userd)) ||
+	    (ret = mem_new(mmu, type, vmm, 0x1000, &sem)))
+		return ret;
+	printf("chan-test: memory ok (gpfifo va %#llx cpu %p, push va %#llx, sem va %#llx)\n",
+	    (unsigned long long)gpfifo.va, gpfifo.cpu, (unsigned long long)push.va, (unsigned long long)sem.va);
+	memset(gpfifo.cpu, 0, 0x1000);
+	memset(push.cpu, 0, 0x1000);
+	memset(userd.cpu, 0, 0x1000);
+	memset(sem.cpu, 0, 0x1000);
+
+	memcpy(cg.name, "cgrp", 5);
+	cg.c.vmm = vmm;
+	cgrp = nvnew(dev, KEPLER_CHANNEL_GROUP_A, &cg, sizeof(cg));
+	if (cgrp < 0)
+		return cgrp;
+	printf("chan-test: cgrp ok (cgid %d)\n", cg.c.cgid);
+
+	memset(&ch, 0, sizeof(ch));
+	ch.c.version = 0;
+	ch.c.namelen = 8;
+	ch.c.runlist = 0;
+	ch.c.runq = 0;
+	ch.c.devm = 0xfff;
+	ch.c.vmm = vmm;
+	ch.c.offset = gpfifo.va;
+	ch.c.length = 0x1000;
+	ch.c.huserd = userd.id;
+	ch.c.ouserd = 0;
+	memcpy(ch.name, "chan", 5);
+	chan = nvnew(cgrp, VOLTA_CHANNEL_GPFIFO_A, &ch, sizeof(ch));
+	if (chan < 0)
+		return chan;
+	printf("chan-test: channel ok (chid %d token %u inst %#llx aper %d)\n", ch.c.chid, ch.c.token,
+	    (unsigned long long)ch.c.inst, ch.c.aper);
+
+	/* The compute object allocates the channel's GR context. */
+	obj = nvnew(chan, VOLTA_COMPUTE_A, NULL, 0);
+	if (obj < 0)
+		return obj;
+	printf("chan-test: VOLTA_COMPUTE_A object ok (GR context allocated)\n");
+
+	/* Push: SET_OBJECT, then a 32-bit semaphore release via the host method SEM_*. */
+	p = push.cpu;
+	i = 0;
+	p[i++] = (1 << 29) | (1 << 16) | (0 << 13) | (0x0000 >> 2);	/* SET_OBJECT */
+	p[i++] = VOLTA_COMPUTE_A;
+	p[i++] = (1 << 29) | (4 << 16) | (0 << 13) | (0x5c >> 2);	/* SEM_ADDR_LO .. SEM_PAYLOAD_HI */
+	p[i++] = (u32)sem.va;
+	p[i++] = (u32)(sem.va >> 32);
+	p[i++] = 0x600d1dea;
+	p[i++] = 0;
+	p[i++] = (1 << 29) | (1 << 16) | (0 << 13) | (0x6c >> 2);	/* SEM_EXECUTE: release */
+	p[i++] = 1;
+	((u64 *)gpfifo.cpu)[0] = ((u64)push.va & ~3ULL) | ((u64)i << 42);
+	__asm__ volatile("dsb sy" ::: "memory");
+	((volatile u32 *)userd.cpu)[0x8c / 4] = 1;	/* GP_PUT */
+	__asm__ volatile("dsb sy" ::: "memory");
+	nvkm_wr32(device, device->vfn->addr.user + 0x90, ch.c.token);	/* doorbell */
+
+	semp = (volatile u32 *)sem.cpu;
+	for (i = 0; i < 2000 && *semp != 0x600d1dea; i++)
+		usleep_range(1000, 2000);
+	printf("chan-test: semaphore %#x after %d polls: %s\n", *semp, i,
+	    *semp == 0x600d1dea ? "RELEASED" : "not released");
+	printf("chan-test: GP_GET %u GP_PUT %u\n", ((volatile u32 *)userd.cpu)[0x88 / 4],
+	    ((volatile u32 *)userd.cpu)[0x8c / 4]);
+	return *semp == 0x600d1dea ? 0 : -ETIMEDOUT;
+}

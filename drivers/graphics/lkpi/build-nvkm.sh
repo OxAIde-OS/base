@@ -15,8 +15,9 @@ for f in $(grep ^OK out-nv/status.txt | cut -c6-); do nobjs+=("out-nv/$(echo "$f
 "$BIN/$TARGET-ld" -r -o $NV/nvkm.o "${nobjs[@]}"
 "$CC" "${KCFLAGS[@]}" "${NF[@]}" -Isrc/host -Isrc/kern -c src/tegra/tegra_shim.c -o $NV/shim.o
 "$CC" "${KCFLAGS[@]}" "${NF[@]}" -Isrc/host -Isrc/kern -c src/tegra/nvkm_probe.c -o $NV/probe.o
+"$CC" "${KCFLAGS[@]}" "${NF[@]}" -Isrc/host -Isrc/kern -c src/tegra/nvkm_chan_test.c -o $NV/chantest.o
 "$CC" "${HCFLAGS[@]}" -c src/tegra/tegra_host.c -o $NV/tegra_host.o
-"$BIN/$TARGET-ld" -r -o $NV/nv-all.o $NV/nvkm.o $NV/shim.o $NV/probe.o
+"$BIN/$TARGET-ld" -r -o $NV/nv-all.o $NV/nvkm.o $NV/shim.o $NV/probe.o $NV/chantest.o
 "$BIN/$TARGET-objcopy" --redefine-syms=$B/rename-map.txt $NV/nv-all.o $NV/nv-renamed.o
 # Symbols still undefined after liblkpi.a and libc: stub them (functions abort with their name).
 "$BIN/$TARGET-nm" -u $NV/nv-renamed.o | awk '{print $2}' | sort -u > $NV/undef.txt
