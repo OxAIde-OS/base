@@ -3,7 +3,7 @@ name = "cpswd"
 description = "TI K3 MCU CPSW2G Ethernet (J721E, BeagleBone AI-64) driver: CPSW2G + DP83867 over the MCU NAVSS UDMA"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "MIT AND BSD-3-Clause"
 
 [dependencies]
 log.workspace = true

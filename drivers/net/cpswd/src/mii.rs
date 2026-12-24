@@ -1,11 +1,44 @@
-//! MDIO controller and the DP83867 PHY. All register accesses go through the kernel's batched MMIO call.
+// Manual-mode MDIO register usage derived from TI's MCU+ SDK MDIO CSL (csl_mdio.c, cslr_mdio.h):
+//
+// (C) Copyright 2018, Texas Instruments, Inc.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//
+//   Redistributions of source code must retain the above copyright
+//   notice, this list of conditions and the following disclaimer.
+//
+//   Redistributions in binary form must reproduce the above copyright
+//   notice, this list of conditions and the following disclaimer in the
+//   documentation and/or other materials provided with the
+//   distribution.
+//
+//   Neither the name of Texas Instruments Incorporated nor the names of
+//   its contributors may be used to endorse or promote products derived
+//   from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+//! MDIO controller (manual / bit-banged mode, errata i2329) and the DP83867 PHY. Register layout and the manual-mode
+//! pin bits: TI MCU+ SDK (BSD-3-Clause) csl_mdio.c / cslr_mdio.h V4, Copyright (C) Texas Instruments Incorporated;
+//! the clause 22 frame format is IEEE 802.3. Register accesses are plain EL0 MMIO.
 
 use std::time::{Duration, Instant};
 
 use crate::regs::*;
 use crate::Regs;
 
-const TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Link {
@@ -19,20 +52,22 @@ pub struct Mii<'a> {
 }
 
 impl Mii<'_> {
-    /// Enable the controller with a ~1 MHz MDC from the 333 MHz functional clock.
+    /// Manual (bit-banged) MDIO: the state machine stays off (errata i2329, MDIO interface corruption; U-Boot
+    /// leaves the block in this mode and the user-access register then never completes). The clause 22 frames
+    /// are generated on MANUAL_IF_REG (MDIO pin, output enable, MDC); MDC ends up around 0.5-1 MHz.
     pub fn enable(&self) -> Result<(), String> {
         self.dump("before enable");
-        let div = 333_333_333u32 / 1_000_000 - 1;
-        self.regs.wr(MDIO_CONTROL, div | MDIO_ENABLE);
-        let t = Instant::now();
-        while self.regs.rd(MDIO_CONTROL) & MDIO_IDLE != 0 {
-            if t.elapsed() > TIMEOUT {
-                return Err("MDIO controller did not leave idle".into());
-            }
-            std::thread::yield_now();
+        let poll = self.regs.rd(MDIO_POLL);
+        if poll & MDIO_POLL_MANUAL == 0 {
+            self.regs.wr(MDIO_POLL, poll | MDIO_POLL_MANUAL | MDIO_POLL_STATECHANGE);
         }
-        std::thread::sleep(Duration::from_millis(2));
-        self.dump("after enable");
+        // The state machine must not run: clear ENABLE, keep the divider.
+        let ctl = self.regs.rd(MDIO_CONTROL);
+        if ctl & MDIO_ENABLE != 0 {
+            self.regs.wr(MDIO_CONTROL, ctl & !MDIO_ENABLE);
+        }
+        self.pins(true, true, false);
+        self.dump("manual mode");
         Ok(())
     }
 
@@ -47,37 +82,61 @@ impl Mii<'_> {
         log::info!("{s}");
     }
 
-    fn wait_go(&self) -> Result<u32, String> {
-        let t = Instant::now();
-        let mut polls = 0u32;
-        loop {
-            let v = self.regs.rd(MDIO_USERACCESS0);
-            if v & UA_GO == 0 {
-                return Ok(v);
-            }
-            polls += 1;
-            if t.elapsed() > TIMEOUT {
-                self.dump(&format!("transaction timeout after {polls} polls, last useraccess {v:#x}"));
-                return Err("MDIO transaction timed out".into());
-            }
-            std::thread::yield_now();
+    /// MANUAL_IF_REG: bit 0 MDIO data out (read: the pin), bit 1 output enable, bit 2 MDC.
+    fn pins(&self, data: bool, oe: bool, clk: bool) {
+        self.regs.wr(MDIO_MANUAL_IF, u32::from(data) | u32::from(oe) << 1 | u32::from(clk) << 2);
+    }
+
+    /// Master drives one bit: set up with MDC low, then raise MDC (the PHY samples on the rising edge).
+    fn send_bit(&self, v: bool) {
+        self.pins(v, true, false);
+        self.pins(v, true, true);
+    }
+
+    /// Master samples one bit: output released, MDC low then high, sample after the rising edge.
+    fn get_bit(&self) -> bool {
+        self.pins(false, false, false);
+        self.pins(false, false, true);
+        self.regs.rd(MDIO_MANUAL_IF) & 1 != 0
+    }
+
+    fn send_bits(&self, v: u32, n: u32) {
+        for i in (0..n).rev() {
+            self.send_bit((v >> i) & 1 != 0);
         }
     }
 
     pub fn read(&self, reg: u32) -> Result<u32, String> {
-        self.wait_go().map_err(|e| format!("{e} (before the read of register {reg:#x})"))?;
-        self.regs.wr(MDIO_USERACCESS0, UA_GO | (reg << 21) | (self.phy << 16));
-        let v = self.wait_go().map_err(|e| format!("{e} (after the read of register {reg:#x})"))?;
-        if v & UA_ACK == 0 {
-            return Err(format!("PHY {} register {reg:#x}: no acknowledge", self.phy));
+        self.send_bits(0xffff_ffff, 32); // preamble
+        self.send_bits(0b01, 2); // start
+        self.send_bits(0b10, 2); // read
+        self.send_bits(self.phy, 5);
+        self.send_bits(reg, 5);
+        // Turnaround: the PHY takes over the line and drives 0 in the second bit.
+        self.get_bit();
+        let ta = self.get_bit();
+        let mut v = 0u32;
+        for _ in 0..16 {
+            v = (v << 1) | u32::from(self.get_bit());
         }
-        Ok(v & 0xffff)
+        self.get_bit(); // idle clock, line released
+        self.pins(true, false, false);
+        if ta {
+            return Err(format!("PHY {} register {reg:#x}: no response (the line stayed high)", self.phy));
+        }
+        Ok(v)
     }
 
     pub fn write(&self, reg: u32, val: u32) -> Result<(), String> {
-        self.wait_go()?;
-        self.regs.wr(MDIO_USERACCESS0, UA_GO | UA_WRITE | (reg << 21) | (self.phy << 16) | (val & 0xffff));
-        self.wait_go().map(|_| ())
+        self.send_bits(0xffff_ffff, 32); // preamble
+        self.send_bits(0b01, 2); // start
+        self.send_bits(0b01, 2); // write
+        self.send_bits(self.phy, 5);
+        self.send_bits(reg, 5);
+        self.send_bits(0b10, 2); // turnaround
+        self.send_bits(val & 0xffff, 16);
+        self.pins(true, false, false);
+        Ok(())
     }
 
     /// DP83867 extended register through REGCR/ADDAR (clause 22 access to MMD 0x1f).
