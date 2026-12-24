@@ -9,6 +9,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 here=$PWD
 source ./flags.sh
+./apply-patches.sh
 
 mkdir -p out
 if [ $# -gt 0 ]; then

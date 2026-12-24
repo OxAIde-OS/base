@@ -15,6 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./flags.sh
+./apply-patches.sh
 mkdir -p out/backend
 B=out/backend
 
