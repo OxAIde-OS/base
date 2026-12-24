@@ -913,6 +913,30 @@ err_free:
 	return ERR_PTR(err);
 }
 
+/*
+ * Tear the device down the way nouveau_platform_device_destroy() does: remaining clients' channels are
+ * freed (they hold GPU contexts), TTM and the kernel channels go, then the nvkm device is finalised,
+ * which quiesces the engines and stops the interrupt threads. Without this a process that exits leaves live
+ * channels in the GPU pointing at memory the OS reuses.
+ */
+void
+nouveau_platform_device_destroy(struct drm_device *dev, struct nvkm_device **pdevice)
+{
+	struct nouveau_drm *drm = nouveau_drm(dev);
+
+	nouveau_drm_device_fini(drm);
+	nouveau_drm_device_del(drm);
+	nvkm_device_del(pdevice);
+}
+
+/* Close a render client as the DRM core does on fd close: ioctl state, GEM handles, then postclose. */
+void drm_file_free(struct drm_file *file);
+void
+nouveau_tegra_close_file(struct drm_file *file)
+{
+	drm_file_free(file);
+}
+
 /* Not vendored (display, VGA, BIOS, hwmon, debugfs, old buffer-move generations): headless GV11B needs none. */
 int nouveau_display_create(struct drm_device *dev) { return 0; }
 void nouveau_display_destroy(struct drm_device *dev) { }

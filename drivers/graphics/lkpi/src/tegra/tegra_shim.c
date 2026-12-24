@@ -253,6 +253,39 @@ lkpi_tegra_has_pm_domain(struct device *dev)
 	return true;
 }
 
+/*
+ * Power-cycle the GPU domain: the BPMP refuses MRQ_RESET for the GPU, the gate is what resets the block.
+ * A previous process may have died (or been killed) with channels live or a faulted engine, and nothing
+ * else clears that: run this before nvkm touches the GPU. Returns 0 when the domain came back on.
+ */
+int
+lkpi_tegra_gpu_power_cycle(void)
+{
+	char p[32], out[64];
+	int i;
+
+	bpmp_path(p, sizeof(p), "pg", BPMP_PG_GPU);
+	if (tegra_host_bpmp(p, "off", NULL, 0))
+		printf("tegra_shim: GPU power domain off refused\n");
+	for (i = 0; i < 100; i++) {
+		out[0] = 0;
+		if (tegra_host_bpmp(p, NULL, out, sizeof(out)) == 0 && strstr(out, "state=0") != NULL)
+			break;
+		msleep(1);
+	}
+	printf("tegra_shim: GPU power domain after off: %s (%d ms)\n", out, i);
+	msleep(10);
+	tegra_host_bpmp(p, "on", NULL, 0);
+	for (i = 0; i < 100; i++) {
+		out[0] = 0;
+		if (tegra_host_bpmp(p, NULL, out, sizeof(out)) == 0 && strstr(out, "state=1") != NULL)
+			break;
+		msleep(1);
+	}
+	printf("tegra_shim: GPU power domain after on: %s (%d ms)\n", out, i);
+	return strstr(out, "state=1") == NULL;
+}
+
 int
 lkpi_tegra_dma_set_mask(struct device *dev, u64 mask)
 {

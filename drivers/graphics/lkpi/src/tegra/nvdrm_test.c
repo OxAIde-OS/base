@@ -26,6 +26,9 @@
 #include <linux/delay.h>
 #include <drm/nouveau_drm.h>
 
+static struct drm_gem_object *nvdrm_refs[8];
+static int nvdrm_nrefs;
+
 extern int printf(const char *, ...);
 extern int nouveau_noaccel;
 void lkpi_init(void);
@@ -108,6 +111,7 @@ nvdrm_compute(struct drm_device *dev, struct drm_file *f, struct nouveau_channel
 	if (ret)
 		return ret;
 	gobj = drm_gem_object_lookup(f, gn.info.handle);
+	nvdrm_refs[nvdrm_nrefs++] = gobj;
 	ret = nouveau_bo_map(nouveau_gem_object(gobj));
 	cmp = nvbo_kmap_obj_iovirtual(nouveau_gem_object(gobj));
 	printf("nvdrm: compute BO handle %u cpu %p (map %d)\n", gn.info.handle, cmp, ret);
@@ -234,6 +238,11 @@ nvdrm_compute(struct drm_device *dev, struct drm_file *f, struct nouveau_channel
 	return out[0] != 0xcafe0001;
 }
 
+void nouveau_platform_device_destroy(struct drm_device *dev, struct nvkm_device **pdevice);
+void nouveau_tegra_close_file(struct drm_file *file);
+int lkpi_tegra_gpu_power_cycle(void);
+static struct drm_file *nvdrm_file;
+
 static int
 nvdrm_ioctls(struct drm_device *dev)
 {
@@ -254,6 +263,7 @@ nvdrm_ioctls(struct drm_device *dev)
 	u32 *p;
 
 	f = drm_file_alloc(dev->render);
+	nvdrm_file = f;
 	if (IS_ERR_OR_NULL(f)) {
 		printf("nvdrm: drm_file_alloc = %ld\\n", (long)PTR_ERR_OR_ZERO(f));
 		return 1;
@@ -311,6 +321,7 @@ nvdrm_ioctls(struct drm_device *dev)
 		if (ret)
 			return 1;
 		gobj[k] = drm_gem_object_lookup(f, gn[k].info.handle);
+		nvdrm_refs[nvdrm_nrefs++] = gobj[k];
 		if (!gobj[k]) {
 			printf("nvdrm: lookup %d failed\\n", k);
 			return 1;
@@ -401,6 +412,7 @@ main(int argc, char **argv)
 	struct platform_device *pdev;
 	struct nvkm_device *device = NULL;
 	struct drm_device *dev;
+	int ret = 0;
 
 	if (argc > 2 && strcmp(argv[2], "pages") == 0) {
 		struct page *p;
@@ -433,6 +445,8 @@ main(int argc, char **argv)
 	}
 	if (argc > 2 && strstr(argv[2], "noaccel") != NULL)
 		nouveau_noaccel = 1;
+	if (argc > 2 && strstr(argv[2], "pgcycle") != NULL)
+		printf("nvdrm: power cycle = %d\n", lkpi_tegra_gpu_power_cycle());
 	printf("nvdrm: nouveau_platform_device_create\n");
 	dev = nouveau_platform_device_create(func, pdev, &device);
 	if (IS_ERR(dev)) {
@@ -466,6 +480,18 @@ main(int argc, char **argv)
 	nvdrm_exit_only = argc > 2 && strstr(argv[2], "exitonly") != NULL;
 	nvdrm_do_compute = argc > 2 && strstr(argv[2], "compute") != NULL;
 	if (argc > 2 && strstr(argv[2], "ioctl") != NULL)
-		return nvdrm_ioctls(dev);
-	return 0;
+		ret = nvdrm_ioctls(dev);
+	if (argc > 2 && strstr(argv[2], "noteardown") != NULL) {
+		printf("nvdrm: exiting WITHOUT teardown (ret %d)\n", ret);
+		return ret;
+	}
+	printf("nvdrm: teardown (ret %d)\n", ret);
+	while (nvdrm_nrefs > 0)
+		drm_gem_object_put(nvdrm_refs[--nvdrm_nrefs]);
+	if (nvdrm_file)
+		nouveau_tegra_close_file(nvdrm_file);
+	printf("nvdrm: client closed\n");
+	nouveau_platform_device_destroy(dev, &device);
+	printf("nvdrm: device destroyed\n");
+	return ret;
 }
