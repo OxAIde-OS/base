@@ -4,6 +4,7 @@
  * the text interface of the bpmp scheme served by bpmpd (clk/<id>, reset/<id>, pg/<id>).
  */
 #include <fcntl.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -44,4 +45,27 @@ tegra_host_bpmp(const char *path, const char *cmd, char *out, int outlen)
 	}
 	close(fd);
 	return n < 0 ? -3 : 0;
+}
+
+/* GIC phandle of the Xavier devicetree (hwd reports irq paths as /scheme/irq/phandle-1/<type>,<spi>,<flags>) */
+int
+tegra_host_irq_open(unsigned int spi)
+{
+	char path[96];
+	const char *ph = getenv("TEGRA_GIC_PHANDLE");
+
+	snprintf(path, sizeof(path), "/scheme/irq/phandle-%s/0,%u,4", ph ? ph : "1", spi);
+	return open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+}
+
+int
+tegra_host_irq_wait(int fd, unsigned long long *count)
+{
+	return read(fd, count, sizeof(*count)) == (ssize_t)sizeof(*count) ? 0 : -1;
+}
+
+void
+tegra_host_irq_ack(int fd, unsigned long long count)
+{
+	(void)!write(fd, &count, sizeof(count));
 }

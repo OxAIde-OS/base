@@ -16,6 +16,7 @@
 #include <linux/err.h>
 #include <linux/ioport.h>
 #include <linux/platform_device.h>
+#include <linux/kthread.h>
 #include <linux/clk.h>
 #include <linux/reset.h>
 #include <linux/regulator/consumer.h>
@@ -297,7 +298,75 @@ platform_get_resource(struct platform_device *pdev, unsigned int type, unsigned 
 int
 platform_get_irq_byname(struct platform_device *pdev, const char *name)
 {
-	return -ENXIO;	/* interrupts are not wired yet (polled bring-up) */
+	/* GV11B: SPI 70 "stall" (engine), SPI 71 "nonstall"; the Linux DT is the source */
+	if (name != NULL && strcmp(name, "stall") == 0)
+		return 70;
+	if (name != NULL && strcmp(name, "nonstall") == 0)
+		return 71;
+	return -ENXIO;
+}
+
+/* ---- interrupts: one thread per request, reading /scheme/irq/phandle-<gic>/0,<spi>,4 ---- */
+int tegra_host_irq_open(unsigned int spi);
+int tegra_host_irq_wait(int fd, unsigned long long *count);
+void tegra_host_irq_ack(int fd, unsigned long long count);
+
+struct tegra_irq {
+	int fd;
+	unsigned int irq;
+	irq_handler_t handler;
+	void *arg;
+	volatile int stop;
+	struct tegra_irq *next;
+};
+static struct tegra_irq *tegra_irqs;
+
+static int
+tegra_irq_thread(void *data)
+{
+	struct tegra_irq *ti = data;
+	unsigned long long n;
+
+	while (!ti->stop && tegra_host_irq_wait(ti->fd, &n) == 0) {
+		if (ti->stop)
+			break;
+		ti->handler((int)ti->irq, ti->arg);
+		tegra_host_irq_ack(ti->fd, n);
+	}
+	return 0;
+}
+
+int
+lkpi_tegra_request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags,
+    const char *name, void *arg)
+{
+	struct tegra_irq *ti;
+
+	ti = kzalloc(sizeof(*ti), GFP_KERNEL);
+	ti->fd = tegra_host_irq_open(irq);
+	if (ti->fd < 0) {
+		printf("tegra_shim: irq SPI %u open failed\n", irq);
+		kfree(ti);
+		return -ENXIO;
+	}
+	ti->irq = irq;
+	ti->handler = handler;
+	ti->arg = arg;
+	ti->next = tegra_irqs;
+	tegra_irqs = ti;
+	printf("tegra_shim: irq SPI %u (%s) wired\n", irq, name);
+	kthread_run(tegra_irq_thread, ti, "tegra-irq");
+	return 0;
+}
+
+void
+lkpi_tegra_free_irq(unsigned int irq, void *arg)
+{
+	struct tegra_irq *ti;
+
+	for (ti = tegra_irqs; ti != NULL; ti = ti->next)
+		if (ti->irq == irq && ti->arg == arg)
+			ti->stop = 1;	/* the thread is parked in read(); it ends with the process */
 }
 
 void *

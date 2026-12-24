@@ -159,4 +159,18 @@ enum dev_dma_attr device_get_dma_attr(const struct device *dev);
 struct device;
 bool lkpi_tegra_has_pm_domain(struct device *dev);
 
+
+/*
+ * The GPU's interrupts are GIC SPIs reached through the kernel irq scheme (not a bus resource):
+ * platform_get_irq_byname() returns the SPI number and request_irq()/free_irq() go to the shim.
+ */
+#include <linux/interrupt.h>
+int lkpi_tegra_request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags,
+    const char *name, void *arg);
+void lkpi_tegra_free_irq(unsigned int irq, void *arg);
+#undef request_irq
+#undef free_irq
+#define request_irq(irq, h, fl, name, arg) lkpi_tegra_request_irq(irq, h, fl, name, arg)
+#define free_irq(irq, arg) lkpi_tegra_free_irq(irq, arg)
+
 #endif
