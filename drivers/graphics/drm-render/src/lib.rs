@@ -16,9 +16,11 @@
 //! Per-driver behavior comes from the [`RenderDriver`] trait.
 
 pub mod drm_file;
+pub mod generic;
 pub mod layout;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult, Socket};
@@ -61,6 +63,22 @@ pub trait RenderDriver: 'static {
     fn gem_create_size(_nr: u32, _payload: &[u8]) -> Option<u64> {
         None
     }
+    /// Serve with worker threads for blocking ioctls (see `blocking`). Off by
+    /// default: the loop is then the plain single-threaded one.
+    const BLOCKING_WORKERS: bool = false;
+    /// Only with `BLOCKING_WORKERS`: ioctls that may block for long (GEM_WAIT,
+    /// GEM_CPU_PREP, an EXEC that waits on fences) run on their own thread, so
+    /// one client cannot stall the others; the reply is written when the
+    /// ioctl returns.
+    fn blocking(_nr: u32, _payload: &[u8]) -> bool {
+        false
+    }
+    /// Runs after a client's handle is closed and its DRM file has been
+    /// closed (the driver's postclose has run: channels, VMs, GEM handles of
+    /// that client are gone; with a blocking ioctl still in flight the file
+    /// closes when that ioctl returns). Called whether the client closed the
+    /// fd or died: the kernel closes a dead process's scheme handles.
+    fn after_close(_client: usize) {}
 }
 
 pub fn rd_u32(p: &[u8], at: usize) -> u32 {
@@ -101,6 +119,7 @@ pub fn errno(bsd: i32) -> Error {
 }
 
 /// Pointer fields rewritten for one call: (field position, original offset).
+#[derive(Default)]
 struct Fixups(Vec<(usize, u64)>);
 
 impl Fixups {
@@ -227,7 +246,7 @@ struct Client {
     /// device probing (libdrm, Mesa's loader) opens the node many times
     /// just to ask VERSION/GETPARAM, and opening a file can be slow (i915:
     /// ~40 ms).
-    file: Option<DrmFile>,
+    file: Option<Arc<DrmFile>>,
     maps: HashMap<u64, *mut u8>,
     /// Per ioctl nr: (calls, errors, time in the driver); logged on close.
     stats: HashMap<u32, (u32, u32, std::time::Duration)>,
@@ -235,9 +254,9 @@ struct Client {
 }
 
 impl Client {
-    fn file(&mut self, node: &str) -> Result<&DrmFile> {
+    fn file(&mut self, node: &str) -> Result<&Arc<DrmFile>> {
         if self.file.is_none() {
-            self.file = Some(DrmFile::open(node).map_err(|e| errno(-e))?);
+            self.file = Some(Arc::new(DrmFile::open(node).map_err(|e| errno(-e))?));
         }
         Ok(self.file.as_ref().unwrap())
     }
@@ -274,7 +293,7 @@ pub struct RenderScheme<D: RenderDriver> {
     mapper: Option<DrmFile>,
     /// Shared DRM file for read-only device queries from clients that have
     /// not opened their own yet.
-    probe: Option<DrmFile>,
+    probe: Option<Arc<DrmFile>>,
     _driver: std::marker::PhantomData<D>,
 }
 
@@ -284,6 +303,8 @@ struct Export {
     /// For CPU mappings of a dma-buf: its GEM handle in the scheme's own
     /// DRM file (`mapper`), and the mappings handed out, by offset.
     gem: Option<u32>,
+    /// The object's fake mmap offset, asked of the driver once per export.
+    fake: Option<u64>,
     maps: HashMap<u64, *mut u8>,
 }
 
@@ -353,10 +374,99 @@ impl<D: RenderDriver> RenderScheme<D> {
                 h
             }
         };
-        let fake = D::dmabuf_mmap_offset(file, handle).map_err(|e| errno(-e))?;
+        let fake = match e.fake {
+            Some(f) => f,
+            None => {
+                let f = D::dmabuf_mmap_offset(file, handle).map_err(|e| errno(-e))?;
+                e.fake = Some(f);
+                f
+            }
+        };
         let va = file.mmap(fake + offset, size).map_err(|e| errno(-e))?;
         e.maps.insert(offset, va);
         Ok(va as usize)
+    }
+}
+
+/// An ioctl checked, marshalled and bound to its DRM file, ready to run.
+struct Prepared {
+    cmd: u32,
+    nr: u32,
+    t0: std::time::Instant,
+    fx: Fixups,
+    file: Option<Arc<DrmFile>>,
+    /// A marshalling or file-open error, reported as the ioctl's result.
+    err: Option<Error>,
+}
+
+/// Account one finished ioctl and warn when it was slow.
+fn finish<D: RenderDriver>(nr: u32, t0: std::time::Instant, ok: bool, payload: &[u8]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let us = t0.elapsed().as_micros() as u64;
+    acct::IOCTLS.fetch_add(1, Relaxed);
+    acct::LAST_NR.store(nr as u64, Relaxed);
+    acct::MAX_IOCTL_US.fetch_max(us, Relaxed);
+    if ok {
+        if let Some(bytes) = D::gem_create_size(nr, payload) {
+            acct::CREATES.fetch_add(1, Relaxed);
+            acct::CREATE_BYTES.fetch_add(bytes, Relaxed);
+        } else if nr == 0x09 {
+            acct::CLOSES.fetch_add(1, Relaxed);
+        }
+    }
+    if us > D::SLOW_IOCTL_US {
+        log::warn!("{}: slow ioctl nr {nr:#x}: {us} us", D::LOG);
+    }
+}
+
+impl<D: RenderDriver> RenderScheme<D> {
+    /// Check ioctl `metadata[0]` for client `id`, turn its payload offsets
+    /// into addresses and pick the DRM file to run it on.
+    fn prepare(&mut self, id: usize, payload: &mut [u8], metadata: &[u64]) -> Result<Prepared> {
+        let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
+        let cmd = *metadata.first().ok_or(Error::new(EINVAL))? as u32;
+        let nr = cmd & 0xff;
+        if (cmd >> 8) & 0xff != u32::from(b'd') {
+            return Err(Error::new(ENOTTY));
+        }
+        let size = ((cmd >> 16) & 0x3fff) as usize;
+        let layout = D::layout(nr as u8, size).ok_or(Error::new(ENOTTY))?;
+        if payload.len() < size {
+            return Err(Error::new(EINVAL));
+        }
+        D::validate(nr, size, payload)?;
+        let cap = D::max_bytes(nr, size);
+        if payload.len() > cap {
+            return Err(Error::new(EINVAL));
+        }
+        let mut fx = Fixups(Vec::new());
+        let t0 = std::time::Instant::now();
+        let mut err = None;
+        let mut file = None;
+        match marshal(payload, 0, layout.ptrs, cap, &mut fx) {
+            Err(e) => err = Some(e),
+            Ok(()) => {
+                let f = if client.file.is_none() && D::is_device_query(nr) {
+                    if self.probe.is_none() {
+                        match DrmFile::open(D::DEV_NODE) {
+                            Ok(f) => self.probe = Some(Arc::new(f)),
+                            Err(e) => err = Some(errno(-e)),
+                        }
+                    }
+                    self.probe.clone()
+                } else {
+                    match client.file(D::DEV_NODE) {
+                        Ok(f) => Some(f.clone()),
+                        Err(e) => {
+                            err = Some(e);
+                            None
+                        }
+                    }
+                };
+                file = f;
+            }
+        }
+        Ok(Prepared { cmd, nr, t0, fx, file, err })
     }
 }
 
@@ -394,58 +504,18 @@ impl<D: RenderDriver> SchemeSync for RenderScheme<D> {
             return Err(Error::new(EINVAL));
         }
         acct::tick(D::LOG, self.clients.len(), self.exports.len());
+        let mut pre = self.prepare(id, payload, metadata)?;
+        let r = match pre.err.take() {
+            Some(e) => Err(e),
+            None => pre.file.as_ref().unwrap().ioctl_raw(pre.cmd, payload.as_mut_ptr().cast()).map_err(|e| errno(-e)),
+        };
+        finish::<D>(pre.nr, pre.t0, r.is_ok(), payload);
         let client = self.clients.get_mut(&id).ok_or(Error::new(EBADF))?;
-        let cmd = *metadata.first().ok_or(Error::new(EINVAL))? as u32;
-        let nr = cmd & 0xff;
-        if (cmd >> 8) & 0xff != u32::from(b'd') {
-            return Err(Error::new(ENOTTY));
-        }
-        let size = ((cmd >> 16) & 0x3fff) as usize;
-        let layout = D::layout(nr as u8, size).ok_or(Error::new(ENOTTY))?;
-        if payload.len() < size {
-            return Err(Error::new(EINVAL));
-        }
-        D::validate(nr, size, payload)?;
-        let cap = D::max_bytes(nr, size);
-        if payload.len() > cap {
-            return Err(Error::new(EINVAL));
-        }
-        let mut fx = Fixups(Vec::new());
-        let t0 = std::time::Instant::now();
-        let r = marshal(payload, 0, layout.ptrs, cap, &mut fx).and_then(|()| {
-            let file = if client.file.is_none() && D::is_device_query(nr) {
-                if self.probe.is_none() {
-                    self.probe = Some(DrmFile::open(D::DEV_NODE).map_err(|e| errno(-e))?);
-                }
-                self.probe.as_ref().unwrap()
-            } else {
-                client.file(D::DEV_NODE)?
-            };
-            file.ioctl_raw(cmd, payload.as_mut_ptr().cast()).map_err(|e| errno(-e))
-        });
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            let us = t0.elapsed().as_micros() as u64;
-            acct::IOCTLS.fetch_add(1, Relaxed);
-            acct::LAST_NR.store(nr as u64, Relaxed);
-            acct::MAX_IOCTL_US.fetch_max(us, Relaxed);
-            if r.is_ok() {
-                if let Some(bytes) = D::gem_create_size(nr, payload) {
-                    acct::CREATES.fetch_add(1, Relaxed);
-                    acct::CREATE_BYTES.fetch_add(bytes, Relaxed);
-                } else if nr == 0x09 {
-                    acct::CLOSES.fetch_add(1, Relaxed);
-                }
-            }
-            if us > D::SLOW_IOCTL_US {
-                log::warn!("{}: slow ioctl nr {nr:#x}: {us} us", D::LOG);
-            }
-        }
-        let st = client.stats.entry(nr).or_default();
+        let st = client.stats.entry(pre.nr).or_default();
         st.0 += 1;
         st.1 += u32::from(r.is_err());
-        st.2 += t0.elapsed();
-        fx.restore(payload);
+        st.2 += pre.t0.elapsed();
+        pre.fx.restore(payload);
         r.map(|()| payload.len())
     }
 
@@ -484,7 +554,7 @@ impl<D: RenderDriver> SchemeSync for RenderScheme<D> {
         let driver_fd = i32::from_ne_bytes(arg[8..12].try_into().unwrap());
         let id = self.next;
         self.next += 1;
-        self.exports.insert(id, Export { driver_fd, what, gem: None, maps: HashMap::new() });
+        self.exports.insert(id, Export { driver_fd, what, gem: None, fake: None, maps: HashMap::new() });
         Ok(OpenResult::ThisScheme { number: id, flags: NewFdFlags::empty() })
     }
 
@@ -588,6 +658,16 @@ impl<D: RenderDriver> SchemeSync for RenderScheme<D> {
         // Dropping the DrmFile closes the DRM file (and its mappings).
         if let Some(c) = self.clients.remove(&id) {
             c.log_stats(D::LOG, id);
+            // Close the DRM file now (not at some later drop): its postclose
+            // is what releases the client's GPU state.
+            let Client { file, maps, .. } = c;
+            if let Some(file) = file.as_ref() {
+                for (_, va) in maps {
+                    file.munmap(va);
+                }
+            }
+            drop(file);
+            D::after_close(id);
         }
         if let Some(e) = self.exports.remove(&id) {
             if let Some(file) = self.mapper.as_ref() {
@@ -607,6 +687,94 @@ impl<D: RenderDriver> SchemeSync for RenderScheme<D> {
 }
 
 
+/// The scheme loop that answers blocking ioctls from worker threads
+/// (`RenderDriver::BLOCKING_WORKERS`). Mirrors scheme_utils::Blocking, except
+/// that a `call` selected by `D::blocking` is prepared here and finished on its
+/// own thread, which writes the response itself.
+struct WorkerLoop {
+    socket: Arc<Socket>,
+    state: redox_scheme::scheme::SchemeState,
+    requests: Vec<redox_scheme::Request>,
+}
+
+impl WorkerLoop {
+    fn new(socket: Arc<Socket>) -> Self {
+        WorkerLoop { socket, state: redox_scheme::scheme::SchemeState::new(), requests: Vec::with_capacity(16) }
+    }
+
+    fn step<D: RenderDriver>(&mut self, scheme: &mut RenderScheme<D>) -> Result<std::ops::ControlFlow<()>> {
+        use redox_scheme::{RequestKind, Response, SignalBehavior};
+        use syscall::error::{EAGAIN, EINTR, ENOSYS, EWOULDBLOCK};
+        match self.socket.read_requests(&mut self.requests, SignalBehavior::Interrupt) {
+            Ok(()) if self.requests.is_empty() => return Ok(std::ops::ControlFlow::Break(())),
+            Ok(()) => {}
+            Err(Error { errno: EINTR | EWOULDBLOCK | EAGAIN }) => return Ok(std::ops::ControlFlow::Break(())),
+            Err(e) => return Err(e),
+        }
+        let mut responses = std::collections::VecDeque::new();
+        for request in self.requests.drain(..) {
+            match request.kind() {
+                RequestKind::Call(req) => {
+                    let caller = req.caller();
+                    match req.op() {
+                        Ok(redox_scheme::scheme::Op::Call(mut oc)) => {
+                            let deferred = {
+                                let (fds, payload, metadata) = oc.fds_and_payload_and_metadata();
+                                let cmd = metadata.first().copied().unwrap_or(0) as u32;
+                                if fds.len() == 1 && (cmd >> 8) & 0xff == u32::from(b'd') && D::blocking(cmd & 0xff, payload) {
+                                    Some(scheme.prepare(fds[0], payload, metadata))
+                                } else {
+                                    None
+                                }
+                            };
+                            match deferred {
+                                None => responses.push_back(redox_scheme::scheme::Op::Call(oc).handle_sync(caller, scheme, &mut self.state)),
+                                Some(Err(e)) => responses.push_back(Response::new(Err(e), oc)),
+                                Some(Ok(pre)) => run_on_worker::<D>(self.socket.clone(), oc, pre),
+                            }
+                        }
+                        Ok(op) => responses.push_back(op.handle_sync(caller, scheme, &mut self.state)),
+                        Err(req) => responses.push_back(Response::new(Err(Error::new(ENOSYS)), req)),
+                    }
+                }
+                RequestKind::Cancellation(_) => {}
+                RequestKind::OnClose { id } => scheme.on_close(id),
+                RequestKind::SendFd(r) => {
+                    let result = scheme.on_sendfd(&r);
+                    responses.push_back(Response::new(result, r));
+                }
+                RequestKind::RecvFd(r) => {
+                    let result = scheme.on_recvfd(&r);
+                    responses.push_back(Response::open_dup_like(result, r));
+                }
+                RequestKind::OnDetach { .. } => {}
+                RequestKind::MsyncMsg | RequestKind::MunmapMsg | RequestKind::MmapMsg => unreachable!(),
+            }
+        }
+        self.socket.write_responses(&mut responses, SignalBehavior::Restart)?;
+        Ok(std::ops::ControlFlow::Continue(()))
+    }
+}
+
+/// Run a prepared ioctl on its own thread and write its response.
+fn run_on_worker<D: RenderDriver>(socket: Arc<Socket>, oc: redox_scheme::scheme::OpCall, pre: Prepared) {
+    std::thread::spawn(move || {
+        use redox_scheme::{Response, SignalBehavior};
+        let (mut oc, mut pre) = (oc, pre);
+        let (r, len) = {
+            let (payload, _) = oc.payload_and_metadata();
+            let r = match pre.err.take() {
+                Some(e) => Err(e),
+                None => pre.file.as_ref().unwrap().ioctl_raw(pre.cmd, payload.as_mut_ptr().cast()).map_err(|e| errno(-e)),
+            };
+            finish::<D>(pre.nr, pre.t0, r.is_ok(), payload);
+            std::mem::take(&mut pre.fx).restore(payload);
+            (r, payload.len())
+        };
+        let _ = socket.write_response(Response::new(r.map(|()| len), oc), SignalBehavior::Restart);
+    });
+}
+
 /// Serve the render node on its own thread.
 pub fn spawn<D: RenderDriver>() {
     let _ = std::thread::Builder::new().name(format!("{}-render", D::LOG)).spawn(|| {
@@ -617,6 +785,7 @@ pub fn spawn<D: RenderDriver>() {
                 return;
             }
         };
+        let socket = Arc::new(socket);
         let mut scheme = RenderScheme::<D>::new();
         if let Err(e) = redox_scheme::scheme::register_sync_scheme(&socket, D::SCHEME, &mut scheme) {
             log::error!("{}: registering {}: {e}", D::LOG, D::SCHEME);
@@ -632,13 +801,15 @@ pub fn spawn<D: RenderDriver>() {
         }
         // Not process_requests_blocking: a signal (LinuxKPI wakes threads
         // with them) interrupts the read and that helper panics on EINTR.
-        let mut blocking = scheme_utils::Blocking::new(&socket, 16);
+        let mut blocking = scheme_utils::Blocking::new(socket.clone(), 16);
+        let mut workers = WorkerLoop::new(socket.clone());
         // A read that returns EINTR/EAGAIN at once, over and over (a signal left pending on this
         // thread), made this loop spin at 100% CPU with no client (old-tracker#5). Count
         // consecutive non-requests, log it, and back off.
         let mut idle_streak: u64 = 0;
         loop {
-            match blocking.process_requests_nonblocking(&mut scheme) {
+            let step = if D::BLOCKING_WORKERS { workers.step::<D>(&mut scheme) } else { blocking.process_requests_nonblocking(&mut scheme) };
+            match step {
                 Err(e) => {
                     log::error!("{}: render scheme: {e}", D::LOG);
                     return;
