@@ -1,0 +1,285 @@
+//! bpmpd: scheme `bpmp`, the clock, reset and power-gate service of the
+//! Tegra BPMP firmware. Started by hwd for the `nvidia,tegra186-bpmp` node.
+//!
+//! Paths (text files; ids are the BPMP's own, as in the devicetree
+//! `clocks = <&bpmp id>`, `resets = <&bpmp id>`, `power-domains = <&bpmp id>`):
+//!
+//! | path          | read                                  | write (root)                                   |
+//! |---------------|---------------------------------------|------------------------------------------------|
+//! | `ping`        | `ok`                                  | -                                              |
+//! | `clk/<id>`    | `rate=<Hz> enabled=<0/1> parent=<id>` | `enable`, `disable`, `rate <Hz>`, `parent <id>` |
+//! | `reset/<id>`  | -                                     | `assert`, `deassert`, `module`                 |
+//! | `pg/<id>`     | `state=<0 off/1 on> name=<name>`      | `on`, `off`                                    |
+//!
+//! A write returns an error if the BPMP rejects the request.
+
+use dt_interface::{DtDevice, Tree};
+use redox_scheme::scheme::{register_sync_scheme, SchemeSync};
+use redox_scheme::{CallerCtx, OpenResult, Socket};
+use scheme_utils::{Blocking, FpathWriter, HandleMap};
+use syscall::data::Stat;
+use syscall::schemev2::NewFdFlags;
+use syscall::{Error, Result, EACCES, EBADF, EINVAL, EIO, ENOENT, ETIMEDOUT, MODE_FILE};
+
+mod ipc;
+
+use ipc::Bpmp;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Ping,
+    Clk,
+    Reset,
+    Pg,
+}
+
+enum Handle {
+    Root,
+    Node(Kind, u32),
+}
+
+struct BpmpScheme {
+    bpmp: Bpmp,
+    handles: HandleMap<Handle>,
+}
+
+fn map_err(e: ipc::Error) -> Error {
+    log::warn!("bpmpd: {e}");
+    match e {
+        ipc::Error::Timeout => Error::new(ETIMEDOUT),
+        ipc::Error::TooBig | ipc::Error::Bpmp(_) => Error::new(EINVAL),
+        ipc::Error::NoDoorbell(_) => Error::new(EIO),
+    }
+}
+
+fn parse_id(s: &str) -> Option<u32> {
+    match s.strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
+}
+
+impl BpmpScheme {
+    fn render(&mut self, kind: Kind, id: u32) -> Result<String> {
+        let b = &mut self.bpmp;
+        match kind {
+            Kind::Ping => Ok("ok\n".to_string()),
+            Kind::Clk => {
+                let rate = b.clk_get_rate(id).map_err(map_err)?;
+                let en = b.clk_is_enabled(id).map_err(map_err)?;
+                // Not every clock has a settable parent.
+                let parent = b.clk_get_parent(id).map(|p| p.to_string()).unwrap_or_else(|_| "-".into());
+                Ok(format!("rate={rate} enabled={} parent={parent}\n", en as u8))
+            }
+            Kind::Pg => {
+                let state = b.pg_get_state(id).map_err(map_err)?;
+                let name = b.pg_get_name(id).map_err(map_err)?;
+                Ok(format!("state={state} name={name}\n"))
+            }
+            Kind::Reset => Ok(String::new()),
+        }
+    }
+
+    fn command(&mut self, kind: Kind, id: u32, cmd: &str) -> Result<()> {
+        let b = &mut self.bpmp;
+        let mut words = cmd.split_whitespace();
+        let verb = words.next().ok_or(Error::new(EINVAL))?;
+        let arg = words.next();
+        log::info!("bpmpd: {} {id:#x}: {cmd}", match kind {
+            Kind::Ping => "ping",
+            Kind::Clk => "clk",
+            Kind::Reset => "reset",
+            Kind::Pg => "pg",
+        });
+        let r = match (kind, verb) {
+            (Kind::Clk, "enable") => b.clk_enable(id),
+            (Kind::Clk, "disable") => b.clk_disable(id),
+            (Kind::Clk, "rate") => {
+                let rate: i64 = arg.and_then(|a| a.parse().ok()).ok_or(Error::new(EINVAL))?;
+                b.clk_set_rate(id, rate).map(|_| ())
+            }
+            (Kind::Clk, "parent") => {
+                let p = arg.and_then(parse_id).ok_or(Error::new(EINVAL))?;
+                b.clk_set_parent(id, p)
+            }
+            (Kind::Reset, "assert") => b.reset_assert(id),
+            (Kind::Reset, "deassert") => b.reset_deassert(id),
+            (Kind::Reset, "module") => b.reset_module(id),
+            (Kind::Pg, "on") => b.pg_set_state(id, true),
+            (Kind::Pg, "off") => b.pg_set_state(id, false),
+            _ => return Err(Error::new(EINVAL)),
+        };
+        r.map_err(map_err)
+    }
+}
+
+impl SchemeSync for BpmpScheme {
+    fn scheme_root(&mut self) -> Result<usize> {
+        Ok(self.handles.insert(Handle::Root))
+    }
+
+    fn openat(
+        &mut self,
+        dirfd: usize,
+        path: &str,
+        _flags: usize,
+        _fcntl_flags: u32,
+        _ctx: &CallerCtx,
+    ) -> Result<OpenResult> {
+        if !matches!(self.handles.get(dirfd)?, Handle::Root) {
+            return Err(Error::new(EACCES));
+        }
+        let path = path.trim_matches('/');
+        let mut parts = path.splitn(2, '/');
+        let (kind, id) = match (parts.next(), parts.next()) {
+            (Some("ping"), None) => (Kind::Ping, 0),
+            (Some(k @ ("clk" | "reset" | "pg")), Some(id)) => {
+                let id = parse_id(id).ok_or(Error::new(ENOENT))?;
+                (
+                    match k {
+                        "clk" => Kind::Clk,
+                        "reset" => Kind::Reset,
+                        _ => Kind::Pg,
+                    },
+                    id,
+                )
+            }
+            _ => return Err(Error::new(ENOENT)),
+        };
+        let number = self.handles.insert(Handle::Node(kind, id));
+        Ok(OpenResult::ThisScheme { number, flags: NewFdFlags::empty() })
+    }
+
+    fn read(
+        &mut self,
+        id: usize,
+        buf: &mut [u8],
+        offset: u64,
+        _fcntl_flags: u32,
+        _ctx: &CallerCtx,
+    ) -> Result<usize> {
+        let Handle::Node(kind, nid) = *self.handles.get(id)? else { return Err(Error::new(EBADF)) };
+        if offset > 0 {
+            return Ok(0);
+        }
+        let text = self.render(kind, nid)?;
+        let n = text.len().min(buf.len());
+        buf[..n].copy_from_slice(&text.as_bytes()[..n]);
+        Ok(n)
+    }
+
+    fn write(
+        &mut self,
+        id: usize,
+        buf: &[u8],
+        _offset: u64,
+        _fcntl_flags: u32,
+        ctx: &CallerCtx,
+    ) -> Result<usize> {
+        let Handle::Node(kind, nid) = *self.handles.get(id)? else { return Err(Error::new(EBADF)) };
+        if ctx.uid != 0 {
+            return Err(Error::new(EACCES));
+        }
+        let cmd = std::str::from_utf8(buf).map_err(|_| Error::new(EINVAL))?;
+        self.command(kind, nid, cmd)?;
+        Ok(buf.len())
+    }
+
+    fn fpath(&mut self, _id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+        FpathWriter::with(buf, "bpmp", |_| Ok(()))
+    }
+
+    fn fstat(&mut self, _id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
+        stat.st_mode = 0o644 | MODE_FILE;
+        Ok(())
+    }
+
+    fn on_close(&mut self, id: usize) {
+        self.handles.remove(id);
+    }
+}
+
+/// Map `size` bytes at physical `addr` as Device memory.
+unsafe fn map_dev(addr: u64, size: u64) -> std::result::Result<*mut u8, String> {
+    let base = addr & !0xfff;
+    let len = (addr + size).next_multiple_of(0x1000) - base;
+    let p = unsafe {
+        common::physmap(base as usize, len as usize, common::Prot::RW, common::MemoryType::DeviceMemory)
+    }
+    .map_err(|e| format!("physmap {addr:#x}: {e}"))?;
+    Ok(unsafe { (p as *mut u8).add((addr - base) as usize) })
+}
+
+fn cells(tree: &Tree, node: usize, prop: &str) -> Vec<u32> {
+    tree.prop(node, prop)
+        .map(|v| v.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect())
+        .unwrap_or_default()
+}
+
+fn setup() -> std::result::Result<Bpmp, String> {
+    let device = DtDevice::from_env().ok_or("not started by hwd (no HWD_DT_PATH)")?;
+    let dtb = dt_interface::read_dtb().map_err(|e| format!("devicetree: {e}"))?;
+    let tree = Tree::parse(&dtb).map_err(|e| format!("devicetree: {e}"))?;
+    let node = tree.find_path(&device.path).ok_or("node not found")?;
+
+    // mboxes = <&hsp type master>: the HSP block. The BPMP's doorbell is
+    // fixed (index 3) for every Tegra with a doorbell-based BPMP.
+    let mboxes = cells(&tree, node, "mboxes");
+    let hsp = tree.by_phandle(*mboxes.first().ok_or("no mboxes")?).ok_or("mboxes: bad phandle")?;
+    let hsp_base = tree.regs(hsp).first().ok_or("hsp: no reg")?.0;
+
+    // shmem = <&tx &rx>: IVC frames, CPU to BPMP then BPMP to CPU.
+    let shmem = cells(&tree, node, "shmem");
+    let frame = |i: usize| -> std::result::Result<u64, String> {
+        let n = tree.by_phandle(*shmem.get(i).ok_or("no shmem")?).ok_or("shmem: bad phandle")?;
+        Ok(tree.regs(n).first().ok_or("shmem: no reg")?.0)
+    };
+    let (tx_phys, rx_phys) = (frame(0)?, frame(1)?);
+
+    let dim = unsafe {
+        let p = map_dev(hsp_base, 0x1000)?;
+        std::ptr::read_volatile(p.add(ipc::HSP_DIMENSIONING_OFFSET) as *const u32)
+    };
+    let db_phys = hsp_base
+        + ipc::doorbell_block_offset(dim) as u64
+        + (ipc::DB_INDEX_BPMP * ipc::DOORBELL_STRIDE) as u64;
+    log::info!(
+        "bpmpd: HSP {hsp_base:#x} (dimensioning {dim:#x}), doorbell {db_phys:#x}, IVC tx {tx_phys:#x} rx {rx_phys:#x}"
+    );
+
+    let mut bpmp = unsafe {
+        Bpmp::new(map_dev(db_phys, 0x100)?, map_dev(tx_phys, 0x1000)?, map_dev(rx_phys, 0x1000)?)
+    };
+    log::info!("bpmpd: IVC state (tx w r s, rx w r s): {:?}", bpmp.tx_rx_state());
+    let reply = bpmp.ping(0x1234).map_err(|e| format!("ping: {e}"))?;
+    if reply != 0x2468 {
+        return Err(format!("ping: reply {reply:#x}, expected 0x2468"));
+    }
+    log::info!("bpmpd: BPMP answers ping");
+    Ok(bpmp)
+}
+
+fn daemon(daemon: daemon::Daemon) -> ! {
+    common::setup_logging("misc", "tegra", "bpmpd", common::output_level(), common::file_level());
+    let bpmp = match setup() {
+        Ok(b) => b,
+        Err(e) => {
+            log::error!("bpmpd: {e}");
+            daemon.ready();
+            std::process::exit(1);
+        }
+    };
+    let mut scheme = BpmpScheme { bpmp, handles: HandleMap::new() };
+    let socket = Socket::create().expect("bpmpd: failed to create the scheme socket");
+    register_sync_scheme(&socket, "bpmp", &mut scheme).expect("bpmpd: failed to register the bpmp scheme");
+    daemon.ready();
+    libredox::call::setrens(0, 0).expect("bpmpd: failed to enter the null namespace");
+    Blocking::new(Box::new(socket), 16)
+        .process_requests_blocking(scheme)
+        .expect("bpmpd: failed to process requests");
+}
+
+fn main() {
+    common::init();
+    daemon::Daemon::new(daemon);
+}

@@ -1,0 +1,246 @@
+//! BPMP request transport: an HSP doorbell rings the BPMP, and request and
+//! reply travel in two IVC frames in shared SRAM.
+//!
+//! Protocol facts follow edk2-nvidia's BpmpIpc (BSD-2-Clause-Patent) and the
+//! message layouts follow bpmp-abi.h (GPL-2.0 OR MIT, taken under the MIT
+//! option). Everything is accessed with 32-bit volatile loads and stores: the
+//! SRAM and HSP are mapped as Device memory, and a narrower or gathered
+//! access to the HSP raises a fatal bus error on Tegra194.
+
+use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
+
+// IVC frame layout (one 4 KiB-aligned frame per direction).
+const WRITE_COUNT: usize = 0;
+const STATE: usize = 4;
+const READ_COUNT: usize = 64;
+const MSG: usize = 128; // MRQ number in a request, error code in a reply
+const FLAGS: usize = 132;
+const DATA: usize = 136;
+pub const MAX_DATA: usize = 120;
+
+const FLAG_DO_ACK: u32 = 1;
+
+// HSP doorbell block.
+const DB_TRIGGER: usize = 0x0;
+const DB_ENABLE: usize = 0x4;
+/// Initiator bit of the CCPLEX (non-secure) in the doorbell ENABLE register.
+const DB_CCPLEX_NS: u32 = 1 << 17;
+/// The BPMP's doorbell, in units of 0x100 from the start of the doorbell block.
+pub const DB_INDEX_BPMP: usize = 3;
+const DB_STRIDE: usize = 0x100;
+
+const HSP_DIMENSIONING: usize = 0x380;
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+pub const MRQ_PING: u32 = 0;
+pub const MRQ_RESET: u32 = 20;
+pub const MRQ_CLK: u32 = 22;
+pub const MRQ_PG: u32 = 66;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The doorbell is not enabled for the CCPLEX.
+    NoDoorbell(u32),
+    Timeout,
+    /// The BPMP replied with a negative errno-style code.
+    Bpmp(i32),
+    TooBig,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NoDoorbell(v) => write!(f, "doorbell not enabled for the CCPLEX (ENABLE={v:#x})"),
+            Error::Timeout => write!(f, "timeout waiting for the BPMP"),
+            Error::Bpmp(e) => write!(f, "BPMP error {e}"),
+            Error::TooBig => write!(f, "message too large"),
+        }
+    }
+}
+
+pub struct Bpmp {
+    doorbell: *mut u8,
+    tx: *mut u8, // CPU to BPMP
+    rx: *mut u8, // BPMP to CPU
+}
+
+// The pointers are MMIO owned by this process.
+unsafe impl Send for Bpmp {}
+
+fn rd(base: *mut u8, off: usize) -> u32 {
+    unsafe { ptr::read_volatile(base.add(off) as *const u32) }
+}
+fn wr(base: *mut u8, off: usize, v: u32) {
+    unsafe { ptr::write_volatile(base.add(off) as *mut u32, v) }
+}
+
+impl Bpmp {
+    /// `hsp`: mapping of the HSP's first page; `doorbells`: mapping of the
+    /// doorbell block is derived from `hsp_phys` by the caller (see
+    /// [`doorbell_block_offset`]).
+    ///
+    /// # Safety
+    /// The pointers must map the doorbell register block of the BPMP and the
+    /// two IVC frames, as Device memory.
+    pub unsafe fn new(doorbell: *mut u8, tx: *mut u8, rx: *mut u8) -> Self {
+        Bpmp { doorbell, tx, rx }
+    }
+
+    pub fn tx_rx_state(&self) -> [u32; 6] {
+        [
+            rd(self.tx, WRITE_COUNT),
+            rd(self.tx, READ_COUNT),
+            rd(self.tx, STATE),
+            rd(self.rx, WRITE_COUNT),
+            rd(self.rx, READ_COUNT),
+            rd(self.rx, STATE),
+        ]
+    }
+
+    /// Send MRQ `mrq` with `req` as payload; return the reply payload.
+    pub fn call(&mut self, mrq: u32, req: &[u8], reply_len: usize) -> Result<Vec<u8>, Error> {
+        if req.len() > MAX_DATA || reply_len > MAX_DATA {
+            return Err(Error::TooBig);
+        }
+        let enable = rd(self.doorbell, DB_ENABLE);
+        if enable & DB_CCPLEX_NS == 0 {
+            return Err(Error::NoDoorbell(enable));
+        }
+
+        wr(self.tx, MSG, mrq);
+        wr(self.tx, FLAGS, FLAG_DO_ACK);
+        for (i, chunk) in req.chunks(4).enumerate() {
+            let mut w = [0u8; 4];
+            w[..chunk.len()].copy_from_slice(chunk);
+            wr(self.tx, DATA + i * 4, u32::from_le_bytes(w));
+        }
+        wr(self.tx, WRITE_COUNT, rd(self.tx, WRITE_COUNT).wrapping_add(1));
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        wr(self.doorbell, DB_TRIGGER, 1);
+
+        let start = Instant::now();
+        loop {
+            let w = rd(self.rx, WRITE_COUNT);
+            let r = rd(self.rx, READ_COUNT);
+            if w.wrapping_sub(r) == 1 {
+                break;
+            }
+            if start.elapsed() > TIMEOUT {
+                return Err(Error::Timeout);
+            }
+            thread::yield_now();
+        }
+        let err = rd(self.rx, MSG) as i32;
+        let mut out = vec![0u8; reply_len.next_multiple_of(4)];
+        for (i, chunk) in out.chunks_mut(4).enumerate() {
+            chunk.copy_from_slice(&rd(self.rx, DATA + i * 4).to_le_bytes());
+        }
+        out.truncate(reply_len);
+        wr(self.rx, READ_COUNT, rd(self.rx, READ_COUNT).wrapping_add(1));
+        if err != 0 {
+            return Err(Error::Bpmp(err));
+        }
+        Ok(out)
+    }
+
+    pub fn ping(&mut self, challenge: u32) -> Result<u32, Error> {
+        let r = self.call(MRQ_PING, &challenge.to_le_bytes(), 4)?;
+        Ok(u32::from_le_bytes(r[..4].try_into().unwrap()))
+    }
+
+    // ---- MRQ_CLK: request is {cmd << 24 | id, payload...}
+
+    fn clk(&mut self, cmd: u32, id: u32, payload: &[u8], reply: usize) -> Result<Vec<u8>, Error> {
+        let mut req = ((cmd << 24) | (id & 0x00ff_ffff)).to_le_bytes().to_vec();
+        req.extend_from_slice(payload);
+        self.call(MRQ_CLK, &req, reply)
+    }
+    pub fn clk_get_rate(&mut self, id: u32) -> Result<i64, Error> {
+        let r = self.clk(1, id, &[], 8)?;
+        Ok(i64::from_le_bytes(r[..8].try_into().unwrap()))
+    }
+    pub fn clk_set_rate(&mut self, id: u32, rate: i64) -> Result<i64, Error> {
+        let mut p = vec![0u8; 4]; // unused
+        p.extend_from_slice(&rate.to_le_bytes());
+        let r = self.clk(2, id, &p, 8)?;
+        Ok(i64::from_le_bytes(r[..8].try_into().unwrap()))
+    }
+    pub fn clk_round_rate(&mut self, id: u32, rate: i64) -> Result<i64, Error> {
+        let mut p = vec![0u8; 4];
+        p.extend_from_slice(&rate.to_le_bytes());
+        let r = self.clk(3, id, &p, 8)?;
+        Ok(i64::from_le_bytes(r[..8].try_into().unwrap()))
+    }
+    pub fn clk_get_parent(&mut self, id: u32) -> Result<u32, Error> {
+        let r = self.clk(4, id, &[], 4)?;
+        Ok(u32::from_le_bytes(r[..4].try_into().unwrap()))
+    }
+    pub fn clk_set_parent(&mut self, id: u32, parent: u32) -> Result<(), Error> {
+        self.clk(5, id, &parent.to_le_bytes(), 0).map(|_| ())
+    }
+    pub fn clk_is_enabled(&mut self, id: u32) -> Result<bool, Error> {
+        let r = self.clk(6, id, &[], 4)?;
+        Ok(u32::from_le_bytes(r[..4].try_into().unwrap()) != 0)
+    }
+    pub fn clk_enable(&mut self, id: u32) -> Result<(), Error> {
+        self.clk(7, id, &[], 0).map(|_| ())
+    }
+    pub fn clk_disable(&mut self, id: u32) -> Result<(), Error> {
+        self.clk(8, id, &[], 0).map(|_| ())
+    }
+
+    // ---- MRQ_RESET: {cmd, reset_id}
+
+    fn reset(&mut self, cmd: u32, id: u32) -> Result<(), Error> {
+        let mut req = cmd.to_le_bytes().to_vec();
+        req.extend_from_slice(&id.to_le_bytes());
+        self.call(MRQ_RESET, &req, 0).map(|_| ())
+    }
+    pub fn reset_assert(&mut self, id: u32) -> Result<(), Error> {
+        self.reset(1, id)
+    }
+    pub fn reset_deassert(&mut self, id: u32) -> Result<(), Error> {
+        self.reset(2, id)
+    }
+    /// Assert, wait and deassert, done by the BPMP.
+    pub fn reset_module(&mut self, id: u32) -> Result<(), Error> {
+        self.reset(3, id)
+    }
+
+    // ---- MRQ_PG: {cmd, id, payload...}
+
+    fn pg(&mut self, cmd: u32, id: u32, payload: &[u8], reply: usize) -> Result<Vec<u8>, Error> {
+        let mut req = cmd.to_le_bytes().to_vec();
+        req.extend_from_slice(&id.to_le_bytes());
+        req.extend_from_slice(payload);
+        self.call(MRQ_PG, &req, reply)
+    }
+    pub fn pg_get_state(&mut self, id: u32) -> Result<u32, Error> {
+        let r = self.pg(2, id, &[], 4)?;
+        Ok(u32::from_le_bytes(r[..4].try_into().unwrap()))
+    }
+    pub fn pg_set_state(&mut self, id: u32, on: bool) -> Result<(), Error> {
+        self.pg(1, id, &(on as u32).to_le_bytes(), 0).map(|_| ())
+    }
+    pub fn pg_get_name(&mut self, id: u32) -> Result<String, Error> {
+        let r = self.pg(3, id, &[], 40)?;
+        let end = r.iter().position(|&b| b == 0).unwrap_or(r.len());
+        Ok(String::from_utf8_lossy(&r[..end]).into_owned())
+    }
+}
+
+/// Offset of the doorbell block from the HSP base, from the value of
+/// HSP_DIMENSIONING (offset [`HSP_DIMENSIONING_OFFSET`]): one 64 KiB common
+/// block, then the shared mailboxes (two per 64 KiB), shared semaphores and
+/// arbitrated semaphores.
+pub fn doorbell_block_offset(dimensioning: u32) -> usize {
+    let sm = (dimensioning & 0xf) as usize;
+    let ss = ((dimensioning >> 4) & 0xf) as usize;
+    let as_ = ((dimensioning >> 8) & 0xf) as usize;
+    (1 + sm / 2 + ss + as_) * 0x10000
+}
+pub const HSP_DIMENSIONING_OFFSET: usize = HSP_DIMENSIONING;
+pub const DOORBELL_STRIDE: usize = DB_STRIDE;
