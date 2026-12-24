@@ -155,10 +155,27 @@ fn read_dt(path: &str) -> Result<DtInfo, String> {
     })
 }
 
+/// Service and acknowledge every pending interrupt: read the 8-byte count (0 bytes means nothing
+/// new), clear the device's status, write the same count back (which unmasks the line), and read
+/// again until the count is stable. Returns true if at least one interrupt was handled.
+fn drain_irq(irq: &mut std::fs::File, e: &mut device::Eqos) -> bool {
+    let mut handled = false;
+    loop {
+        let mut count = [0u8; 8];
+        if !matches!(irq.read(&mut count), Ok(8)) {
+            return handled;
+        }
+        handled = true;
+        e.stats.irqs += 1;
+        let _ = e.irq_status();
+        let _ = irq.write(&count);
+    }
+}
+
 fn log_stats(e: &Eqos) {
     let s = &e.stats;
     log::info!(
-        "stats: rx frames {} bytes {} errors {} queue-drops {}; tx frames {} errors {} no-link {} ring-full {} oversize {}; irqs {} (recovered {}) link {} [{}]",
+        "stats: rx frames {} bytes {} errors {} queue-drops {}; tx frames {} errors {} no-link {} ring-full {} oversize {}; irqs {} (recovered {}, empty events {}) link {} [{}]",
         s.rx_frames,
         s.rx_bytes,
         s.rx_errors,
@@ -170,6 +187,7 @@ fn log_stats(e: &Eqos) {
         s.tx_oversize,
         s.irqs,
         s.irq_recovered,
+        s.irq_empty,
         match e.link() {
             Some(l) => format!("{} Mb/s {}", l.speed, if l.full { "full" } else { "half" }),
             None => "down".to_string(),
@@ -306,6 +324,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             .subscribe(irq.as_raw_fd() as usize, Source::Irq, event::EventFlags::READ)
             .expect("eqosd: failed to watch the interrupt");
     }
+    if let Some(irq) = irq.as_mut() {
+        // Acknowledge the initial count (0): the kernel unmasks the line on a matching ack.
+        let _ = irq.write(&[0u8; 8]);
+    }
     event_queue
         .subscribe(tick_rx.as_raw_fd() as usize, Source::Tick, event::EventFlags::READ)
         .expect("eqosd: failed to watch the tick pipe");
@@ -331,26 +353,19 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         match event.user_data {
             Source::Irq => {
                 let irq = irq.as_mut().expect("irq event without irq");
-                let mut count = [0u8; 8];
-                let fresh = matches!(irq.read(&mut count), Ok(8));
                 let e = scheme.adapter_mut();
-                e.stats.irqs += 1;
-                let _ = e.irq_status();
-                if fresh {
-                    let _ = irq.write(&count);
+                if !drain_irq(irq, e) {
+                    e.stats.irq_empty += 1;
                 }
             }
             Source::Tick => {
                 let _ = tick_rx.read(&mut drain);
-                // An unacknowledged interrupt stays masked in the kernel:
-                // acknowledge it from the tick (as genetd does).
+                // The irq scheme's read() never blocks: it returns 0 bytes while the count equals the
+                // last acknowledged one. Catch an interrupt whose event was missed.
                 if let Some(irq) = irq.as_mut() {
-                    let mut count = [0u8; 8];
-                    if matches!(irq.read(&mut count), Ok(8)) {
-                        let e = scheme.adapter_mut();
+                    let e = scheme.adapter_mut();
+                    if drain_irq(irq, e) {
                         e.stats.irq_recovered += 1;
-                        let _ = e.irq_status();
-                        let _ = irq.write(&count);
                     }
                 }
                 let e = scheme.adapter_mut();
