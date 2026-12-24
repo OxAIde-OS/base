@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::regs::*;
 use crate::Regs;
 
-const TIMEOUT: Duration = Duration::from_millis(100);
+const TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Link {
@@ -21,6 +21,7 @@ pub struct Mii<'a> {
 impl Mii<'_> {
     /// Enable the controller with a ~1 MHz MDC from the 333 MHz functional clock.
     pub fn enable(&self) -> Result<(), String> {
+        self.dump("before enable");
         let div = 333_333_333u32 / 1_000_000 - 1;
         self.regs.wr(MDIO_CONTROL, div | MDIO_ENABLE);
         let t = Instant::now();
@@ -31,17 +32,32 @@ impl Mii<'_> {
             std::thread::yield_now();
         }
         std::thread::sleep(Duration::from_millis(2));
+        self.dump("after enable");
         Ok(())
+    }
+
+    /// Bring-up trail: the MDIO registers, printed on stderr (and the log).
+    pub fn dump(&self, what: &str) {
+        let r = |o: u64| self.regs.rd(MDIO + o);
+        let s = format!(
+            "cpswd: MDIO {what}: version {:#x} control {:#x} alive {:#x} link {:#x} useraccess0 {:#x} physel0 {:#x} poll {:#x} poll_en {:#x} useraccess1 {:#x}",
+            r(0x0), r(0x4), r(0x8), r(0xc), r(0x80), r(0x84), r(0x34), r(0x38), r(0x88)
+        );
+        eprintln!("{s}");
+        log::info!("{s}");
     }
 
     fn wait_go(&self) -> Result<u32, String> {
         let t = Instant::now();
+        let mut polls = 0u32;
         loop {
             let v = self.regs.rd(MDIO_USERACCESS0);
             if v & UA_GO == 0 {
                 return Ok(v);
             }
+            polls += 1;
             if t.elapsed() > TIMEOUT {
+                self.dump(&format!("transaction timeout after {polls} polls, last useraccess {v:#x}"));
                 return Err("MDIO transaction timed out".into());
             }
             std::thread::yield_now();
@@ -49,9 +65,9 @@ impl Mii<'_> {
     }
 
     pub fn read(&self, reg: u32) -> Result<u32, String> {
-        self.wait_go()?;
+        self.wait_go().map_err(|e| format!("{e} (before the read of register {reg:#x})"))?;
         self.regs.wr(MDIO_USERACCESS0, UA_GO | (reg << 21) | (self.phy << 16));
-        let v = self.wait_go()?;
+        let v = self.wait_go().map_err(|e| format!("{e} (after the read of register {reg:#x})"))?;
         if v & UA_ACK == 0 {
             return Err(format!("PHY {} register {reg:#x}: no acknowledge", self.phy));
         }
