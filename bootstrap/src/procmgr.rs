@@ -18,7 +18,7 @@ use hashbrown::hash_map::{Entry, OccupiedEntry, VacantEntry};
 use hashbrown::{DefaultHashBuilder, HashMap};
 use libredox::protocol::{
     CrashDumpContext, PidfdCall, ProcCall, ProcKillTarget, ProcMeta, Rlimit, RtSigInfo, SIGCHLD,
-    SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, ThreadCall, WaitFlags,
+    SIGCONT, SIGHUP, SIGKILL, SIGSEGV, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, ThreadCall, WaitFlags,
 };
 use redox_rt::proc::FdGuard;
 use redox_scheme::scheme::{IntoTag, Op, OpCall};
@@ -145,16 +145,18 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
             let mut sts_buf = CtxtStsBuf::default();
             thread.status_hndl.read(&mut sts_buf).unwrap();
 
+            let mut fatal_fault = false;
             let status = if sts_buf.status == ContextStatus::Dead as usize {
                 // dont-care, already called explicit exit()
                 0
             } else if sts_buf.status == ContextStatus::ForceKilled as usize {
                 (SIGKILL << 8) as u16
             } else if sts_buf.status == ContextStatus::UnhandledExcp as usize {
-                // TODO: translate arch-specific exception kind
+                // TODO: translate arch-specific exception kind into SIGBUS, SIGILL, SIGFPE
                 // TODO: generate coredump (or let some other process do that)
-                // into signal (SIGSEGV, SIGBUS, SIGILL, SIGFPE)
-                1
+                // A fatal fault in one thread ends the whole process, like a fatal signal (SIGSEGV).
+                fatal_fault = true;
+                (SIGSEGV << 8) as u16
             } else {
                 // spurious event
                 continue;
@@ -171,7 +173,8 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
             if matches!(proc.status, ProcessStatus::Exiting { .. }) {
                 log::trace!("WAKING UP {}", proc.awaiting_threads_term.len(),);
                 awoken.extend(proc.awaiting_threads_term.drain(..)); // TODO(opt)
-            } else if proc.threads.is_empty() {
+            } else if proc.threads.is_empty() || fatal_fault {
+                // fatal_fault: on_exit_start also terminates the remaining threads (it writes the cancel status).
                 let internal_id = scheme.next_internal_id;
                 scheme.next_internal_id += 1;
                 let Entry::Vacant(entry) = states.entry(VirtualId::InternalId(internal_id)) else {
