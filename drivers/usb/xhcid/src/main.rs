@@ -44,6 +44,8 @@ use crate::xhci::{InterruptMethod, Xhci};
 pub mod driver_interface;
 
 mod dwc3;
+mod serdes2;
+mod serdes2_tables;
 mod executor;
 mod chmap;
 mod req_track;
@@ -246,7 +248,15 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
         // reset (PWRUP_RST clear) until the wrapper is configured; touching it earlier
         // hangs the bus. Register facts: PID 0x0, W1 0x4 (bit0 PWRUP_RST, bit9 MODESTRAP_SEL,
         // bits18:17 MODESTRAP, bit19 USB2_ONLY), STATIC_CONFIG 0x8 (bits8:5 PLL_REF_SEL).
-        if let Err(e) = ti_usb_wrapper(&device.path) {
+        // Opt-in SuperSpeed lane bring-up (bootarg xhciserdes=N, see serdes2.rs); off by default.
+        let serdes_up = match serdes2::run(serdes2::bootarg("xhciserdes").unwrap_or(255)) {
+            Ok(up) => up,
+            Err(e) => {
+                log::error!("xhcid: serdes2: {e}");
+                false
+            }
+        };
+        if let Err(e) = ti_usb_wrapper(&device.path, serdes_up) {
             log::error!("xhcid: TI USB wrapper setup failed: {e}");
             std::process::exit(1);
         }
@@ -446,7 +456,7 @@ fn tisci_power_usb1() -> Result<(), String> {
 }
 
 /// Bring the J721E USB wrapper out of reset in host, USB2-only mode (no SERDES yet).
-fn ti_usb_wrapper(path: &str) -> Result<(), String> {
+fn ti_usb_wrapper(path: &str, serdes_up: bool) -> Result<(), String> {
     let parent = path.rsplit_once('/').ok_or("bad path")?.0;
     let addr = parent
         .rsplit_once('@')
@@ -476,7 +486,11 @@ fn ti_usb_wrapper(path: &str) -> Result<(), String> {
     st &= !(0x3 << 1);
     wr(8, st);
     w1 = rd(4);
-    w1 |= 1 << 19; // USB2 only until the SERDES is brought up
+    if serdes_up {
+        w1 &= !(1 << 19); // SuperSpeed lane is up
+    } else {
+        w1 |= 1 << 19; // USB2 only until the SERDES is brought up
+    }
     w1 |= 1 << 9; // modestrap select
     w1 &= !(0x3 << 17);
     w1 |= 1 << 17; // host

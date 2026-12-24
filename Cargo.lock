@@ -3301,6 +3301,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiscid"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "dt-interface",
+ "libredox 0.2.0",
+ "log",
+ "redox-scheme",
+ "redox_syscall 0.9.5",
+ "scheme-utils",
+]
+
+[[package]]
 name = "toml"
 version = "1.2.1+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
