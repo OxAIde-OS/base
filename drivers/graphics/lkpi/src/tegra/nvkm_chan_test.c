@@ -293,6 +293,87 @@ nvkm_chan_test(struct nvkm_device *device)
 	    *semp == 0x600d1dea ? "RELEASED" : "not released");
 	printf("chan-test: GP_GET %u GP_PUT %u\n", ((volatile u32 *)userd.cpu)[0x88 / 4],
 	    ((volatile u32 *)userd.cpu)[0x8c / 4]);
+	/* Copy engine: memset 256 bytes with a pattern, copy them elsewhere, release a semaphore; verify on the CPU. */
+	{
+		struct buf ce;
+		volatile u32 *c;
+		u64 va, o2;
+		int ceobj, bad = 0, k, ret2;
+
+		if ((ret2 = mem_new(mmu, ctype, vmm, 0x1000, &ce)))
+			return ret2;
+		c = ce.cpu;
+		for (k = 0; k < 0x1000 / 4; k++)
+			c[k] = 0xdeadbeef;
+		c[0x800 / 4] = 0;
+		cflush(ce.cpu, 0x1000);
+		ceobj = nvnew(chan, VOLTA_DMA_COPY_A, NULL, 0);
+		if (ceobj < 0) {
+			printf("chan-test: VOLTA_DMA_COPY_A object failed %d\n", ceobj);
+			return ceobj;
+		}
+		printf("chan-test: VOLTA_DMA_COPY_A object ok\n");
+		va = ce.va;
+		o2 = va + 0x100;
+		p = (u32 *)((u8 *)push.cpu + 0x200);
+		i = 0;
+		p[i++] = (1 << 29) | (1 << 16) | (4 << 13) | 0;
+		p[i++] = VOLTA_DMA_COPY_A;
+		p[i++] = (1 << 29) | (2 << 16) | (4 << 13) | (0x408 >> 2);
+		p[i++] = (u32)(va >> 32);
+		p[i++] = (u32)va;
+		p[i++] = (1 << 29) | (3 << 16) | (4 << 13) | (0x700 >> 2);
+		p[i++] = 0xc0ffee00;
+		p[i++] = 0;
+		p[i++] = 4 | (3 << 16);
+		p[i++] = (1 << 29) | (2 << 16) | (4 << 13) | (0x418 >> 2);
+		p[i++] = 64;
+		p[i++] = 1;
+		p[i++] = (1 << 29) | (1 << 16) | (4 << 13) | (0x300 >> 2);
+		p[i++] = 2 | (1 << 2) | (1 << 7) | (1 << 8) | (1 << 10);
+		p[i++] = (1 << 29) | (4 << 16) | (4 << 13) | (0x400 >> 2);
+		p[i++] = (u32)(va >> 32);
+		p[i++] = (u32)va;
+		p[i++] = (u32)(o2 >> 32);
+		p[i++] = (u32)o2;
+		p[i++] = (1 << 29) | (1 << 16) | (4 << 13) | (0x418 >> 2);
+		p[i++] = 256;
+		p[i++] = (1 << 29) | (1 << 16) | (4 << 13) | (0x300 >> 2);
+		p[i++] = 2 | (1 << 2) | (1 << 7) | (1 << 8);
+		p[i++] = (1 << 29) | (3 << 16) | (4 << 13) | (0x240 >> 2);
+		p[i++] = (u32)((va + 0x800) >> 32);
+		p[i++] = (u32)(va + 0x800);
+		p[i++] = 0xce5e1ea5;
+		p[i++] = (1 << 29) | (1 << 16) | (4 << 13) | (0x300 >> 2);
+		p[i++] = (1 << 2) | (1 << 3);
+		((u64 *)gpfifo.cpu)[1] = ((u64)(push.va + 0x200) & ~3ULL) | ((u64)i << 42);
+		cflush(push.cpu, 0x1000);
+		cflush(gpfifo.cpu, 0x1000);
+		((volatile u32 *)userd.cpu)[0x8c / 4] = 2;
+		cflush(userd.cpu, 0x200);
+		nvkm_wr32(device, device->vfn->addr.user + 0x90, ch.c.token);
+		for (k = 0; k < 2000; k++) {
+			cflush(ce.cpu, 0x1000);
+			if (c[0x800 / 4] == 0xce5e1ea5)
+				break;
+			usleep_range(1000, 2000);
+		}
+		cflush(ce.cpu, 0x1000);
+		printf("chan-test: CE semaphore %#x after %d polls\n", c[0x800 / 4], k);
+		for (k = 0; k < 64; k++)
+			if (c[k] != 0xc0ffee00)
+				bad++;
+		printf("chan-test: CE memset: %d of 64 words wrong (first %#x last %#x)\n", bad, c[0], c[63]);
+		bad = 0;
+		for (k = 0; k < 64; k++)
+			if (c[0x100 / 4 + k] != 0xc0ffee00)
+				bad++;
+		printf("chan-test: CE copy: %d of 64 words wrong (first %#x last %#x); after the copy [0x200]=%#x (prefill, must stay)\n", bad,
+		    c[0x100 / 4], c[0x100 / 4 + 63], c[0x200 / 4]);
+		printf("chan-test: GP_GET %u GP_PUT %u\n", ((volatile u32 *)userd.cpu)[0x88 / 4], ((volatile u32 *)userd.cpu)[0x8c / 4]);
+		printf("chan-test: RESULT: copy engine memset+copy %s\n",
+		    (bad == 0 && c[0] == 0xc0ffee00 && c[0x800 / 4] == 0xce5e1ea5) ? "WORKS" : "FAILED");
+	}
 	printf("chan-test: RESULT: GPFIFO semaphore release %s (cached coherent page: %s, uncached NCOH page: %s)\n",
 	    *(volatile u32 *)sem2.cpu == 0x600d1deb ? "WORKS" : "FAILED",
 	    *(volatile u32 *)sem2.cpu == 0x600d1deb ? "seen" : "not seen", *semp == 0x600d1dea ? "seen" : "not seen");
