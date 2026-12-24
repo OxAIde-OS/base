@@ -242,6 +242,14 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
             log::error!("xhcid: cannot power the USB wrapper through tiscid: {e}");
             std::process::exit(1);
         }
+        // TI USB wrapper (parent node, e.g. cdns-usb@4114000): the controller is held in
+        // reset (PWRUP_RST clear) until the wrapper is configured; touching it earlier
+        // hangs the bus. Register facts: PID 0x0, W1 0x4 (bit0 PWRUP_RST, bit9 MODESTRAP_SEL,
+        // bits18:17 MODESTRAP, bit19 USB2_ONLY), STATIC_CONFIG 0x8 (bits8:5 PLL_REF_SEL).
+        if let Err(e) = ti_usb_wrapper(&device.path) {
+            log::error!("xhcid: TI USB wrapper setup failed: {e}");
+            std::process::exit(1);
+        }
         // Cadence USBSS OTG block (register map from the controller documentation / U-Boot
         // drd.h facts): DID 0x0, RID 0x4, CAPABILITIES 0x8, CMD 0x10, STS 0x14, STATE 0x18.
         // Firmware (U-Boot `usb start`) may or may not have left the host side running, so
@@ -375,5 +383,47 @@ fn tisci_power_usb1() -> Result<(), String> {
             Err(e) => log::warn!("xhcid: {p}: {e}"),
         }
     }
+    Ok(())
+}
+
+/// Bring the J721E USB wrapper out of reset in host, USB2-only mode (no SERDES yet).
+fn ti_usb_wrapper(path: &str) -> Result<(), String> {
+    let parent = path.rsplit_once('/').ok_or("bad path")?.0;
+    let addr = parent
+        .rsplit_once('@')
+        .and_then(|(_, a)| u64::from_str_radix(a, 16).ok())
+        .ok_or("no unit address in the parent node")?;
+    let base = unsafe {
+        common::physmap(addr as usize, 0x1000, common::Prot::RW, common::MemoryType::DeviceMemory)
+    }
+    .map_err(|e| format!("physmap {addr:#x}: {e}"))? as *mut u8;
+    let rd = |off: usize| unsafe { std::ptr::read_volatile(base.add(off) as *const u32) };
+    let wr = |off: usize, v: u32| unsafe { std::ptr::write_volatile(base.add(off) as *mut u32, v) };
+    log::info!("xhcid: wrapper {addr:#x}: PID {:#010x} W1 {:#010x} STATIC {:#010x}", rd(0), rd(4), rd(8));
+    // Reference clock rate code (kHz table), from the clock tiscid just enabled.
+    const RATES_KHZ: [u64; 13] = [9600, 10000, 12000, 19200, 20000, 24000, 25000, 26000, 38400, 40000, 58000, 50000, 52000];
+    let clk = std::fs::read_to_string("/scheme/tisci/clk/289/15").map_err(|e| format!("tisci clk: {e}"))?;
+    let hz: u64 = clk
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("rate="))
+        .and_then(|v| v.parse().ok())
+        .ok_or("no rate in the clk reply")?;
+    let code = RATES_KHZ.iter().position(|&k| k == hz / 1000).ok_or(format!("unsupported refclk {hz} Hz"))? as u32;
+    let mut w1 = rd(4);
+    wr(4, w1 & !1); // assert reset
+    let mut st = rd(8);
+    st &= !(0xf << 5);
+    st |= code << 5;
+    st &= !(0x3 << 1);
+    wr(8, st);
+    w1 = rd(4);
+    w1 |= 1 << 19; // USB2 only until the SERDES is brought up
+    w1 |= 1 << 9; // modestrap select
+    w1 &= !(0x3 << 17);
+    w1 |= 1 << 17; // host
+    wr(4, w1);
+    wr(4, w1 | 1); // release reset
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    log::info!("xhcid: wrapper configured (refclk {hz} Hz code {code}): W1 {:#010x} STATIC {:#010x}", rd(4), rd(8));
     Ok(())
 }
