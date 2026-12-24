@@ -2189,6 +2189,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nouveaud"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "drm-render",
+ "libc",
+ "libredox 0.2.0",
+ "log",
+ "redox_syscall 0.9.5",
+]
+
+[[package]]
 name = "num-derive"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

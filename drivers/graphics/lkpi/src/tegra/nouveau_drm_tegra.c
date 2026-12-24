@@ -856,6 +856,7 @@ nouveau_tegra_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 static const struct file_operations
 nouveau_driver_fops = {
 	.owner = THIS_MODULE,
+	.fop_flags = FOP_UNSIGNED_OFFSET,
 	.open = drm_open,
 	.release = drm_release,
 	.unlocked_ioctl = nouveau_tegra_ioctl,

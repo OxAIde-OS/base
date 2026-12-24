@@ -22,6 +22,8 @@ struct drm_device *nouveau_platform_device_create(const struct nvkm_device_tegra
 void nouveau_platform_device_destroy(struct drm_device *dev, struct nvkm_device **pdevice);
 int lkpi_tegra_gpu_power_cycle(void);
 extern int nouveau_tegra_register_node;
+extern unsigned long __drm_debug;
+char *getenv(const char *);
 
 static struct drm_device *nvd_dev;
 static struct nvkm_device *nvd_device;
@@ -35,6 +37,8 @@ nouveaud_init(int power_cycle)
 	struct drm_device *dev;
 
 	lkpi_init();
+	if (getenv("NVDRM_DEBUG") != NULL)
+		__drm_debug = 0xffffffff;
 	pdev = lkpi_tegra_gpu_platform_device(&func);
 	if (power_cycle)
 		printf("nouveaud: GPU power cycle = %d\n", lkpi_tegra_gpu_power_cycle());
