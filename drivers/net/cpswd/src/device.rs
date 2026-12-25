@@ -305,6 +305,13 @@ impl Cpsw {
         }
     }
 
+    /// Hardware occupancy of the RX and TX completion rings (diagnostic).
+    pub fn occupancy(&self) -> (u32, u32) {
+        let mut occ = [Op::read(self.rx_cq.rt + RING_OCC), Op::read(self.tx_cq.rt + RING_OCC)];
+        self.regs.batch(&mut occ);
+        (occ[0].value & RING_OCC_MASK, occ[1].value & RING_OCC_MASK)
+    }
+
     /// Drain the completion rings. Called from the tick and after every event.
     pub fn service(&mut self) -> usize {
         let mut occ = [Op::read(self.rx_cq.rt + RING_OCC), Op::read(self.tx_cq.rt + RING_OCC)];

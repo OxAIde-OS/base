@@ -313,6 +313,15 @@ impl Irq {
         }
     }
 
+    /// Trace line: vint registers and the GIC state of the line, with the ring occupancies.
+    pub fn trace(&self, regs: &Regs, occ: (u32, u32), what: &str) {
+        let what = format!("{what} (rx cq {}, tx cq {})", occ.0, occ.1);
+        inta_dump(regs, self.base, self.vint, &what);
+        if let Some(g) = &self.gicd {
+            g.dump(&what);
+        }
+    }
+
     /// Log whether the line is enabled again after an acknowledge (diagnostic).
     pub fn log_enable(&self, what: &str) {
         if let Some(g) = &self.gicd {

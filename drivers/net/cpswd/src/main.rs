@@ -140,6 +140,49 @@ fn log_stats(c: &Cpsw) {
     log::info!("cpswd: stats {:?} link {}", c.stats, if c.is_up() { "up" } else { "down" });
 }
 
+/// Period of the fast poll loop measured with the generic counter: histogram, printed once.
+struct Hist {
+    last: u64,
+    freq: u64,
+    n: u32,
+    buckets: [u32; 7],
+}
+
+const HIST_LIMITS_US: [u64; 7] = [150, 250, 500, 1000, 2000, 5000, 20000];
+
+fn cntvct() -> u64 {
+    let v: u64;
+    unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) v) };
+    v
+}
+
+impl Hist {
+    fn new() -> Self {
+        let f: u64;
+        unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
+        Hist { last: 0, freq: f.max(1), n: 0, buckets: [0; 7] }
+    }
+    /// A fast-poll tick; `restart` after a pause (the first sample is then not a period).
+    fn tick(&mut self, restart: bool) {
+        let now = cntvct();
+        if !restart && self.last != 0 && self.n < 5000 {
+            let us = (now - self.last) * 1_000_000 / self.freq;
+            // Gaps of 20 ms and more are pauses (sleeping on the interrupt), not loop periods.
+            if let Some(b) = HIST_LIMITS_US.iter().position(|l| us < *l) {
+                self.buckets[b] += 1;
+                self.n += 1;
+            }
+            if self.n == 5000 {
+                log::info!(
+                    "cpswd: fast poll period histogram (5000 ticks; <150us <250 <500 <1ms <2ms <5ms <20ms): {:?}",
+                    self.buckets
+                );
+            }
+        }
+        self.last = now;
+    }
+}
+
 fn service_and_tick(scheme: &mut NetworkScheme<Cpsw>) {
     scheme.adapter_mut().service();
     scheme.tick().expect("cpswd: scheme tick failed");
@@ -261,6 +304,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let mut last_stats = Instant::now();
     let mut drain = [0u8; 64];
     let mut pending: Option<[u8; 8]> = None;
+    let mut hist = Hist::new();
+    let mut cycles = 0u32;
     let mut idle_since = Instant::now();
     let mut event_queue = event_queue;
     loop {
@@ -286,6 +331,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
         if let Source::Tick = event.user_data {
             let _ = tick_rx.read(&mut drain);
+            hist.tick(!fast.load(std::sync::atomic::Ordering::Relaxed));
             let c = scheme.adapter_mut();
             if let Some(i) = irq.as_mut() {
                 let n = c.service();
@@ -295,14 +341,26 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                         if n > 0 {
                             idle_since = Instant::now();
                         } else if idle_since.elapsed() >= NAPI_IDLE {
-                            // Quiet: unmask, look once more, sleep on the interrupt.
-                            let _ = i.file.write(&count);
-                            if c.stats.irqs == 1 {
-                                i.log_enable("after the first acknowledge");
+                            // Quiet: clear the status, look at the rings once more, then unmask and sleep on the interrupt.
+                            i.clear(c.regs(), false);
+                            let again = c.service();
+                            c.stats.poll_found += again as u64;
+                            if again > 0 {
+                                idle_since = Instant::now();
+                            } else {
+                                cycles += 1;
+                                if cycles <= 50 {
+                                    let occ = c.occupancy();
+                                    i.trace(c.regs(), occ, &format!("re-arm {cycles}: before unmask"));
+                                }
+                                let _ = i.file.write(&count);
+                                if cycles <= 50 {
+                                    let occ = c.occupancy();
+                                    i.trace(c.regs(), occ, &format!("re-arm {cycles}: after unmask"));
+                                }
+                                pending = None;
+                                fast.store(false, std::sync::atomic::Ordering::Relaxed);
                             }
-                            c.stats.poll_found += c.service() as u64;
-                            pending = None;
-                            fast.store(false, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     None => {
