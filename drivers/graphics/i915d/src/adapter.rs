@@ -269,7 +269,7 @@ pub struct DrmAdapter {
     readback: Option<Arc<Mutex<ReadbackState>>>,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct ReadbackState {
     /// (mapping, pitch, width, height), set by every plane update
     fb: Option<(Arc<Mapping>, usize, u32, u32)>,
