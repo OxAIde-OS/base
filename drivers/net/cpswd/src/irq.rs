@@ -87,6 +87,23 @@ impl Gicd {
     fn rd(&self, off: usize) -> u32 {
         unsafe { std::ptr::read_volatile(self.p.add(off) as *const u32) }
     }
+    /// Every pending SPI word (INTID 32..1023).
+    fn pending_all(&self) -> Vec<u32> {
+        (1..32).map(|w| self.rd(0x200 + 4 * w)).collect()
+    }
+    fn pending_diff(&self, before: &[u32], what: &str) {
+        let now = self.pending_all();
+        let mut changed = false;
+        for (i, (b, n)) in before.iter().zip(&now).enumerate() {
+            if b != n {
+                changed = true;
+                log::info!("cpswd: GICD ISPENDR word {} (INTID {}..) {what}: {b:#x} -> {n:#x}", i + 1, (i + 1) * 32);
+            }
+        }
+        if !changed {
+            log::info!("cpswd: GICD ISPENDR (all words) {what}: no change");
+        }
+    }
     fn dump(&self, what: &str) {
         let (w, b) = (self.intid / 32, self.intid % 32);
         let bit = |off: usize| (self.rd(off + 4 * w) >> b) & 1;
@@ -216,6 +233,7 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
     inta_dump(regs, base, vint, "after the ring events");
     intr_probe(out, "before the mux call");
     let mut routed = false;
+    let mut kept: Option<String> = None;
     for (n, (c, ev)) in candidates.iter().enumerate() {
         if let Err(e) = irq_cmd("set", c) {
             log::warn!("cpswd: route candidate {n} ({c}): {e}");
@@ -224,7 +242,12 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
         log::info!("cpswd: route candidate {n} accepted by the firmware ({c}); testing with a software-raised vint");
         intr_probe(out, "after the mux call");
         regs.wr(base + VINT_ENABLE_SET, 1);
+        let snap = gicd.as_ref().map(|g| g.pending_all());
         regs.wr(base + VINT_STATUS_SET, 1);
+        if let (Some(g), Some(b)) = (&gicd, &snap) {
+            sleep(Duration::from_millis(2));
+            g.pending_diff(b, "2 ms after STATUS_SET");
+        }
         inta_dump(regs, base, vint, "just after STATUS_SET");
         if let Some(g) = &gicd {
             g.dump("just after STATUS_SET");
@@ -242,6 +265,9 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
         inta_dump(regs, base, vint, "after the wait");
         if let Some(g) = &gicd {
             g.dump(if got { "after the interrupt" } else { "after 100 ms" });
+            if let Some(b) = &snap {
+                g.pending_diff(b, "after the wait");
+            }
         }
         regs.wr(base + VINT_STATUS_CLEAR, 1);
         regs.wr(base + VINT_ENABLE_CLEAR, 1);
@@ -251,14 +277,36 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
             routed = true;
             break;
         }
-        log::warn!("cpswd: route candidate {n}: no interrupt after 100 ms (masked status {st:#x}); released");
-        let _ = irq_cmd("release", c);
-        if ev.is_some() {
-            // The combined message re-set the first ring event too; restore the plain mapping.
-            let _ = irq_cmd("set", &ev_cmds[0]);
-        }
+        log::warn!("cpswd: route candidate {n}: no interrupt after 100 ms (masked status {st:#x}); route kept for the traffic test");
+        kept = Some(c.clone());
     }
     if !routed {
+        // Real ring events instead of a software STATUS_SET: the route stays programmed for 5 s of ordinary traffic.
+        if let Some(c) = &kept {
+            let snap = gicd.as_ref().map(|g| g.pending_all());
+            regs.wr(base + VINT_STATUS_CLEAR, BITS);
+            regs.wr(base + VINT_ENABLE_SET, BITS);
+            let mut count = [0u8; 8];
+            let mut irqs = 0u32;
+            for _ in 0..500 {
+                if matches!(file.read(&mut count), Ok(8)) {
+                    irqs += 1;
+                    let _ = file.write(&count);
+                }
+                sleep(Duration::from_millis(10));
+            }
+            inta_dump(regs, base, vint, "after 5 s of real traffic");
+            if let Some(g) = &gicd {
+                g.dump("after 5 s of real traffic");
+                if let Some(b) = &snap {
+                    g.pending_diff(b, "after 5 s of real traffic");
+                }
+            }
+            log::info!("cpswd: kernel interrupts seen during the 5 s traffic test: {irqs}");
+            regs.wr(base + VINT_ENABLE_CLEAR, BITS);
+            regs.wr(base + VINT_STATUS_CLEAR, BITS);
+            let _ = irq_cmd("release", c);
+        }
         for r in &ev_cmds {
             let _ = irq_cmd("release", r);
         }
