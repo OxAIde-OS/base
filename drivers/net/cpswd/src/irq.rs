@@ -35,11 +35,12 @@ fn irq_cmd(verb: &str, args: &str) -> Result<(), String> {
 }
 
 /// J721E main NAVSS interrupt router: `ti,interrupt-ranges` as <output parent-SPI count>*, and the GIC phandle of the
-/// control device tree. U-Boot's control tree does not carry the router node, so this is the fallback.
+/// control device tree. The parent values are GIC INTIDs (router output 10 -> INTID 74 = SPI cell 42; verified on the
+/// board). U-Boot's control tree does not carry the router node, so this is the fallback.
 const BUILTIN_RANGES: [u32; 9] = [0x00, 0x40, 0x40, 0x40, 0x1c0, 0x40, 0x80, 0x2a0, 0x40];
 const BUILTIN_GIC: u32 = 1;
 
-/// First output index and the GIC SPI it maps to, from the router's `ti,interrupt-ranges` (<out parent count>*).
+/// First output index and the GIC SPI cell (INTID - 32) it maps to, from the router's `ti,interrupt-ranges` (<out parent count>*).
 fn gic_route(out_start: u32, out_num: u32) -> Result<(u32, u32, u32), String> {
     let mut cells = BUILTIN_RANGES.to_vec();
     let mut gic = BUILTIN_GIC;
@@ -62,7 +63,8 @@ fn gic_route(out_start: u32, out_num: u32) -> Result<(u32, u32, u32), String> {
         let (base, parent, count) = (t[0], t[1], t[2]);
         for out in out_start..out_start + out_num {
             if out >= base && out < base + count {
-                return Ok((out, parent + (out - base), gic));
+                // The parent field is the GIC INTID (hardware interrupt number); the device tree SPI cell is INTID - 32.
+                return Ok((out, parent + (out - base) - 32, gic));
             }
         }
     }
