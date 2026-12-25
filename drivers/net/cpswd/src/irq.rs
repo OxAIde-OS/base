@@ -69,6 +69,43 @@ fn gic_route(out_start: u32, out_num: u32) -> Result<(u32, u32, u32), String> {
     Err(format!("no router output of {out_start}..+{out_num} is mapped to the GIC (ranges {cells:?})"))
 }
 
+/// Read-only view of the GIC distributor state of one SPI (diagnostic).
+struct Gicd {
+    p: *const u8,
+    intid: usize,
+}
+
+impl Gicd {
+    fn map(gic: u32, spi: u32) -> Option<Gicd> {
+        let dtb = dt_interface::read_dtb().ok()?;
+        let tree = Tree::parse(&dtb).ok()?;
+        let node = tree.by_phandle(gic)?;
+        let (addr, _) = *tree.regs(node).first()?;
+        let p = unsafe { common::physmap(addr as usize, 0x10000, common::Prot::RO, common::MemoryType::DeviceMemory) }.ok()?;
+        Some(Gicd { p: p as *const u8, intid: spi as usize + 32 })
+    }
+    fn rd(&self, off: usize) -> u32 {
+        unsafe { std::ptr::read_volatile(self.p.add(off) as *const u32) }
+    }
+    fn dump(&self, what: &str) {
+        let (w, b) = (self.intid / 32, self.intid % 32);
+        let bit = |off: usize| (self.rd(off + 4 * w) >> b) & 1;
+        let cfg = (self.rd(0xc00 + 4 * (self.intid / 16)) >> (2 * (self.intid % 16))) & 3;
+        let r = self.intid * 8;
+        log::info!(
+            "cpswd: GICD INTID {} {what}: CTLR {:#x} ISENABLER {} ISPENDR {} ISACTIVER {} ICFGR {:#x} IROUTER {:#x}:{:#x}",
+            self.intid,
+            self.rd(0),
+            bit(0x100),
+            bit(0x200),
+            bit(0x300),
+            cfg,
+            self.rd(0x6000 + r + 4),
+            self.rd(0x6000 + r)
+        );
+    }
+}
+
 /// Log what the Resource Manager gave this host in the interrupt aggregator and router (all subtypes), once.
 fn probe() {
     for (dev, name) in [(DEV_INTA, "inta"), (DEV_INTR, "intr")] {
@@ -117,6 +154,10 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
     // The kernel interrupt first, so that a route that works is seen.
     let path = format!("/scheme/irq/phandle-{gic}/0,{spi},4");
     let mut file = File::create(&path).map_err(|e| format!("open {path}: {e}"))?;
+    let gicd = Gicd::map(gic, spi);
+    if let Some(g) = &gicd {
+        g.dump("after open");
+    }
 
     // Ring events -> global events -> status bits of the vint (event origin = the ring accelerator, index = ring).
     let mut events = Vec::new();
@@ -137,11 +178,7 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
     // vint -> router -> GIC. Mux message: src and dst are both the router (input = vint, output = host). Then
     // Linux-style (source = aggregator) and TI-style (core device as destination, sent with the first ring event).
     // Each candidate is tried by raising the virtual interrupt by hand.
-    let candidates: [(String, Option<usize>); 3] = [
-        (format!("src={DEV_INTR} idx={vint} dst={DEV_INTR} host={out}"), None),
-        (format!("src={DEV_INTA} idx={vint} dst={DEV_INTR} host={out}"), None),
-        (format!("{} dst=1 host={spi}", ev_cmds[0]), Some(0)),
-    ];
+    let candidates: [(String, Option<usize>); 1] = [(format!("src={DEV_INTR} idx={vint} dst={DEV_INTR} host={out}"), None)];
     let mut routed = false;
     for (n, (c, ev)) in candidates.iter().enumerate() {
         if let Err(e) = irq_cmd("set", c) {
@@ -151,6 +188,9 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
         log::info!("cpswd: route candidate {n} accepted by the firmware ({c}); testing with a software-raised vint");
         regs.wr(base + VINT_ENABLE_SET, 1);
         regs.wr(base + VINT_STATUS_SET, 1);
+        if let Some(g) = &gicd {
+            g.dump("just after STATUS_SET");
+        }
         let mut count = [0u8; 8];
         let mut got = false;
         for _ in 0..100 {
@@ -161,6 +201,9 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
             sleep(Duration::from_millis(1));
         }
         let st = regs.rd(base + VINT_STATUSM);
+        if let Some(g) = &gicd {
+            g.dump(if got { "after the interrupt" } else { "after 100 ms" });
+        }
         regs.wr(base + VINT_STATUS_CLEAR, 1);
         regs.wr(base + VINT_ENABLE_CLEAR, 1);
         if got {
