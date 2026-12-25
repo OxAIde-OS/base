@@ -833,7 +833,7 @@ impl GraphicsAdapter for DrmAdapter {
                             let d = d.clip(f.width, f.height);
                             map.flush(d.y as usize * pitch, d.height as usize * pitch);
                         }
-                        None => map.flush(0, f.height as usize * pitch),
+                        Some(None) | None => map.flush(0, f.height as usize * pitch),
                     }
                     self.stats.flush += t0.elapsed();
                 }
