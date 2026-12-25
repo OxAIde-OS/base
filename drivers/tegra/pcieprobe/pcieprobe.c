@@ -172,7 +172,15 @@ static void stage1(void)
 
 	printf("stage 1: BPMP power-on of C5 (ctrl %d)\n", CTRL_ID);
 	show("pg/17"); show("clk/225");
-	bpmp("uphy/5", "on", NULL, 0);
+	/* edk2 only sends this when PcdBPMPPCIeControllerEnable is set; the T194 BPMP lists controllers 0-4 (C5 may be rejected): not fatal. */
+	{
+		int f = bpmp_fail;
+
+		if (bpmp("uphy/5", "on", NULL, 0) < 0) {
+			bpmp_fail = f;
+			printf("  (UPHY controller state rejected by the BPMP: continuing without it)\n");
+		}
+	}
 	us(100000);	/* T_PVPERL as in UEFI */
 	bpmp("pg/17", "on", NULL, 0);
 	bpmp("clk/225", "enable", NULL, 0);
