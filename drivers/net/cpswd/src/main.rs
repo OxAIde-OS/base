@@ -30,7 +30,10 @@ const TICK: Duration = Duration::from_millis(2);
 /// Safety-net poll when the ring interrupts work.
 /// Adaptive polling: shortest period while frames keep arriving, doubling back to TICK when idle.
 const TICK_MIN_US: u64 = 100;
-const TICK_IRQ: Duration = Duration::from_millis(10);
+/// Interrupt mode: the safety poll period while sleeping on the interrupt, and how long the rings must stay empty
+/// before the line is unmasked again.
+const TICK_IRQ: Duration = Duration::from_millis(100);
+const NAPI_IDLE: Duration = Duration::from_millis(2);
 const LINK_WAIT: Duration = Duration::from_secs(8);
 
 /// Register access. The NAVSS ring/channel run-time pages (and nothing else) always go through the kernel's
@@ -194,7 +197,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     } else {
         match irq::setup(cpsw.regs(), cpsw.plan()) {
             Ok(i) => {
-                log::info!("cpswd: interrupt driven: vint {} SPI {} rings {:?}; 10 ms safety poll", i.vint(), i.spi, i.events());
+                log::info!("cpswd: interrupt driven: vint {} SPI {} rings {:?}; 100 ms safety poll", i.vint(), i.spi, i.events());
                 Some(i)
             }
             Err(e) => {
@@ -208,15 +211,17 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let period_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(tick.as_micros() as u64));
     let period_thread = period_us.clone();
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("cpswd: failed to create pipe");
-    thread::Builder::new()
+    let tick_thread = thread::Builder::new()
         .name("cpswd-tick".into())
         .spawn(move || loop {
-            thread::sleep(Duration::from_micros(period_thread.load(std::sync::atomic::Ordering::Relaxed)));
+            // Parked, so that the interrupt handler can start the fast polling at once.
+            thread::park_timeout(Duration::from_micros(period_thread.load(std::sync::atomic::Ordering::Relaxed)));
             if tick_tx.write_all(&[0]).is_err() {
                 return;
             }
         })
         .expect("cpswd: failed to spawn tick thread");
+    let tick_thread = tick_thread.thread().clone();
 
     let mut scheme = NetworkScheme::new(move || cpsw, daemon, "network.cpsw".to_string());
 
@@ -246,6 +251,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let mut last_link = Instant::now();
     let mut last_stats = Instant::now();
     let mut drain = [0u8; 64];
+    let mut pending: Option<[u8; 8]> = None;
+    let mut idle_since = Instant::now();
     let mut event_queue = event_queue;
     loop {
         let event = match event_queue.next() {
@@ -257,37 +264,47 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         if let Source::Irq = event.user_data {
             let i = irq.as_mut().expect("irq event without irq");
             let mut count = [0u8; 8];
-            if matches!(i.file.read(&mut count), Ok(8)) {
-                // The line is masked until the count is written back. Drain, clear the status, unmask, and look at the
-                // rings once more: an event between the drain and the clear would otherwise be lost.
-                let c = scheme.adapter_mut();
-                c.stats.irqs += 1;
-                let n = c.service();
-                let diag = c.stats.irqs <= 5;
-                let st = i.clear(c.regs(), diag);
-                if diag {
-                    log::info!("cpswd: interrupt {}: drained {n}, masked status {st:#x}", c.stats.irqs);
-                }
-                let _ = i.file.write(&count);
-                if c.stats.irqs == 1 {
-                    i.log_enable("after the first acknowledge");
-                }
-                c.service();
+            if matches!(i.file.read(&mut count), Ok(8)) && pending.is_none() {
+                // The line stays masked while the rings are polled (the ring event is level-like: up when non-empty,
+                // down when empty); it is unmasked when they have been empty for NAPI_IDLE.
+                scheme.adapter_mut().stats.irqs += 1;
+                pending = Some(count);
+                idle_since = Instant::now();
+                period_us.store(TICK_MIN_US, std::sync::atomic::Ordering::Relaxed);
+                tick_thread.unpark();
             }
         }
         if let Source::Tick = event.user_data {
             let _ = tick_rx.read(&mut drain);
             let c = scheme.adapter_mut();
             if let Some(i) = irq.as_mut() {
-                // An interrupt whose event never arrived stays masked until acknowledged.
-                let mut count = [0u8; 8];
-                let mut n = c.service();
-                if matches!(i.file.read(&mut count), Ok(8)) {
-                    i.clear(c.regs(), false);
-                    let _ = i.file.write(&count);
-                    n += c.service();
-                }
+                let n = c.service();
                 c.stats.poll_found += n as u64;
+                match pending {
+                    Some(count) => {
+                        if n > 0 {
+                            idle_since = Instant::now();
+                        } else if idle_since.elapsed() >= NAPI_IDLE {
+                            // Quiet: unmask, look once more, sleep on the interrupt.
+                            let _ = i.file.write(&count);
+                            if c.stats.irqs == 1 {
+                                i.log_enable("after the first acknowledge");
+                            }
+                            c.stats.poll_found += c.service() as u64;
+                            pending = None;
+                            period_us.store(TICK_IRQ.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    None => {
+                        // An interrupt whose event never reached us stays masked until acknowledged.
+                        let mut count = [0u8; 8];
+                        if matches!(i.file.read(&mut count), Ok(8)) {
+                            pending = Some(count);
+                            idle_since = Instant::now();
+                            period_us.store(TICK_MIN_US, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
             } else {
                 // Polling: spin briefly while traffic flows, back off to the idle period.
                 let n = c.service();
