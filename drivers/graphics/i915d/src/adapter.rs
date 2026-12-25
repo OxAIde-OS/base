@@ -344,6 +344,18 @@ impl DrmAdapter {
         let wr = self.drm.ioctl(0x3a, &mut w);
         let wt = t0.elapsed();
         let s1 = seq(self);
+        // The same wait as an event (_DRM_VBLANK_EVENT): does a vblank event reach read()?
+        let mut we = [0u64; 3];
+        we[0] = 1 | (index << 1) | 0x0400_0000 | (1u64 << 32);
+        we[1] = 0xD1A6;
+        let wer = self.drm.ioctl(0x3a, &mut we);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mut ebuf = [0u8; 256];
+        let er = self.drm.read(&mut ebuf);
+        log::info!(
+            "i915d: vblank diag [{tag}] WAIT_VBLANK|EVENT {wer:?}, read after 60 ms: {er:?} {:02x?}",
+            &ebuf[..er.as_ref().map_or(0, |n| (*n).min(40))]
+        );
         let irqs1 = crate::pci::IRQ_FIRES.load(Ordering::Relaxed);
         log::info!(
             "i915d: vblank diag [{tag}] CRTC {crtc} (index {index}): seq {s0:?} -> {s1:?} (active, sequence); WAIT_VBLANK {wr:?} in {wt:?} (reply seq {}); irqs {irqs0} -> {irqs1}",
@@ -366,6 +378,8 @@ impl DrmAdapter {
                     while off + 8 <= n {
                         let ty = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
                         let len = (u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize).max(8);
+                        let ud0 = if off + 16 <= n { u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap()) } else { 0 };
+                        log::info!("i915d: DRM event type {ty} len {len} user_data {ud0:#x} (waiting for flip on CRTC {crtc})");
                         if ty == DRM_EVENT_FLIP_COMPLETE && off + 16 <= n {
                             let ud = u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap());
                             if ud == u64::from(crtc) {
