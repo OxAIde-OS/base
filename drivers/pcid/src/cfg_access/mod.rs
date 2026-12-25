@@ -41,7 +41,7 @@ pub(crate) fn parse_interrupt_map<'a>(
     let mut interrupt_map = Vec::<InterruptMap>::new();
     while let Ok([addr1, addr2, addr3, int1, phandle]) = interrupt_map_data.next_chunk::<5>() {
         let parent = dt.root().resolve_phandle(PHandle::new(phandle)).unwrap();
-        match parent.property::<AddressCells>().unwrap().0 {
+        match parent.property::<AddressCells>().map(|a| a.0).unwrap_or(0) {
             0 => {}
             1 => {
                 assert_eq!(interrupt_map_data.next().unwrap(), 0);

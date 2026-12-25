@@ -63,6 +63,7 @@
  *   pcieprobe 2   P2U PHYs, APPL setup, core reset release; read the DBI id
  *   pcieprobe 3   root-port (DBI) setup, PERST#/LTSSM, wait for the link
  *   pcieprobe 4   iATU outbound CFG0 window; read the config header of bus 1 dev 0 (reads only)
+ *   pcieprobe 5   read the NVMe controller registers (CAP, VS, CC, CSTS) through BAR0 and the outbound memory window (reads only)
  *   pcieprobe off undo: PME turn-off, resets, clock, UPHY, power gate (as UEFI does at ExitBootServices)
  *
  * The register values and their order follow edk2-nvidia PcieControllerDxe.c
@@ -356,6 +357,45 @@ static void stage4(void)
 	}
 }
 
+static void stage5(void)
+{
+	volatile uint8_t *atu, *cfg, *bar;
+	uint32_t b0, b1, cmd;
+	uint64_t pci, cpu;
+
+	printf("stage 5: NVMe controller registers through BAR0 (reads only)\n");
+	dbi = (volatile uint8_t *)map(DBI_BASE, DBI_SIZE);
+	atu = (volatile uint8_t *)map(ATU_BASE, 0x40000);
+	cfg = (volatile uint8_t *)map(CFG_BASE, 0x40000);
+	atu_cfg(atu, 0, 0x4, CFG_BASE, (1u << 24), 0x40000);
+	b0 = r32(cfg, 0x10); b1 = r32(cfg, 0x14); cmd = r32(cfg, 4);
+	pci = ((uint64_t)b1 << 32) | (b0 & ~0xfu);
+	cpu = pci + 0x1f00000000UL;
+	printf("  endpoint cmd/status %08x, BAR0 %08x %08x -> PCI %#llx, CPU %#llx\n", cmd, b0, b1, (unsigned long long)pci, (unsigned long long)cpu);
+	printf("  root port: bus %08x, mem window %08x, cmd %08x\n", r32(dbi, 0x18), r32(dbi, 0x20), r32(dbi, 4));
+	printf("  ATU2: base %08x%08x limit %08x%08x target %08x%08x cr1 %08x cr2 %08x\n", r32(atu, 0x400 + 0xc), r32(atu, 0x400 + 0x8), r32(atu, 0x400 + 0x20), r32(atu, 0x400 + 0x10),
+	    r32(atu, 0x400 + 0x18), r32(atu, 0x400 + 0x14), r32(atu, 0x400), r32(atu, 0x400 + 0x4));
+	if (pci == 0) { printf("  BAR0 not assigned\n"); return; }
+	bar = (volatile uint8_t *)map(cpu, 0x4000);
+	printf("  CAP %08x%08x  VS %08x  CC %08x  CSTS %08x  AQA %08x\n", r32(bar, 4), r32(bar, 0), r32(bar, 8), r32(bar, 0x14), r32(bar, 0x1c), r32(bar, 0x24));
+}
+
+static void stage6(void)
+{
+	unsigned aer;
+
+	printf("stage 6: root port error state (reads only)\n");
+	appl = (volatile uint8_t *)map(APPL_BASE, APPL_SIZE);
+	dbi = (volatile uint8_t *)map(DBI_BASE, DBI_SIZE);
+	printf("  cmd/status %08x, bus %08x, io/secstatus %08x, mem %08x, bridge ctl/int %08x, LNKCTL/STA %08x, DEVCTL/STA %08x\n", r32(dbi, 4), r32(dbi, 0x18), r32(dbi, 0x1c), r32(dbi, 0x20),
+	    r32(dbi, 0x3c), r32(dbi, 0x80), r32(dbi, 0x78));
+	appl_dump("now");
+	aer = find_ext_cap(0x1);
+	if (aer) printf("  AER @%03x: uncorr status %08x mask %08x, corr status %08x, root status %08x\n", aer, r32(dbi, aer + 4), r32(dbi, aer + 8), r32(dbi, aer + 0x10), r32(dbi, aer + 0x30));
+	else printf("  no AER capability\n");
+	printf("  APPL INTR status L0 %08x, L1_8 %08x\n", r32(appl, 0xc), r32(appl, 0x4c));
+}
+
 static void off(void)
 {
 	uint32_t v;
@@ -381,7 +421,9 @@ int main(int argc, char **argv)
 	else if (!strcmp(s, "2")) stage2();
 	else if (!strcmp(s, "3")) stage3();
 	else if (!strcmp(s, "4")) stage4();
+	else if (!strcmp(s, "5")) stage5();
+	else if (!strcmp(s, "6")) stage6();
 	else if (!strcmp(s, "off")) off();
-	else { fprintf(stderr, "usage: pcieprobe 1|2|3|4|off\n"); return 2; }
+	else { fprintf(stderr, "usage: pcieprobe 1|2|3|4|5|6|off\n"); return 2; }
 	return 0;
 }
