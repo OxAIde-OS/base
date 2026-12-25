@@ -273,7 +273,14 @@ lkpi_host_sleep_ns(long long ns)
 					win_start = end;
 					win_count = 0;
 				}
-				if (++win_count == 3000) {
+				static unsigned long spin_n;
+
+				if (spin_n == 0) {
+					const char *e = getenv("LKPI_SPIN_N");	/* a 1-2 ms poll loop is ~1300 per 2 s: lower this to find it */
+
+					spin_n = e != NULL && atol(e) > 0 ? (unsigned long)atol(e) : 3000;
+				}
+				if (++win_count == spin_n) {
 					void *bt[BT_DEPTH];
 					int i;
 

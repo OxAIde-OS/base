@@ -392,9 +392,17 @@ tegra_irq_poll_thread(void *data)
 	struct tegra_irq *ti = data;
 
 	while (!ti->stop) {
+		/*
+		 * Sleeps under 2 ms are yield loops in lkpi_host_sleep_ns: this thread idled at 100% CPU
+		 * (and flooded the kernel log with wake-ups) while the diagnostic was off. Park it on a
+		 * long sleep until a test turns the flag on.
+		 */
+		if (!lkpi_tegra_irq_poll) {
+			msleep(50);
+			continue;
+		}
 		usleep_range(1000, 2000);
-		if (lkpi_tegra_irq_poll)
-			ti->handler((int)ti->irq, ti->arg);
+		ti->handler((int)ti->irq, ti->arg);
 	}
 	return 0;
 }
