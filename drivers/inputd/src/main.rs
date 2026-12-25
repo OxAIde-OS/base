@@ -20,7 +20,7 @@ use std::os::fd::IntoRawFd;
 use inputd::{ControlEvent, VtEvent, VtEventKind};
 use libredox::errno::ESTALE;
 use libredox::Fd;
-use orbclient::{Event, EventOption};
+use orbclient::{Event, EventOption, FocusEvent};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult, Response, SignalBehavior, Socket};
 use scheme_utils::{Blocking, FpathWriter, HandleMap};
@@ -46,6 +46,9 @@ enum Handle {
         needs_handoff: bool,
         notified: bool,
         vt: usize,
+        /// Opened as `consumer/focus`: gets an orbclient `FocusEvent` whenever its VT is activated
+        /// (`focused = true`) or deactivated (`false`), and one with the current state when opened.
+        focus_events: bool,
     },
     Display {
         events: EventFlags,
@@ -156,7 +159,38 @@ impl<'a> InputScheme<'a> {
             vt: new_active,
         });
 
+        let old_active = self.active_vt;
         self.active_vt = Some(new_active);
+
+        // Tell consumers that asked for it (cosmic-comp): the old VT lost the display, the new one got it.
+        for handle in self.handles.values_mut() {
+            if let Handle::Consumer {
+                pending,
+                notified,
+                vt,
+                focus_events: true,
+                ..
+            } = handle
+            {
+                let focused = if *vt == new_active {
+                    true
+                } else if Some(*vt) == old_active {
+                    false
+                } else {
+                    continue;
+                };
+                let ev = FocusEvent { focused }.to_event();
+                // SAFETY: Event is a plain repr(C) struct of three i64
+                pending.extend_from_slice(unsafe {
+                    core::slice::from_raw_parts(
+                        (&ev as *const Event).cast::<u8>(),
+                        size_of::<Event>(),
+                    )
+                });
+                *notified = false;
+                self.has_new_events = true;
+            }
+        }
     }
 
     fn switch_keymap(&mut self, new_active: usize) {
@@ -239,12 +273,26 @@ impl SchemeSync for InputScheme<'_> {
                 if self.active_vt.is_none() {
                     self.switch_vt(vt);
                 }
+                let focus_events = path_parts.next() == Some("focus");
+                let mut pending = Vec::new();
+                if focus_events {
+                    let ev = FocusEvent {
+                        focused: self.active_vt == Some(vt),
+                    }
+                    .to_event();
+                    // SAFETY: Event is a plain repr(C) struct of three i64
+                    pending.extend_from_slice(unsafe {
+                        core::slice::from_raw_parts((&ev as *const Event).cast::<u8>(), size_of::<Event>())
+                    });
+                    self.has_new_events = true;
+                }
                 Handle::Consumer {
                     events: EventFlags::empty(),
-                    pending: Vec::new(),
+                    pending,
                     needs_handoff: false,
                     notified: false,
                     vt,
+                    focus_events,
                 }
             }
             "consumer_bootlog" => {
@@ -259,6 +307,7 @@ impl SchemeSync for InputScheme<'_> {
                     needs_handoff: false,
                     notified: false,
                     vt: 1,
+                    focus_events: false,
                 }
             }
             "handle" | "handle_early" => {
