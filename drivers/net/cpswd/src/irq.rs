@@ -106,6 +106,40 @@ impl Gicd {
     }
 }
 
+/// Optional (marker file /etc/cpswd-inta-el0-test): ONE EL0 read of the interrupt router's mux control of `out`
+/// (cfg base + 4 + 4 * out: bit 16 INT_ENABLE, bits 8:0 input). Printed before the read too (an SError means the
+/// router is not reachable from EL0).
+fn intr_probe(out: u32, what: &str) {
+    if !std::path::Path::new("/etc/cpswd-inta-el0-test").exists() {
+        return;
+    }
+    let off = 4 + 4 * out as usize;
+    let p = match unsafe { common::physmap(INTR_BASE as usize, 0x1000, common::Prot::RO, common::MemoryType::DeviceMemory) } {
+        Ok(p) => p as *const u8,
+        Err(e) => {
+            log::warn!("cpswd: INTR EL0 probe: physmap {INTR_BASE:#x}: {e}");
+            return;
+        }
+    };
+    eprintln!("cpswd: INTR EL0 probe {what}: reading MUXCNTL_{out} at {:#x} from EL0", INTR_BASE + off as u64);
+    let v = unsafe { std::ptr::read_volatile(p.add(off) as *const u32) };
+    unsafe { std::arch::asm!("dsb sy", "isb") };
+    eprintln!("cpswd: INTR EL0 probe {what}: MUXCNTL_{out} = {v:#x} (INT_ENABLE {}, input {})", (v >> 16) & 1, v & 0x1ff);
+    log::info!("cpswd: INTR EL0 probe {what}: MUXCNTL_{out} = {v:#x} (INT_ENABLE {}, input {})", (v >> 16) & 1, v & 0x1ff);
+}
+
+/// Log the vint's real-time registers (low words): enable, raw status, masked status.
+fn inta_dump(regs: &Regs, base: u64, vint: u32, what: &str) {
+    let mut ops = [Op::read(base + VINT_ENABLE_SET), Op::read(base + VINT_STATUS_SET), Op::read(base + VINT_STATUSM)];
+    regs.batch(&mut ops);
+    log::info!(
+        "cpswd: INTA vint {vint} {what}: ENABLE {:#x} STATUS {:#x} STATUSM {:#x}",
+        ops[0].value,
+        ops[1].value,
+        ops[2].value
+    );
+}
+
 /// Log what the Resource Manager gave this host in the interrupt aggregator and router (all subtypes), once.
 fn probe() {
     for (dev, name) in [(DEV_INTA, "inta"), (DEV_INTR, "intr")] {
@@ -179,6 +213,8 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
     // Linux-style (source = aggregator) and TI-style (core device as destination, sent with the first ring event).
     // Each candidate is tried by raising the virtual interrupt by hand.
     let candidates: [(String, Option<usize>); 1] = [(format!("src={DEV_INTR} idx={vint} dst={DEV_INTR} host={out}"), None)];
+    inta_dump(regs, base, vint, "after the ring events");
+    intr_probe(out, "before the mux call");
     let mut routed = false;
     for (n, (c, ev)) in candidates.iter().enumerate() {
         if let Err(e) = irq_cmd("set", c) {
@@ -186,8 +222,10 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
             continue;
         }
         log::info!("cpswd: route candidate {n} accepted by the firmware ({c}); testing with a software-raised vint");
+        intr_probe(out, "after the mux call");
         regs.wr(base + VINT_ENABLE_SET, 1);
         regs.wr(base + VINT_STATUS_SET, 1);
+        inta_dump(regs, base, vint, "just after STATUS_SET");
         if let Some(g) = &gicd {
             g.dump("just after STATUS_SET");
         }
@@ -201,6 +239,7 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
             sleep(Duration::from_millis(1));
         }
         let st = regs.rd(base + VINT_STATUSM);
+        inta_dump(regs, base, vint, "after the wait");
         if let Some(g) = &gicd {
             g.dump(if got { "after the interrupt" } else { "after 100 ms" });
         }

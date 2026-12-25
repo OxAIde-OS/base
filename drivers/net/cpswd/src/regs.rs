@@ -109,6 +109,8 @@ pub const UDMAP_GCFG: u64 = 0x285c_0000;
 pub const DEV_RINGACC: u32 = 0xeb;
 pub const DEV_INTA: u32 = 0xd1;
 pub const DEV_INTR: u32 = 0xd5;
+/// Main NAVSS interrupt router configuration space.
+pub const INTR_BASE: u64 = 0x310e_0000;
 pub const INTA_BASE: u64 = 0x33d0_0000;
 /// Resource Manager subtypes (TI tisci_resasg_types.h): virtual interrupts and global events of an INTA, outputs of an IR.
 pub const SUBTYPE_IA_VINT: u32 = 0x0a;
