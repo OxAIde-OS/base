@@ -187,6 +187,7 @@ const DRM_EVENT_FLIP_COMPLETE: u32 = 2;
 /// LinuxKPI errno values (FreeBSD numbering).
 const LK_EAGAIN: i32 = 35;
 const LK_EBUSY: i32 = 16;
+const LK_ENOMEM: i32 = 12;
 /// A flip that has not completed after this long is given up on.
 const FLIP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 /// Flip statistics are logged every this many flips.
@@ -230,6 +231,10 @@ pub struct DrmAdapter {
     stats: FlipStats,
     crtc_order: Vec<u32>,
     vblank_diag_done: bool,
+    flips_total: u64,
+    events_read: u64,
+    flip_failures: u32,
+    enomem_logs: u32,
 }
 
 fn mode_bytes(m: &drm_mode_modeinfo) -> [u8; size_of::<drm_mode_modeinfo>()] {
@@ -257,6 +262,10 @@ impl DrmAdapter {
             stats: FlipStats::default(),
             crtc_order: Vec::new(),
             vblank_diag_done: false,
+            flips_total: 0,
+            events_read: 0,
+            flip_failures: 0,
+            enomem_logs: 0,
         })
     }
 
@@ -406,6 +415,7 @@ impl DrmAdapter {
                         let len = (u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize).max(8);
                         let ud0 = if off + 16 <= n { u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap()) } else { 0 };
                         log::debug!("i915d: DRM event type {ty} len {len} user_data {ud0:#x}");
+                        self.events_read += 1;
                         if ty == DRM_EVENT_FLIP_COMPLETE && off + 16 <= n {
                             let ud = u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap());
                             self.flip_done.insert(ud as u32);
@@ -472,13 +482,39 @@ impl DrmAdapter {
                         return false;
                     }
                 }
+                Err(e) if e == -LK_ENOMEM && tries < 2 => {
+                    // Seen on the SP3 after ~100 s of flips. Events we never read would use up the file's event
+                    // space (the driver says ENOMEM then); read what is queued and try once more.
+                    tries += 2;
+                    let before = self.events_read;
+                    self.drain_events();
+                    if self.enomem_logs < 5 {
+                        self.enomem_logs += 1;
+                        log::warn!(
+                            "i915d: PAGE_FLIP on CRTC {crtc}: ENOMEM after {} flips queued, {} events read ({} just now); retrying once",
+                            self.flips_total,
+                            self.events_read,
+                            self.events_read - before
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
                 Err(e) => {
-                    log::warn!("i915d: PAGE_FLIP on CRTC {crtc} failed ({e}); page flips off, using SETCRTC");
-                    self.page_flip = false;
+                    // This frame goes through SETCRTC; flips stay on unless they keep failing.
+                    self.flip_failures += 1;
+                    if self.flip_failures <= 5 || self.flip_failures % 100 == 0 {
+                        log::warn!("i915d: PAGE_FLIP on CRTC {crtc} failed ({e}), {} failures in a row; this frame uses SETCRTC", self.flip_failures);
+                    }
+                    if self.flip_failures >= 50 {
+                        log::warn!("i915d: PAGE_FLIP keeps failing; page flips off");
+                        self.page_flip = false;
+                    }
                     return false;
                 }
             }
         }
+        self.flip_failures = 0;
+        self.flips_total += 1;
         self.pending.insert(crtc, std::time::Instant::now());
         self.stats.queue += t0.elapsed();
         self.stats.n += 1;
