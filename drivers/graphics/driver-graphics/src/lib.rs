@@ -154,6 +154,10 @@ pub trait GraphicsAdapter: Sized + Debug {
         // None means entire framebuffer is damaged
         damage: Option<Damage>,
     ) -> syscall::Result<()>;
+
+    /// DIRTYFB for a framebuffer that no plane shows yet: the client says which part it changed since the
+    /// framebuffer was last shown, so the driver need not treat all of it as dirty on the next flip.
+    fn note_damage(&mut self, _fb: &Self::Framebuffer, _damage: Damage) {}
 }
 
 pub trait Buffer: Debug {

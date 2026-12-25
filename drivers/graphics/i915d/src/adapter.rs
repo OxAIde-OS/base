@@ -135,6 +135,21 @@ pub struct DrmFb {
     handle: u32,
     map: Arc<Mapping>,
     pitch: u32,
+    /// What a client reported as changed (DIRTYFB) for the next flip to this fb (cleared by that flip):
+    /// None = nothing reported, so assume all of it; Some(Some(d)) = the rows of `d` only.
+    dirty: std::sync::Mutex<Option<Option<Damage>>>,
+}
+
+fn damage_union(a: Damage, b: Damage) -> Damage {
+    if a.width == 0 || a.height == 0 {
+        return b;
+    }
+    if b.width == 0 || b.height == 0 {
+        return a;
+    }
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    let (x2, y2) = ((a.x + a.width).max(b.x + b.width), (a.y + a.height).max(b.y + b.height));
+    Damage { x, y, width: x2 - x, height: y2 - y }
 }
 
 impl Framebuffer for DrmFb {}
@@ -184,6 +199,8 @@ struct FlipStats {
     queue: std::time::Duration,
     wait: std::time::Duration,
     wait_max: std::time::Duration,
+    /// Time spent flushing a new fb's mapping before a flip.
+    flush: std::time::Duration,
 }
 
 #[derive(Debug)]
@@ -468,11 +485,12 @@ impl DrmAdapter {
         if self.stats.n >= FLIP_STATS_EVERY {
             let s = std::mem::take(&mut self.stats);
             log::info!(
-                "i915d: {} page flips: queue {:?} avg, wait for the previous flip {:?} avg, {:?} max",
+                "i915d: {} page flips: queue {:?} avg, wait for the previous flip {:?} avg, {:?} max, fb flush {:?} avg",
                 s.n,
                 s.queue / s.n,
                 s.wait / s.n,
-                s.wait_max
+                s.wait_max,
+                s.flush / s.n
             );
         }
         true
@@ -739,7 +757,7 @@ impl GraphicsAdapter for DrmAdapter {
         };
         self.drm.ioctl(nr::MODE_ADDFB, &mut fb).expect("i915d: ADDFB");
         log::info!("i915d: fb {} = buffer handle {} ({width}x{height}, pitch {pitch})", fb.fb_id, buffer.handle);
-        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, handle: buffer.handle, map: buffer.map.clone(), pitch }
+        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, handle: buffer.handle, map: buffer.map.clone(), pitch, dirty: std::sync::Mutex::new(None) }
     }
 
     fn set_crtc(
@@ -773,6 +791,15 @@ impl GraphicsAdapter for DrmAdapter {
         Ok(())
     }
 
+    fn note_damage(&mut self, fb: &Self::Framebuffer, damage: Damage) {
+        // A report covers the next flip to this fb only (take()n there); several add up.
+        let mut d = fb.dirty.lock().unwrap();
+        *d = Some(Some(match *d {
+            Some(Some(prev)) => damage_union(prev, damage),
+            _ => damage,
+        }));
+    }
+
     fn set_plane(
         &mut self,
         _objects: &KmsObjects<Self>,
@@ -796,7 +823,20 @@ impl GraphicsAdapter for DrmAdapter {
                     let d = d.clip(f.width, f.height);
                     map.flush(d.y as usize * pitch, d.height as usize * pitch);
                 }
-                _ => map.flush(0, f.height as usize * pitch),
+                _ => {
+                    // Another fb than the one on screen: only what the client reported
+                    // as changed since it was last shown, or all of it.
+                    let reported = std::mem::take(&mut *f.driver_data.dirty.lock().unwrap());
+                    let t0 = std::time::Instant::now();
+                    match reported {
+                        Some(Some(d)) => {
+                            let d = d.clip(f.width, f.height);
+                            map.flush(d.y as usize * pitch, d.height as usize * pitch);
+                        }
+                        None => map.flush(0, f.height as usize * pitch),
+                    }
+                    self.stats.flush += t0.elapsed();
+                }
             }
         }
         self.program(crtc, fb.map_or(0, |f| f.0), mode, conns)?;
