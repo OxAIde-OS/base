@@ -301,6 +301,11 @@ impl Pcie {
         })
     }
 
+    /// Whether BARs behind this host must be mapped as Device memory.
+    pub fn bars_are_device_memory(&self) -> bool {
+        self.tegra.is_some()
+    }
+
     /// Translate a PCI bus address from a BAR to the CPU physical address that reaches it.
     pub fn mem_to_cpu(&self, pci: u64) -> u64 {
         match &self.tegra {

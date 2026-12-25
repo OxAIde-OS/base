@@ -351,6 +351,8 @@ impl SchemeSync for PciScheme {
 
         // A BAR holds a PCI bus address; behind a host bridge with an address translation (Tegra194) the CPU reaches it elsewhere.
         let bar = self.pcie.mem_to_cpu(bar as u64) as usize;
+        // Behind a host with its own address translation (Tegra194) a BAR is device memory: Normal-NC mappings let the CPU merge or widen accesses, which NVMe registers do not complete.
+        let memory_type = if self.pcie.bars_are_device_memory() { common::MemoryType::DeviceMemory } else { memory_type };
         let ptr = unsafe { common::physmap(bar, bar_size, common::Prot::RW, memory_type) }?;
 
         Ok(unsafe { ptr.byte_add((offset << 5 >> 5) as usize) }.expose_provenance())

@@ -291,10 +291,12 @@ impl Tegra194 {
             cur_target: Cell::new(None),
         };
 
+        // Power on first (idempotent): the DBI must not be read while the controller is off, that hangs the SoC.
+        host.power_on(&appl, ctrl_id, pg, clk, rst_apb, rst_core, &p2u, dbi_pa, atu_pa)?;
         if !host.link_up() {
-            host.bring_up(&appl, ctrl_id, pg, clk, rst_apb, rst_core, lanes, &p2u, dbi_pa, atu_pa)?;
+            host.train(&appl, clk, lanes)?;
         } else {
-            log::info!("pcid: Tegra194 PCIe C{ctrl_id}: link already up, not re-initialising");
+            log::info!("pcid: Tegra194 PCIe C{ctrl_id}: link already up, not re-training");
         }
         if !host.link_up() {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "PCIe link is down (no device or training failed)"));
@@ -316,7 +318,7 @@ impl Tegra194 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn bring_up(
+    fn power_on(
         &self,
         appl: &Mapping,
         ctrl_id: u32,
@@ -324,7 +326,6 @@ impl Tegra194 {
         clk: u32,
         rst_apb: u32,
         rst_core: u32,
-        lanes: u32,
         p2u: &[u64],
         dbi_pa: u64,
         atu_pa: u64,
@@ -366,8 +367,11 @@ impl Tegra194 {
         appl.rmw(APPL_INTR_EN_L1_8_0, |v| v | 1 << 11);
         bpmp_write(&format!("reset/{rst_core}"), "deassert")?;
         sleep(Duration::from_millis(1));
+        Ok(())
+    }
 
-        // Root port (DBI) setup: edk2 PrepareHost.
+    /// Root port (DBI) setup (edk2 PrepareHost), PERST# and LTSSM, then wait for the link.
+    fn train(&self, appl: &Mapping, clk: u32, lanes: u32) -> io::Result<()> {
         let d = &self.dbi;
         d.rmw(PCIE_MISC_CONTROL_1_OFF, |v| v | 1); // DBI_RO_WR_EN while changing read-only fields
         d.rmw(PCI_IO_BASE, |v| v & !(1 | 1 << 8));
