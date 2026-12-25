@@ -120,13 +120,18 @@ pub(super) fn mode_dirtyfb<T: GraphicsAdapter>(
         })
         .clip(fb.width, fb.height);
 
+    let mut shown = false;
     if handle.vt == active_vt {
         for plane in objects.planes() {
             let state = plane.state.lock().unwrap().clone();
             if state.fb.as_ref() == Some(&fb) {
+                shown = true;
                 adapter.set_plane(&objects, plane, state, Some(damage))?;
             }
         }
+    }
+    if !shown {
+        adapter.note_damage(&fb.driver_data, damage);
     }
 
     Ok(0)
