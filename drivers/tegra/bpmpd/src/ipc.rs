@@ -94,6 +94,7 @@ pub const MRQ_PING: u32 = 0;
 pub const MRQ_RESET: u32 = 20;
 pub const MRQ_CLK: u32 = 22;
 pub const MRQ_PG: u32 = 66;
+pub const MRQ_UPHY: u32 = 69;
 
 #[derive(Debug)]
 pub enum Error {
@@ -263,6 +264,13 @@ impl Bpmp {
     /// Assert, wait and deassert, done by the BPMP.
     pub fn reset_module(&mut self, id: u32) -> Result<(), Error> {
         self.reset(3, id)
+    }
+
+    // ---- MRQ_UPHY: {lane u16, cmd u16, payload}; cmd 4 = PCIe controller state {controller u8, enable u8}
+
+    pub fn uphy_pcie_controller_state(&mut self, controller: u8, enable: bool) -> Result<(), Error> {
+        let req = [0, 0, 4, 0, controller, enable as u8];
+        self.call(MRQ_UPHY, &req, 0).map(|_| ())
     }
 
     // ---- MRQ_PG: {cmd, id, payload...}

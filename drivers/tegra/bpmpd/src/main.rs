@@ -10,6 +10,7 @@
 //! | `clk/<id>`    | `rate=<Hz> enabled=<0/1> parent=<id>` | `enable`, `disable`, `rate <Hz>`, `parent <id>` |
 //! | `reset/<id>`  | -                                     | `assert`, `deassert`, `module`                 |
 //! | `pg/<id>`     | `state=<0 off/1 on> name=<name>`      | `on`, `off`                                    |
+//! | `uphy/<ctrl>` | -                                     | `on`, `off` (PCIe controller state, MRQ_UPHY)  |
 //!
 //! A write returns an error if the BPMP rejects the request.
 
@@ -31,6 +32,7 @@ enum Kind {
     Clk,
     Reset,
     Pg,
+    Uphy,
 }
 
 enum Handle {
@@ -77,7 +79,7 @@ impl BpmpScheme {
                 let name = b.pg_get_name(id).map_err(map_err)?;
                 Ok(format!("state={state} name={name}\n"))
             }
-            Kind::Reset => Ok(String::new()),
+            Kind::Reset | Kind::Uphy => Ok(String::new()),
         }
     }
 
@@ -91,6 +93,7 @@ impl BpmpScheme {
             Kind::Clk => "clk",
             Kind::Reset => "reset",
             Kind::Pg => "pg",
+            Kind::Uphy => "uphy",
         });
         let r = match (kind, verb) {
             (Kind::Clk, "enable") => b.clk_enable(id),
@@ -108,6 +111,8 @@ impl BpmpScheme {
             (Kind::Reset, "module") => b.reset_module(id),
             (Kind::Pg, "on") => b.pg_set_state(id, true),
             (Kind::Pg, "off") => b.pg_set_state(id, false),
+            (Kind::Uphy, "on") => b.uphy_pcie_controller_state(id as u8, true),
+            (Kind::Uphy, "off") => b.uphy_pcie_controller_state(id as u8, false),
             _ => return Err(Error::new(EINVAL)),
         };
         r.map_err(map_err)
@@ -134,12 +139,13 @@ impl SchemeSync for BpmpScheme {
         let mut parts = path.splitn(2, '/');
         let (kind, id) = match (parts.next(), parts.next()) {
             (Some("ping"), None) => (Kind::Ping, 0),
-            (Some(k @ ("clk" | "reset" | "pg")), Some(id)) => {
+            (Some(k @ ("clk" | "reset" | "pg" | "uphy")), Some(id)) => {
                 let id = parse_id(id).ok_or(Error::new(ENOENT))?;
                 (
                     match k {
                         "clk" => Kind::Clk,
                         "reset" => Kind::Reset,
+                        "uphy" => Kind::Uphy,
                         _ => Kind::Pg,
                     },
                     id,
