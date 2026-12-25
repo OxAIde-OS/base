@@ -62,6 +62,7 @@
  *   pcieprobe 1   BPMP: power gate, core clock, APB reset, UPHY enable; read APPL
  *   pcieprobe 2   P2U PHYs, APPL setup, core reset release; read the DBI id
  *   pcieprobe 3   root-port (DBI) setup, PERST#/LTSSM, wait for the link
+ *   pcieprobe 4   iATU outbound CFG0 window; read the config header of bus 1 dev 0 (reads only)
  *   pcieprobe off undo: PME turn-off, resets, clock, UPHY, power gate (as UEFI does at ExitBootServices)
  *
  * The register values and their order follow edk2-nvidia PcieControllerDxe.c
@@ -306,6 +307,55 @@ static void stage3(void)
 	    (v >> 16) & 0xf, (v >> 20) & 0x3f, (v >> 29) & 1);
 }
 
+
+#define CFG_BASE   0x3a000000UL
+#define ATU_BASE   0x3a040000UL
+
+static void atu_cfg(volatile uint8_t *atu, unsigned idx, uint32_t type, uint64_t cpu, uint64_t pci, uint64_t size)
+{
+	volatile uint8_t *r = atu + idx * 0x200;
+	uint64_t max = cpu + size - 1;
+
+	w32(r, 0x8, (uint32_t)cpu); w32(r, 0xc, (uint32_t)(cpu >> 32));
+	w32(r, 0x10, (uint32_t)max); w32(r, 0x20, (uint32_t)(max >> 32));
+	w32(r, 0x14, (uint32_t)pci); w32(r, 0x18, (uint32_t)(pci >> 32));
+	w32(r, 0x0, type | (1u << 13));
+	w32(r, 0x4, 1u << 31);
+}
+
+static void stage4(void)
+{
+	volatile uint8_t *atu, *cfg;
+	uint32_t v, st;
+	unsigned cap, n, i;
+
+	printf("stage 4: iATU CFG0 window, config header of bus 1 dev 0 fn 0 (reads only)\n");
+	dbi = (volatile uint8_t *)map(DBI_BASE, DBI_SIZE);
+	appl = (volatile uint8_t *)map(APPL_BASE, APPL_SIZE);
+	st = r32(dbi, 0x80);
+	if (!((st >> 29) & 1)) { printf("  link is not up (LNKSTA %08x): not touching the window\n", st); return; }
+	printf("  root port: bus numbers %08x (pri/sec/sub), LNKSTA %08x\n", r32(dbi, 0x18), st);
+	atu = (volatile uint8_t *)map(ATU_BASE, 0x40000);
+	cfg = (volatile uint8_t *)map(CFG_BASE, 0x40000);
+	atu_cfg(atu, 0, 0x4 /* CFG0 */, CFG_BASE, (1u << 24) | (0u << 19) | (0u << 16), 0x40000);
+	printf("  ATU0: base %08x%08x limit %08x%08x target %08x%08x cr1 %08x cr2 %08x\n", r32(atu, 0xc), r32(atu, 0x8), r32(atu, 0x20), r32(atu, 0x10),
+	    r32(atu, 0x18), r32(atu, 0x14), r32(atu, 0x0), r32(atu, 0x4));
+	v = r32(cfg, 0);
+	printf("  id %08x (vendor %04x device %04x)\n", v, v & 0xffff, v >> 16);
+	if (v == 0xffffffff || v == 0) { printf("  no device answered\n"); return; }
+	printf("  cmd/status %08x, class/rev %08x (class %06x), header/lat/cache %08x\n", r32(cfg, 4), r32(cfg, 8), r32(cfg, 8) >> 8, r32(cfg, 0xc));
+	for (i = 0; i < 6; i++) printf("  BAR%u raw %08x\n", i, r32(cfg, 0x10 + i * 4));
+	printf("  subsys %08x, expansion ROM %08x, cap ptr %02x, int line/pin %08x\n", r32(cfg, 0x2c), r32(cfg, 0x30), r8(cfg, 0x34), r32(cfg, 0x3c));
+	cap = r8(cfg, 0x34) & 0xfc;
+	for (n = 0; cap && n < 24; n++) {
+		uint32_t h = r32(cfg, cap);
+
+		printf("  cap @%02x: id %02x next %02x%s\n", cap, h & 0xff, (h >> 8) & 0xff, (h & 0xff) == 0x10 ? " (PCIe)" : (h & 0xff) == 0x11 ? " (MSI-X)" : (h & 0xff) == 0x05 ? " (MSI)" : "");
+		if ((h & 0xff) == 0x10) printf("    PCIe: LNKCAP %08x LNKCTL/STA %08x\n", r32(cfg, cap + 0xc), r32(cfg, cap + 0x10));
+		cap = (h >> 8) & 0xfc;
+	}
+}
+
 static void off(void)
 {
 	uint32_t v;
@@ -330,7 +380,8 @@ int main(int argc, char **argv)
 	if (!strcmp(s, "1")) stage1();
 	else if (!strcmp(s, "2")) stage2();
 	else if (!strcmp(s, "3")) stage3();
+	else if (!strcmp(s, "4")) stage4();
 	else if (!strcmp(s, "off")) off();
-	else { fprintf(stderr, "usage: pcieprobe 1|2|3|off\n"); return 2; }
+	else { fprintf(stderr, "usage: pcieprobe 1|2|3|4|off\n"); return 2; }
 	return 0;
 }
