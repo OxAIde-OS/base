@@ -323,11 +323,6 @@ impl<T: Disk> DiskWrapper<T> {
             return Err(Error::new(EINVAL));
         }
 
-        let fence_part = part_num.and_then(|n| self.pt.as_ref().and_then(|pt| pt.partitions.get(n)));
-        if !write_allowed(fence_part) {
-            return Err(Error::new(EROFS));
-        }
-
         if let Some(part_num) = part_num {
             let part = self
                 .pt
@@ -357,6 +352,11 @@ impl<T: Disk> DiskWrapper<T> {
     ) -> syscall::Result<usize> {
         if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
             return Err(Error::new(EINVAL));
+        }
+
+        let fence_part = part_num.and_then(|n| self.pt.as_ref().and_then(|pt| pt.partitions.get(n)));
+        if !write_allowed(fence_part) {
+            return Err(Error::new(EROFS));
         }
 
         if let Some(part_num) = part_num {
@@ -835,5 +835,75 @@ impl<D: Disk> DiskSchemeInner<D> {
     pub fn on_close(&mut self, id: usize) {
         let _handle = self.handles.remove(id);
         println!("removing handle: id: {}, {:?}", id, _handle);
+    }
+}
+
+/// Regression tests for the fence at the wrapper level (a first version had it in `read`).
+#[cfg(test)]
+pub(crate) mod fence_wrapper_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    pub const P6: &str = "9eb29ee4-3bd4-4c55-adef-066dbb81c6b6";
+    pub const P1: &str = "11111111-2222-3333-4444-555555555555";
+
+    #[derive(Clone, Default)]
+    pub struct Mock(pub Rc<RefCell<Vec<u64>>>); // blocks written
+
+    impl Disk for Mock {
+        fn block_size(&self) -> u32 {
+            512
+        }
+        fn size(&self) -> u64 {
+            1 << 20
+        }
+        async fn read(&mut self, _block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
+            buffer.fill(0xaa);
+            Ok(buffer.len())
+        }
+        async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
+            self.0.borrow_mut().push(block);
+            Ok(buffer.len())
+        }
+    }
+
+    pub fn part(start: u64, guid: &str) -> partitionlib::Partition {
+        partitionlib::Partition {
+            start_lba: start,
+            size: 100,
+            flags: None,
+            name: None,
+            uuid: Some(guid.parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn wrapper_fences_writes_not_reads() {
+        // DISK_WRITE_ALLOW is read once per process: set it before the first write.
+        unsafe { std::env::set_var("DISK_WRITE_ALLOW", P6) };
+        let ex = TrivialExecutor;
+        let log = Mock::default();
+        let mut w = DiskWrapper {
+            disk: log.clone(),
+            pt: Some(PartitionTable {
+                partitions: vec![part(1000, P1), part(2000, P6)],
+                kind: partitionlib::PartitionTableKind::Gpt,
+            }),
+        };
+        let buf = [1u8; 512];
+        let mut rb = [0u8; 512];
+        // reads are never fenced
+        assert!(ex.block_on(w.read(Some(0), 0, &mut rb)).is_ok());
+        assert!(ex.block_on(w.read(None, 0, &mut rb)).is_ok());
+        // p6 allowed, p1 and the whole disk are not, and nothing reaches the disk for them
+        assert!(ex.block_on(w.write(Some(1), 3, &buf)).is_ok());
+        assert_eq!(*log.0.borrow(), vec![2003]);
+        assert_eq!(ex.block_on(w.write(Some(0), 3, &buf)).unwrap_err().errno, EROFS);
+        assert_eq!(ex.block_on(w.write(None, 3, &buf)).unwrap_err().errno, EROFS);
+        assert_eq!(*log.0.borrow(), vec![2003]);
+
+        // the ring wrapper has its own copy of the logic
+        crate::ring::fence_ring_check(&log);
     }
 }

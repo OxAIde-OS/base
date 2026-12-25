@@ -224,11 +224,6 @@ impl<T: Disk> RingDiskWrapper<T> {
             return Err(Error::new(EINVAL));
         }
 
-        let fence_part = part_num.and_then(|n| self.pt.as_ref().and_then(|pt| pt.partitions.get(n)));
-        if !crate::write_allowed(fence_part.map(|p| &**p)) {
-            return Err(Error::new(EROFS));
-        }
-
         if let Some(part_num) = part_num {
             let part = self
                 .pt
@@ -259,6 +254,11 @@ impl<T: Disk> RingDiskWrapper<T> {
     ) -> syscall::Result<usize> {
         if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
             return Err(Error::new(EINVAL));
+        }
+
+        let fence_part = part_num.and_then(|n| self.pt.as_ref().and_then(|pt| pt.partitions.get(n)));
+        if !crate::write_allowed(fence_part.map(|p| &**p)) {
+            return Err(Error::new(EROFS));
         }
 
         if let Some(part_num) = part_num {
@@ -1125,4 +1125,26 @@ impl<D: Disk> DiskWorker<D> {
 
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fence_ring_check(log: &crate::fence_wrapper_tests::Mock) {
+    use crate::fence_wrapper_tests::{part, P1, P6};
+    use crate::{ExecutorTrait, TrivialExecutor};
+    log.0.borrow_mut().clear();
+    let ex = TrivialExecutor;
+    let mut w = RingDiskWrapper {
+        disk: log.clone(),
+        pt: Some(PartitionTable {
+            partitions: vec![Rc::new(part(1000, P1)), Rc::new(part(2000, P6))],
+            kind: partitionlib::PartitionTableKind::Gpt,
+        }),
+    };
+    let buf = [1u8; 512];
+    let mut rb = [0u8; 512];
+    assert!(ex.block_on(w.read(Some(0), 0, &mut rb)).is_ok());
+    assert!(ex.block_on(w.write(Some(1), 3, &buf)).is_ok());
+    assert_eq!(ex.block_on(w.write(Some(0), 3, &buf)).unwrap_err().errno, EROFS);
+    assert_eq!(ex.block_on(w.write(None, 3, &buf)).unwrap_err().errno, EROFS);
+    assert_eq!(*log.0.borrow(), vec![2003]);
 }
