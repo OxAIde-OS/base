@@ -4,6 +4,7 @@ requires_weak = ["40_drivers.target"]
 
 [service]
 cmd = "redoxfs"
-args = ["--uuid" ,"$REDOXFS_UUID", "file", "$REDOXFS_BLOCK"]
+# REDOXFS_PARTUUID (from the bootloader, GPT partition GUID) opens only that partition; empty: scan by UUID.
+args = ["--partuuid", "$REDOXFS_PARTUUID", "--uuid", "$REDOXFS_UUID", "file", "$REDOXFS_BLOCK"]
 inherit_envs = ["REDOXFS_PASSWORD_ADDR", "REDOXFS_PASSWORD_SIZE"]
 type = "oneshot"

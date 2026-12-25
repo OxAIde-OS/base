@@ -27,7 +27,7 @@ use syscall::dirent::DirentBuf;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error, FmoveFdFlags, Result, Stat, TimeSpec, EACCES, EAGAIN, EBADF, EINTR, EINVAL, EISDIR,
-    ENOENT, ENOLCK, EOPNOTSUPP, EOVERFLOW, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
+    ENOENT, ENOLCK, EOPNOTSUPP, EOVERFLOW, EROFS, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
 };
 use zerocopy::TryFromBytes;
 
@@ -198,6 +198,9 @@ impl<T: Disk> RingDiskWrapper<T> {
         phys_addr: PhysAddr,
         num_sectors: u32,
     ) -> syscall::Result<()> {
+        if !crate::write_allowed(partition) {
+            return Err(Error::new(EROFS));
+        }
         if let Some(partition) = partition {
             let end_lba = start_lba + u64::from(num_sectors);
             if end_lba > partition.size {
@@ -219,6 +222,11 @@ impl<T: Disk> RingDiskWrapper<T> {
     ) -> syscall::Result<usize> {
         if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
             return Err(Error::new(EINVAL));
+        }
+
+        let fence_part = part_num.and_then(|n| self.pt.as_ref().and_then(|pt| pt.partitions.get(n)));
+        if !crate::write_allowed(fence_part.map(|p| &**p)) {
+            return Err(Error::new(EROFS));
         }
 
         if let Some(part_num) = part_num {
@@ -515,7 +523,22 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
 
             Handle::List(list.into_bytes())
         } else {
-            let (nsid, pt) = if let Some(p_pos) = path_str.chars().position(|c| c == 'p') {
+            let (nsid, pt) = if let Some(guid) = path_str.strip_prefix("partuuid/") {
+                // Hidden alias (not in the listing): the GPT partition with this GUID.
+                let found = self.disks.iter().find_map(|(nsid, disk)| {
+                    let pt = disk.pt.as_ref()?;
+                    let g = guid.trim().to_ascii_lowercase();
+                    let n = pt
+                        .partitions
+                        .iter()
+                        .position(|p| p.uuid.is_some_and(|u| u.to_string() == g))?;
+                    Some((*nsid, n))
+                });
+                let Some((nsid, part_num)) = found else {
+                    return Err(Error::new(ENOENT));
+                };
+                (nsid, Some(part_num))
+            } else if let Some(p_pos) = path_str.chars().position(|c| c == 'p') {
                 let nsid_str = &path_str[..p_pos];
 
                 if p_pos + 1 >= path_str.len() {

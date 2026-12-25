@@ -18,7 +18,7 @@ use syscall::dirent::DirentBuf;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error, Result, Stat, EACCES, EAGAIN, EBADF, EINTR, EINVAL, EISDIR, ENOENT, ENOLCK, EOPNOTSUPP,
-    EOVERFLOW, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
+    EOVERFLOW, EROFS, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
 };
 
 pub use crate::ring::*;
@@ -129,6 +129,97 @@ impl<T: Disk + ?Sized> Disk for Box<T> {
     }
 }
 
+/// Write fence. `DISK_WRITE_ALLOW` unset: every write is allowed (unchanged behaviour).
+/// Set (possibly empty): a comma-separated list of GPT partition GUIDs; only writes to those
+/// partitions are allowed. A write to the whole disk, or to an MBR partition or any other GPT
+/// partition, fails with EROFS. It is checked in every write path (`write`, `write_dma`, ring
+/// and non-ring), so a client of the scheme cannot get around it.
+pub(crate) fn write_allowed(partition: Option<&partitionlib::Partition>) -> bool {
+    use std::sync::OnceLock;
+    static ALLOW: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    let allow = ALLOW.get_or_init(|| {
+        let list = std::env::var("DISK_WRITE_ALLOW").ok()?;
+        let guids: Vec<String> = list
+            .split(',')
+            .map(|g| g.trim().to_ascii_lowercase())
+            .filter(|g| !g.is_empty())
+            .collect();
+        log::info!("write fence: DISK_WRITE_ALLOW lists {} partition(s)", guids.len());
+        Some(guids)
+    });
+    fence_allows(allow.as_deref(), partition)
+}
+
+fn fence_allows(allow: Option<&[String]>, partition: Option<&partitionlib::Partition>) -> bool {
+    match (allow, partition) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(list), Some(part)) => part
+            .uuid
+            .is_some_and(|u| list.iter().any(|g| *g == u.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    fn part(guid: Option<&str>) -> partitionlib::Partition {
+        partitionlib::Partition {
+            start_lba: 0,
+            size: 1,
+            flags: None,
+            name: None,
+            uuid: guid.map(|g| g.parse().unwrap()),
+        }
+    }
+
+    const P6: &str = "9eb29ee4-3bd4-4c55-adef-066dbb81c6b6";
+    const P1: &str = "11111111-2222-3333-4444-555555555555";
+
+    #[test]
+    fn unset_allows_everything() {
+        assert!(fence_allows(None, None));
+        assert!(fence_allows(None, Some(&part(None))));
+        assert!(fence_allows(None, Some(&part(Some(P1)))));
+    }
+
+    #[test]
+    fn empty_list_denies_everything() {
+        let l: Vec<String> = vec![];
+        assert!(!fence_allows(Some(&l), None));
+        assert!(!fence_allows(Some(&l), Some(&part(Some(P6)))));
+        assert!(!fence_allows(Some(&l), Some(&part(None))));
+    }
+
+    #[test]
+    fn only_listed_partition_is_writable() {
+        let l = vec![P6.to_string()];
+        assert!(fence_allows(Some(&l), Some(&part(Some(P6)))));
+        assert!(!fence_allows(Some(&l), Some(&part(Some(P1)))));
+        assert!(!fence_allows(Some(&l), Some(&part(None))));
+        assert!(!fence_allows(Some(&l), None));
+    }
+
+    #[test]
+    fn alias_lookup_is_case_insensitive() {
+        let pt = PartitionTable {
+            partitions: vec![part(Some(P1)), part(Some(P6))],
+            kind: partitionlib::PartitionTableKind::Gpt,
+        };
+        assert_eq!(partition_by_guid(&pt, &P6.to_ascii_uppercase()), Some(1));
+        assert_eq!(partition_by_guid(&pt, "00000000-0000-0000-0000-000000000000"), None);
+    }
+}
+
+/// Index of the GPT partition with this GUID (case-insensitive), for the `partuuid/<guid>` alias.
+pub(crate) fn partition_by_guid(pt: &PartitionTable, guid: &str) -> Option<usize> {
+    let guid = guid.trim().to_ascii_lowercase();
+    pt.partitions
+        .iter()
+        .position(|p| p.uuid.is_some_and(|u| u.to_string() == guid))
+}
+
 pub struct DiskWrapper<T> {
     pub disk: T,
     pub pt: Option<PartitionTable>,
@@ -230,6 +321,11 @@ impl<T: Disk> DiskWrapper<T> {
     ) -> syscall::Result<usize> {
         if !(buf.len() as u64).is_multiple_of(u64::from(self.disk.block_size())) {
             return Err(Error::new(EINVAL));
+        }
+
+        let fence_part = part_num.and_then(|n| self.pt.as_ref().and_then(|pt| pt.partitions.get(n)));
+        if !write_allowed(fence_part) {
+            return Err(Error::new(EROFS));
         }
 
         if let Some(part_num) = part_num {
@@ -539,6 +635,17 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
             } else {
                 return Err(Error::new(EISDIR));
             }
+        } else if let Some(guid) = path_str.strip_prefix("partuuid/") {
+            // Hidden alias (not in the listing): the GPT partition with this GUID.
+            let found = self.disks.iter().find_map(|(nsid, disk)| {
+                let n = partition_by_guid(disk.pt.as_ref()?, guid)?;
+                Some((*nsid, n as u32))
+            });
+            let Some((nsid, part_num)) = found else {
+                return Err(Error::new(ENOENT));
+            };
+            self.check_locks(nsid, Some(part_num))?;
+            Handle::Partition(nsid, part_num)
         } else if let Some(p_pos) = path_str.chars().position(|c| c == 'p') {
             let nsid_str = &path_str[..p_pos];
 

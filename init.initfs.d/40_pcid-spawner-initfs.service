@@ -4,5 +4,7 @@ requires_weak = ["10_inputd.service", "20_graphics.target", "40_hwd.service"]
 
 [service]
 cmd = "pcid-spawner"
+# Write fence of the storage drivers (driver-block): the bootloader sets DISK_WRITE_ALLOW.
+inherit_envs = ["DISK_WRITE_ALLOW"]
 args = ["--initfs"]
 type = "oneshot"
