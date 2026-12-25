@@ -25,6 +25,9 @@
 
 #define FIRMWARE_DIR "/usr/lib/firmware/"
 
+extern char *getenv(const char *);
+extern int *__errno_location(void);
+
 struct fw_image {
 	struct firmware fw;
 	void *buf;
@@ -57,6 +60,21 @@ firmware_get_flags(const char *name, uint32_t flags)
 		return (NULL);
 	snprintf(path, sizeof(path), FIRMWARE_DIR "%s", name);
 	buf = lkpi_host_read_file(path, &size);
+	if (buf == NULL && getenv("NVDRM_DEBUG") != NULL) {
+		/*
+		 * Diagnose the first-start ENOENT flake. A probed version
+		 * suffix fails legitimately, so this reports only under
+		 * NVDRM_DEBUG, with errno, and retries once to tell a
+		 * transient failure from a missing file.
+		 */
+		int e = *__errno_location();
+
+		printf("lkpi: firmware open %s failed errno=%d\n", path, e);
+		lkpi_host_sleep_ns(300000000LL);
+		buf = lkpi_host_read_file(path, &size);
+		printf("lkpi: firmware retry %s -> %s\n", path,
+		    buf != NULL ? "OK (transient)" : "still missing");
+	}
 	if (buf == NULL) {
 		if ((flags & FIRMWARE_GET_NOWARN) == 0)
 			printf("lkpi: firmware %s not found\n", path);
