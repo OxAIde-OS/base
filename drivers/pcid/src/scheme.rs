@@ -349,6 +349,8 @@ impl SchemeSync for PciScheme {
             }
         };
 
+        // A BAR holds a PCI bus address; behind a host bridge with an address translation (Tegra194) the CPU reaches it elsewhere.
+        let bar = self.pcie.mem_to_cpu(bar as u64) as usize;
         let ptr = unsafe { common::physmap(bar, bar_size, common::Prot::RW, memory_type) }?;
 
         Ok(unsafe { ptr.byte_add((offset << 5 >> 5) as usize) }.expose_provenance())

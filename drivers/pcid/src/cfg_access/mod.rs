@@ -10,6 +10,7 @@ use pci_types::{ConfigRegionAccess, PciAddress};
 use self::fallback::Pci;
 
 mod fallback;
+mod tegra194;
 
 type FdtParser<'a> = (
     fdt::parsing::unaligned::UnalignedParser<'a>,
@@ -25,42 +26,11 @@ pub struct InterruptMap {
     pub parent_interrupt_cells: usize,
 }
 
-// https://elinux.org/Device_Tree_Usage has a lot of useful information
-fn locate_ecam_dtb<T>(
-    f: impl FnOnce(PcieAllocs<'_>, Vec<InterruptMap>, [u32; 4]) -> io::Result<T>,
-) -> io::Result<T> {
-    let dtb = fs::read("/scheme/kernel.dtb")?;
-    let dt = Fdt::new_unaligned(&dtb).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid device tree: {err:?}"),
-        )
-    })?;
-
-    let node = dt
-        .all_compatible(&["pci-host-ecam-generic"])
-        .next()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "couldn't find pci-host-ecam-generic node in device tree",
-            )
-        })?;
-
-    let address = node
-        .reg()
-        .unwrap()
-        .iter::<u64, u64>()
-        .next()
-        .unwrap()
-        .unwrap()
-        .address;
-
-    let bus_range = node.raw_property("bus-range").unwrap();
-    assert_eq!(bus_range.value.len(), 8);
-    let start_bus = u32::from_be_bytes(<[u8; 4]>::try_from(&bus_range.value[0..4]).unwrap());
-    let end_bus = u32::from_be_bytes(<[u8; 4]>::try_from(&bus_range.value[4..8]).unwrap());
-
+/// The interrupt-map and interrupt-map-mask of a PCI host bridge node.
+pub(crate) fn parse_interrupt_map<'a>(
+    dt: &Fdt<'a>,
+    node: &fdt::nodes::Node<'a, FdtParser<'a>>,
+) -> (Vec<InterruptMap>, [u32; 4]) {
     // address-cells == 3, size-cells == 2, interrupt-cells == 1
     let mut interrupt_map_data = node
         .raw_property("interrupt-map") // FIXME use fdt's InterruptMap
@@ -110,6 +80,46 @@ fn locate_ecam_dtb<T>(
     } else {
         [u32::MAX, u32::MAX, u32::MAX, u32::MAX]
     };
+    (interrupt_map, interrupt_map_mask)
+}
+
+// https://elinux.org/Device_Tree_Usage has a lot of useful information
+fn locate_ecam_dtb<T>(
+    f: impl FnOnce(PcieAllocs<'_>, Vec<InterruptMap>, [u32; 4]) -> io::Result<T>,
+) -> io::Result<T> {
+    let dtb = fs::read("/scheme/kernel.dtb")?;
+    let dt = Fdt::new_unaligned(&dtb).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid device tree: {err:?}"),
+        )
+    })?;
+
+    let node = dt
+        .all_compatible(&["pci-host-ecam-generic"])
+        .next()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "couldn't find pci-host-ecam-generic node in device tree",
+            )
+        })?;
+
+    let address = node
+        .reg()
+        .unwrap()
+        .iter::<u64, u64>()
+        .next()
+        .unwrap()
+        .unwrap()
+        .address;
+
+    let bus_range = node.raw_property("bus-range").unwrap();
+    assert_eq!(bus_range.value.len(), 8);
+    let start_bus = u32::from_be_bytes(<[u8; 4]>::try_from(&bus_range.value[0..4]).unwrap());
+    let end_bus = u32::from_be_bytes(<[u8; 4]>::try_from(&bus_range.value[4..8]).unwrap());
+
+    let (interrupt_map, interrupt_map_mask) = parse_interrupt_map(&dt, &node);
 
     f(
         PcieAllocs(&[PcieAlloc {
@@ -228,6 +238,8 @@ pub struct Pcie {
     pub interrupt_map: Vec<InterruptMap>,
     pub interrupt_map_mask: [u32; 4],
     fallback: Pci,
+    /// Tegra194 DesignWare host (config access through DBI + iATU instead of an ECAM).
+    tegra: Option<tegra194::Tegra194>,
 }
 struct Alloc {
     seg: u16,
@@ -247,23 +259,53 @@ impl Pcie {
             Ok(pcie) => pcie,
             Err(acpi_error) => match locate_ecam_dtb(Self::from_allocs) {
                 Ok(pcie) => pcie,
-                Err(fdt_error) => {
-                    log::warn!(
-                        "Couldn't retrieve PCIe info, perhaps the kernel is not compiled with \
-                        acpi or device tree support? Using the PCI 3.0 configuration space \
-                        instead. ACPI error: {:?} FDT error: {:?}",
-                        acpi_error,
-                        fdt_error
-                    );
-                    Self {
-                        lock: Mutex::new(()),
-                        allocs: Vec::new(),
-                        fallback: Pci::new(),
-                        interrupt_map: Vec::new(),
-                        interrupt_map_mask: [u32::MAX, u32::MAX, u32::MAX, u32::MAX],
+                Err(fdt_error) => match Self::tegra194() {
+                    Ok(pcie) => pcie,
+                    Err(tegra_error) => {
+                        log::warn!(
+                            "Couldn't retrieve PCIe info, perhaps the kernel is not compiled with \
+                            acpi or device tree support? Using the PCI 3.0 configuration space \
+                            instead. ACPI error: {:?} FDT error: {:?} Tegra194 error: {:?}",
+                            acpi_error,
+                            fdt_error,
+                            tegra_error
+                        );
+                        Self {
+                            lock: Mutex::new(()),
+                            allocs: Vec::new(),
+                            fallback: Pci::new(),
+                            interrupt_map: Vec::new(),
+                            interrupt_map_mask: [u32::MAX, u32::MAX, u32::MAX, u32::MAX],
+                            tegra: None,
+                        }
                     }
-                }
+                },
             },
+        }
+    }
+
+    /// A Tegra194 DesignWare host controller named in the devicetree.
+    fn tegra194() -> io::Result<Self> {
+        let dtb = fs::read("/scheme/kernel.dtb")?;
+        let dt = Fdt::new_unaligned(&dtb).map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("invalid device tree: {err:?}"))
+        })?;
+        let (host, interrupt_map, interrupt_map_mask) = tegra194::Tegra194::probe(&dt)?;
+        Ok(Self {
+            lock: Mutex::new(()),
+            allocs: Vec::new(),
+            fallback: Pci::new(),
+            interrupt_map,
+            interrupt_map_mask,
+            tegra: Some(host),
+        })
+    }
+
+    /// Translate a PCI bus address from a BAR to the CPU physical address that reaches it.
+    pub fn mem_to_cpu(&self, pci: u64) -> u64 {
+        match &self.tegra {
+            Some(t) => t.mem_to_cpu(pci),
+            None => pci,
         }
     }
 
@@ -309,6 +351,7 @@ impl Pcie {
             interrupt_map,
             interrupt_map_mask,
             fallback: Pci::new(),
+            tegra: None,
         })
     }
 
@@ -365,6 +408,9 @@ impl ConfigRegionAccess for Pcie {
     unsafe fn read(&self, address: PciAddress, offset: u16) -> u32 {
         let _guard = self.lock.lock().unwrap();
 
+        if let Some(t) = &self.tegra {
+            return t.read(address, offset);
+        }
         match self.mmio_addr(address, offset) {
             Some(addr) => addr.read_volatile(),
             None => self.fallback.read(address, offset),
@@ -374,6 +420,9 @@ impl ConfigRegionAccess for Pcie {
     unsafe fn write(&self, address: PciAddress, offset: u16, value: u32) {
         let _guard = self.lock.lock().unwrap();
 
+        if let Some(t) = &self.tegra {
+            return t.write(address, offset, value);
+        }
         match self.mmio_addr(address, offset) {
             Some(addr) => addr.write_volatile(value),
             None => self.fallback.write(address, offset, value),
