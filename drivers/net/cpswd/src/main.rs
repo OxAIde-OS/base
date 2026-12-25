@@ -211,6 +211,31 @@ fn spin(scheme: &mut NetworkScheme<Cpsw>) {
     }
 }
 
+/// Diagnostic: spin for `ms`, sampling the ring occupancies and the vint status about every 100 us, logging every change.
+/// Shows whether a ring holds entries while the vint status stays clear (an event that was not generated).
+fn watch(i: &irq::Irq, c: &Cpsw, ms: u64, tag: &str) {
+    let freq: u64;
+    unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq) };
+    let t0 = cntvct();
+    let us = |t: u64| (t - t0) * 1_000_000 / freq.max(1);
+    let (mut last, mut lines, mut samples) = ((u32::MAX, u32::MAX, u32::MAX, u32::MAX), 0, 0u32);
+    let mut next = t0;
+    while us(cntvct()) < ms * 1000 {
+        let occ = c.occupancy();
+        let st = i.status(c.regs());
+        samples += 1;
+        let cur = (occ.0, occ.1, st.0, st.1);
+        if cur != last && lines < 40 {
+            lines += 1;
+            log::info!("cpswd: watch {tag} +{} us: rx cq {} tx cq {} STATUS {:#x} STATUSM {:#x}", us(cntvct()), occ.0, occ.1, st.0, st.1);
+        }
+        last = cur;
+        next += freq / 10_000;
+        while cntvct() < next {}
+    }
+    log::info!("cpswd: watch {tag}: {samples} samples in {ms} ms, {lines} changes");
+}
+
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging("net", "cpsw", "cpswd", common::output_level(), common::file_level());
 
@@ -382,6 +407,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                                 if cycles <= 50 {
                                     let occ = c.occupancy();
                                     i.trace(c.regs(), occ, &format!("re-arm {cycles}: after unmask"));
+                                }
+                                if cycles <= 5 || cycles == 10 || cycles == 20 || cycles == 40 {
+                                    watch(i, c, 50, &format!("re-arm {cycles}"));
                                 }
                                 pending = None;
                                 fast.store(false, std::sync::atomic::Ordering::Relaxed);

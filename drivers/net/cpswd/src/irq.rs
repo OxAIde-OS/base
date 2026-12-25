@@ -322,6 +322,13 @@ impl Irq {
         }
     }
 
+    /// Raw vint status and masked status (low words).
+    pub fn status(&self, regs: &Regs) -> (u32, u32) {
+        let mut ops = [Op::read(self.base + VINT_STATUS_SET), Op::read(self.base + VINT_STATUSM)];
+        regs.batch(&mut ops);
+        (ops[0].value, ops[1].value)
+    }
+
     /// Log whether the line is enabled again after an acknowledge (diagnostic).
     pub fn log_enable(&self, what: &str) {
         if let Some(g) = &self.gicd {
