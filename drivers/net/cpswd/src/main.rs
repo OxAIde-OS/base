@@ -28,6 +28,8 @@ const LINK_POLL: Duration = Duration::from_secs(1);
 const STATS_INTERVAL: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(2);
 /// Safety-net poll when the ring interrupts work.
+/// Adaptive polling: shortest period while frames keep arriving, doubling back to TICK when idle.
+const TICK_MIN_US: u64 = 100;
 const TICK_IRQ: Duration = Duration::from_millis(10);
 const LINK_WAIT: Duration = Duration::from_secs(8);
 
@@ -203,11 +205,13 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     };
     let tick = if irq.is_some() { TICK_IRQ } else { TICK };
 
+    let period_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(tick.as_micros() as u64));
+    let period_thread = period_us.clone();
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("cpswd: failed to create pipe");
     thread::Builder::new()
         .name("cpswd-tick".into())
         .spawn(move || loop {
-            thread::sleep(tick);
+            thread::sleep(Duration::from_micros(period_thread.load(std::sync::atomic::Ordering::Relaxed)));
             if tick_tx.write_all(&[0]).is_err() {
                 return;
             }
@@ -277,6 +281,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 }
                 let n = c.service();
                 c.stats.poll_found += n as u64;
+            } else {
+                // Polling: spin briefly while traffic flows, back off to the idle period.
+                let n = c.service();
+                let cur = period_us.load(std::sync::atomic::Ordering::Relaxed);
+                let next = if n > 0 { TICK_MIN_US } else { (cur * 2).min(TICK.as_micros() as u64) };
+                period_us.store(next, std::sync::atomic::Ordering::Relaxed);
             }
             if last_link.elapsed() >= LINK_POLL {
                 last_link = Instant::now();

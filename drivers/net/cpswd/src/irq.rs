@@ -34,16 +34,30 @@ fn irq_cmd(verb: &str, args: &str) -> Result<(), String> {
     tisci::put("/scheme/tisci/irq", &format!("{verb} {args}"))
 }
 
+/// J721E main NAVSS interrupt router: `ti,interrupt-ranges` as <output parent-SPI count>*, and the GIC phandle of the
+/// control device tree. U-Boot's control tree does not carry the router node, so this is the fallback.
+const BUILTIN_RANGES: [u32; 9] = [0x00, 0x40, 0x40, 0x40, 0x1c0, 0x40, 0x80, 0x2a0, 0x40];
+const BUILTIN_GIC: u32 = 1;
+
 /// First output index and the GIC SPI it maps to, from the router's `ti,interrupt-ranges` (<out parent count>*).
 fn gic_route(out_start: u32, out_num: u32) -> Result<(u32, u32, u32), String> {
-    let dtb = dt_interface::read_dtb().map_err(|e| format!("dtb: {e}"))?;
-    let tree = Tree::parse(&dtb).map_err(|e| format!("dtb: {e}"))?;
-    let node = tree
-        .find_path("/bus@100000/interrupt-controller@310e0000")
-        .ok_or("no interrupt router node (ti,sci-intr) in the device tree")?;
-    let gic = tree.prop_u32(node, "interrupt-parent").ok_or("router has no interrupt-parent")?;
-    let r = tree.prop(node, "ti,interrupt-ranges").ok_or("router has no ti,interrupt-ranges")?;
-    let cells: Vec<u32> = r.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut cells = BUILTIN_RANGES.to_vec();
+    let mut gic = BUILTIN_GIC;
+    let from_dt = (|| -> Option<(Vec<u32>, u32)> {
+        let dtb = dt_interface::read_dtb().ok()?;
+        let tree = Tree::parse(&dtb).ok()?;
+        let node = tree.find_path("/bus@100000/interrupt-controller@310e0000")?;
+        let g = tree.prop_u32(node, "interrupt-parent")?;
+        let r = tree.prop(node, "ti,interrupt-ranges")?;
+        Some((r.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect(), g))
+    })();
+    match from_dt {
+        Some((c, g)) => {
+            cells = c;
+            gic = g;
+        }
+        None => log::info!("cpswd: using built-in J721E INTR map (no interrupt router node in the device tree)"),
+    }
     for t in cells.chunks_exact(3) {
         let (base, parent, count) = (t[0], t[1], t[2]);
         for out in out_start..out_start + out_num {
