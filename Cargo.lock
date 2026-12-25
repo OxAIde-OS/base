@@ -381,6 +381,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bpmpd"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "dt-interface",
+ "libredox 0.2.0",
+ "log",
+ "redox-scheme",
+ "redox_syscall 0.9.5",
+ "scheme-utils",
+]
+
+[[package]]
 name = "bt-hci"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1229,6 +1243,20 @@ dependencies = [
  "env_filter",
  "jiff",
  "log",
+]
+
+[[package]]
+name = "eqosd"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "driver-network",
+ "dt-interface",
+ "libredox 0.2.0",
+ "log",
+ "redox_event",
+ "redox_syscall 0.9.5",
 ]
 
 [[package]]

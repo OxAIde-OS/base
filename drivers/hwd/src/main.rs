@@ -35,6 +35,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
     };
 
+    if let Err(err) = backend.early() {
+        log::error!("early drivers failed: {}", err);
+    }
+
     //TODO: launch pcid based on backend information?
     // Must launch after acpid but before probe calls /scheme/acpi/symbols
     #[allow(deprecated, reason = "we can't yet move this to init")]

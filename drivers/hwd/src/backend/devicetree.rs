@@ -36,6 +36,15 @@ struct Config {
     drivers: Vec<DriverEntry>,
 }
 
+#[derive(Clone, Copy)]
+enum Phase {
+    All,
+    /// order < 0: before pcid (which may depend on them)
+    Early,
+    /// order >= 0
+    Late,
+}
+
 pub struct DeviceTreeBackend {
     dtb: Vec<u8>,
 }
@@ -46,6 +55,10 @@ impl DeviceTreeBackend {
     /// filesystem (`hwd --spawn`, from init.d). The two sets are disjoint:
     /// each pass only reads its own directories.
     pub fn spawn_drivers(dtb: &[u8], initfs: bool) -> Result<(), Box<dyn Error>> {
+        Self::spawn_phase(dtb, initfs, Phase::All)
+    }
+
+    fn spawn_phase(dtb: &[u8], initfs: bool, phase: Phase) -> Result<(), Box<dyn Error>> {
         let paths = if initfs {
             config::config_for_initfs("hwd")?
         } else {
@@ -77,6 +90,12 @@ impl DeviceTreeBackend {
             }) else {
                 continue;
             };
+            let early = driver.order < 0;
+            match phase {
+                Phase::Early if !early => continue,
+                Phase::Late if early => continue,
+                _ => {}
+            }
             matches.push((node, driver));
         }
         matches.sort_by_key(|(_, driver)| driver.order);
@@ -117,9 +136,13 @@ impl Backend for DeviceTreeBackend {
         Ok(Self { dtb })
     }
 
+    fn early(&mut self) -> Result<(), Box<dyn Error>> {
+        Self::spawn_phase(&self.dtb, true, Phase::Early)
+    }
+
     fn probe(&mut self) -> Result<(), Box<dyn Error>> {
         let tree = Tree::parse(&self.dtb)?;
         log::debug!("devicetree: {} nodes", tree.nodes.len());
-        Self::spawn_drivers(&self.dtb, true)
+        Self::spawn_phase(&self.dtb, true, Phase::Late)
     }
 }

@@ -42,9 +42,9 @@ endif
 ifeq ($(TARGET),aarch64-unknown-redox)
 	INITFS_BINS += bcm2835-sdhcid
 	# devicetree platform drivers (started by hwd from hwd.d/*.toml)
-	DRIVERS_BINS += pl061d genetd dpaad imxwdt bpmpd eqosd
+	DRIVERS_BINS += pl061d genetd dpaad imxwdt eqosd
 	# SD card (root filesystem): from the initfs hwd.d (hwd-initfs.toml)
-	INITFS_DRIVERS_BINS += sdhcid zynqmp-gpiod wilcd bwfmd
+	INITFS_DRIVERS_BINS += sdhcid zynqmp-gpiod wilcd bwfmd bpmpd
 endif
 
 # i915d links drivers/graphics/lkpi/out/liblkpi.a, built for x86_64 by

@@ -1,6 +1,0 @@
-# Tegra186/194/234 BPMP firmware interface. Rootfs pass (hwd --spawn).
-[[drivers]]
-name = "NVIDIA Tegra BPMP"
-compatible = ["nvidia,tegra186-bpmp", "nvidia,tegra194-bpmp"]
-command = ["bpmpd"]
-order = -10

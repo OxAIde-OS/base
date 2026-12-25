@@ -12,5 +12,10 @@ pub trait Backend {
     fn new() -> Result<Self, Box<dyn Error>>
     where
         Self: Sized;
+    /// Runs before pcid is spawned: drivers that pcid itself depends on
+    /// (bpmpd for a Tegra PCIe host). Default: nothing.
+    fn early(&mut self) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
     fn probe(&mut self) -> Result<(), Box<dyn Error>>;
 }
