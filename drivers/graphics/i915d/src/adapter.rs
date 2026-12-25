@@ -11,9 +11,9 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use driver_graphics::kms::connector::{KmsConnectorDriver, KmsConnectorStatus};
 use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcDriver, KmsCrtcState};
@@ -91,6 +91,27 @@ fn builtin_modes() -> Vec<drm_mode_modeinfo> {
             m
         })
         .collect()
+}
+
+/// The framebuffer as PPM (XRGB8888 only) in READBACK_PATH.
+fn write_ppm(map: &Mapping, pitch: usize, width: u32, height: u32) {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || pitch * h > map.size {
+        return;
+    }
+    // frames drawn by the GPU sit in the LLC; the mapping is write-back, so reading it is coherent
+    let mut out = Vec::with_capacity(w * h * 3 + 32);
+    out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+    for y in 0..h {
+        let row = unsafe { std::slice::from_raw_parts(map.ptr.add(y * pitch), w * 4) };
+        for px in row.chunks_exact(4) {
+            out.extend_from_slice(&[px[2], px[1], px[0]]);
+        }
+    }
+    match std::fs::File::create(READBACK_PATH).and_then(|mut f| f.write_all(&out)) {
+        Ok(()) => log::warn!("i915d: readback: {w}x{h} written to {READBACK_PATH}"),
+        Err(e) => log::warn!("i915d: readback to {READBACK_PATH}: {e}"),
+    }
 }
 
 fn err(e: Errno) -> Error {
@@ -243,9 +264,16 @@ pub struct DrmAdapter {
     /// `I915D_FORCE_CONNECTOR`: the setting, and the DRM id it resolved to.
     force: Option<String>,
     force_id: Option<u32>,
-    /// Scanout readback: interval and time of the last write.
-    readback: Option<Duration>,
-    last_readback: Option<Instant>,
+    /// Scanout readback: the latest framebuffer on screen, written by a timer thread (so the last frame of a burst
+    /// is not lost to the rate limit).
+    readback: Option<Arc<Mutex<ReadbackState>>>,
+}
+
+#[derive(Default)]
+struct ReadbackState {
+    /// (mapping, pitch, width, height), set by every plane update
+    fb: Option<(Arc<Mapping>, usize, u32, u32)>,
+    dirty: bool,
 }
 
 fn mode_bytes(m: &drm_mode_modeinfo) -> [u8; size_of::<drm_mode_modeinfo>()] {
@@ -269,9 +297,26 @@ impl DrmAdapter {
             hw: HashMap::new(),
             force: read_opt(FORCE_FILE, "I915D_FORCE_CONNECTOR").filter(|s| !s.is_empty()),
             force_id: None,
-            readback: read_opt(READBACK_FILE, "I915D_READBACK")
-                .map(|s| Duration::from_secs(s.parse().unwrap_or(3).max(1))),
-            last_readback: None,
+            readback: read_opt(READBACK_FILE, "I915D_READBACK").map(|s| {
+                let every = Duration::from_secs(s.parse().unwrap_or(3).max(1));
+                let st = Arc::new(Mutex::new(ReadbackState::default()));
+                let st2 = st.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(every);
+                    let job = {
+                        let mut g = st2.lock().unwrap();
+                        if !g.dirty {
+                            continue;
+                        }
+                        g.dirty = false;
+                        g.fb.clone()
+                    };
+                    if let Some((map, pitch, w, h)) = job {
+                        write_ppm(&map, pitch, w, h);
+                    }
+                });
+                st
+            }),
         })
     }
 
@@ -355,29 +400,12 @@ impl DrmAdapter {
         }
     }
 
-    /// Debug readback: the scanned-out framebuffer as PPM (XRGB8888 only), rate limited.
-    fn write_readback(&mut self, map: &Mapping, pitch: usize, width: u32, height: u32) {
-        let Some(every) = self.readback else { return };
-        if self.last_readback.is_some_and(|t| t.elapsed() < every) {
-            return;
-        }
-        self.last_readback = Some(Instant::now());
-        let (w, h) = (width as usize, height as usize);
-        if w == 0 || h == 0 || pitch * h > map.size {
-            return;
-        }
-        // frames drawn by the GPU sit in the LLC; the mapping is write-back, so reading it is coherent
-        let mut out = Vec::with_capacity(w * h * 3 + 32);
-        out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
-        for y in 0..h {
-            let row = unsafe { std::slice::from_raw_parts(map.ptr.add(y * pitch), w * 4) };
-            for px in row.chunks_exact(4) {
-                out.extend_from_slice(&[px[2], px[1], px[0]]);
-            }
-        }
-        match std::fs::File::create(READBACK_PATH).and_then(|mut f| f.write_all(&out)) {
-            Ok(()) => log::warn!("i915d: readback: {w}x{h} written to {READBACK_PATH}"),
-            Err(e) => log::warn!("i915d: readback to {READBACK_PATH}: {e}"),
+    /// Debug readback: remember the framebuffer on screen; the timer thread writes it.
+    fn write_readback(&mut self, map: &Arc<Mapping>, pitch: usize, width: u32, height: u32) {
+        if let Some(st) = &self.readback {
+            let mut g = st.lock().unwrap();
+            g.fb = Some((map.clone(), pitch, width, height));
+            g.dirty = true;
         }
     }
 
