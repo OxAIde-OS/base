@@ -206,6 +206,8 @@ pub struct DrmAdapter {
     hw: HashMap<u32, CrtcHw>,
     /// CRTCs with a page flip queued whose completion event has not been read.
     pending: HashMap<u32, std::time::Instant>,
+    /// Flip-complete events read from the shared DRM file, per CRTC (user_data), not yet claimed by that CRTC's waiter.
+    flip_done: std::collections::HashSet<u32>,
     /// Page flips on; cleared by I915D_NO_PAGEFLIP or after a flip failed.
     page_flip: bool,
     stats: FlipStats,
@@ -233,6 +235,7 @@ impl DrmAdapter {
             want: HashMap::new(),
             hw: HashMap::new(),
             pending: HashMap::new(),
+            flip_done: Default::default(),
             page_flip: std::env::var_os("I915D_NO_PAGEFLIP").is_none(),
             stats: FlipStats::default(),
             crtc_order: Vec::new(),
@@ -365,8 +368,14 @@ impl DrmAdapter {
 
     /// Read the DRM file's events; true once the flip pending on `crtc` has completed.
     fn read_flip_events(&mut self, crtc: u32) -> bool {
+        self.drain_events();
+        self.flip_done.remove(&crtc)
+    }
+
+    /// Read every queued event; a flip-complete event marks the CRTC named
+    /// by its user_data (both outputs share this one file).
+    fn drain_events(&mut self) {
         let mut buf = [0u8; 256];
-        let mut done = false;
         loop {
             match self.drm.read(&mut buf) {
                 Ok(0) => break,
@@ -379,12 +388,10 @@ impl DrmAdapter {
                         let ty = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
                         let len = (u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize).max(8);
                         let ud0 = if off + 16 <= n { u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap()) } else { 0 };
-                        log::info!("i915d: DRM event type {ty} len {len} user_data {ud0:#x} (waiting for flip on CRTC {crtc})");
+                        log::debug!("i915d: DRM event type {ty} len {len} user_data {ud0:#x}");
                         if ty == DRM_EVENT_FLIP_COMPLETE && off + 16 <= n {
                             let ud = u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap());
-                            if ud == u64::from(crtc) {
-                                done = true;
-                            }
+                            self.flip_done.insert(ud as u32);
                         }
                         off += len;
                     }
@@ -396,7 +403,6 @@ impl DrmAdapter {
                 }
             }
         }
-        done
     }
 
     /// Wait for the flip pending on `crtc` (bounded). False if it never
@@ -432,6 +438,9 @@ impl DrmAdapter {
         if !self.page_flip || !self.wait_flip(crtc) {
             return false;
         }
+        // An event left over from a flip we gave up on must not count for this one.
+        self.drain_events();
+        self.flip_done.remove(&crtc);
         let t0 = std::time::Instant::now();
         let mut tries = 0;
         loop {
