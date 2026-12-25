@@ -800,7 +800,7 @@ impl GraphicsAdapter for DrmAdapter {
             return Err(err(e));
         }
         log::info!("i915d: fb {} = buffer handle {} ({width}x{height}, pitch {pitch})", fb.fb_id, buffer.handle);
-        Ok(DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, handle: buffer.handle, map: buffer.map.clone(), pitch })
+        Ok(DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, handle: buffer.handle, map: buffer.map.clone(), pitch, dirty: std::sync::Mutex::new(None) })
     }
 
     fn set_crtc(
