@@ -145,10 +145,18 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
 ) -> Result<usize, Error> {
     // FIXME handle multi-plane framebuffers
 
-    let buffer = handle
-        .buffers
-        .get(&data.handles()[0])
-        .ok_or(Error::new(EINVAL))?;
+    let buffer = handle.buffers.get(&data.handles()[0]).ok_or_else(|| {
+        log::warn!(
+            "ADDFB2: unknown buffer handle {} (known: {:?}), {}x{} format {:#x} pitch {}",
+            data.handles()[0],
+            handle.buffers.keys().collect::<Vec<_>>(),
+            data.width(),
+            data.height(),
+            data.pixel_format(),
+            data.pitches()[0]
+        );
+        Error::new(EINVAL)
+    })?;
 
     // FIXME enforce driver reported framebuffer size requirements
 
@@ -156,7 +164,10 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
     let fb = objects.add_framebuffer(KmsFramebuffer {
         width: data.width(),
         height: data.height(),
-        pixel_format: DrmFourcc::try_from(data.pixel_format()).map_err(|_| Error::new(EINVAL))?,
+        pixel_format: DrmFourcc::try_from(data.pixel_format()).map_err(|_| {
+            log::warn!("ADDFB2: unsupported pixel format {:#x}", data.pixel_format());
+            Error::new(EINVAL)
+        })?,
         pitch: data.pitches()[0],
         buffer: buffer.clone(),
         driver_data,
