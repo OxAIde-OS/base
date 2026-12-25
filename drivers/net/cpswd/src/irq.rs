@@ -28,6 +28,7 @@ pub struct Irq {
     pub spi: u32,
     /// The rings whose events are routed.
     events: Vec<u32>,
+    gicd: Option<Gicd>,
 }
 
 fn irq_cmd(verb: &str, args: &str) -> Result<(), String> {
@@ -125,7 +126,8 @@ impl Gicd {
     }
 }
 
-/// Optional (marker file /etc/cpswd-inta-el0-test): ONE EL0 read of the interrupt router's mux control of `out`
+/// Optional (marker file /etc/cpswd-inta-el0-test; the INTA vint registers are NOT EL0-accessible, that read SErrors,
+/// the router's are): ONE EL0 read of the interrupt router's mux control of `out`
 /// (cfg base + 4 + 4 * out: bit 16 INT_ENABLE, bits 8:0 input). Printed before the read too (an SError means the
 /// router is not reachable from EL0).
 fn intr_probe(out: u32, what: &str) {
@@ -168,28 +170,6 @@ fn probe() {
             }
         }
     }
-}
-
-/// Optional (file /etc/cpswd-inta-el0-test): ONE EL0 read of the vint's masked-status register, printed before and
-/// after, to learn whether the INTA registers need the kernel call at all (an SError here means yes). Run last, after
-/// the interrupt set-up has been logged.
-fn el0_probe(vint: u32) {
-    if !std::path::Path::new("/etc/cpswd-inta-el0-test").exists() {
-        return;
-    }
-    let phys = INTA_BASE + u64::from(vint) * 0x1000;
-    let p = match unsafe { common::physmap(phys as usize, 0x1000, common::Prot::RW, common::MemoryType::DeviceMemory) } {
-        Ok(p) => p as *const u8,
-        Err(e) => {
-            log::warn!("cpswd: INTA EL0 probe: physmap {phys:#x}: {e}");
-            return;
-        }
-    };
-    eprintln!("cpswd: INTA EL0 probe: reading STATUSM of vint {vint} at {:#x} from EL0", phys + VINT_STATUSM);
-    let v = unsafe { std::ptr::read_volatile(p.add(VINT_STATUSM as usize) as *const u32) };
-    unsafe { std::arch::asm!("dsb sy", "isb") };
-    eprintln!("cpswd: INTA EL0 probe: STATUSM = {v:#x}: EL0 can read the INTA registers");
-    log::info!("cpswd: INTA EL0 probe: STATUSM = {v:#x}: EL0 can read the INTA registers");
 }
 
 pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
@@ -316,8 +296,7 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
     }
     regs.wr(base + VINT_STATUS_CLEAR, BITS);
     regs.wr(base + VINT_ENABLE_SET, BITS);
-    el0_probe(vint);
-    Ok(Irq { file, vint, base, spi, events })
+    Ok(Irq { file, vint, base, spi, events, gicd })
 }
 
 impl Irq {
@@ -331,6 +310,13 @@ impl Irq {
         } else {
             regs.wr(self.base + VINT_STATUS_CLEAR, BITS);
             0
+        }
+    }
+
+    /// Log whether the line is enabled again after an acknowledge (diagnostic).
+    pub fn log_enable(&self, what: &str) {
+        if let Some(g) = &self.gicd {
+            g.dump(what);
         }
     }
 

@@ -258,15 +258,21 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             let i = irq.as_mut().expect("irq event without irq");
             let mut count = [0u8; 8];
             if matches!(i.file.read(&mut count), Ok(8)) {
+                // The line is masked until the count is written back. Drain, clear the status, unmask, and look at the
+                // rings once more: an event between the drain and the clear would otherwise be lost.
                 let c = scheme.adapter_mut();
                 c.stats.irqs += 1;
+                let n = c.service();
                 let diag = c.stats.irqs <= 5;
                 let st = i.clear(c.regs(), diag);
                 if diag {
-                    log::info!("cpswd: interrupt {}: masked status {st:#x}", c.stats.irqs);
+                    log::info!("cpswd: interrupt {}: drained {n}, masked status {st:#x}", c.stats.irqs);
                 }
-                // Acknowledge (unmask the level interrupt) only after the status is cleared.
                 let _ = i.file.write(&count);
+                if c.stats.irqs == 1 {
+                    i.log_enable("after the first acknowledge");
+                }
+                c.service();
             }
         }
         if let Source::Tick = event.user_data {
@@ -275,11 +281,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             if let Some(i) = irq.as_mut() {
                 // An interrupt whose event never arrived stays masked until acknowledged.
                 let mut count = [0u8; 8];
+                let mut n = c.service();
                 if matches!(i.file.read(&mut count), Ok(8)) {
                     i.clear(c.regs(), false);
                     let _ = i.file.write(&count);
+                    n += c.service();
                 }
-                let n = c.service();
                 c.stats.poll_found += n as u64;
             } else {
                 // Polling: spin briefly while traffic flows, back off to the idle period.
