@@ -847,16 +847,28 @@ nouveau_ioctls[] = {
 const struct drm_ioctl_desc *nouveau_tegra_ioctls = nouveau_ioctls;
 const unsigned int nouveau_tegra_num_ioctls = ARRAY_SIZE(nouveau_ioctls);
 
+extern char *getenv(const char *);
+
 static long
 nouveau_tegra_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct drm_file *filp = file->private_data;
+	long ret;
 
 	/* The nvif ioctl is not in the DRM ioctl table (nouveau_drm_ioctl special-cases it): Mesa's NVK uses it for
 	 * the device info, the class list and subchannel objects. */
 	if (_IOC_NR(cmd) - DRM_COMMAND_BASE == DRM_NOUVEAU_NVIF)
-		return nouveau_abi16_ioctl(filp, (void __user *)arg, _IOC_SIZE(cmd));
-	return drm_ioctl(file, cmd, arg);
+		ret = nouveau_abi16_ioctl(filp, (void __user *)arg, _IOC_SIZE(cmd));
+	else
+		ret = drm_ioctl(file, cmd, arg);
+	/* NVDRM_DEBUG: say which ioctls fail (the render relay only reports the errno to the client). */
+	if (getenv("NVDRM_TRACE") != NULL) {
+		const unsigned int *w = (const unsigned int *)arg;
+		pr_err("nouveau ioctl nr %#x size %u -> %ld [%x %x %x %x %x %x %x %x]\n", _IOC_NR(cmd), _IOC_SIZE(cmd), ret,
+		    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+	} else if (ret < 0 && __drm_debug)
+		pr_err("nouveau ioctl nr %#x size %u -> %ld\n", _IOC_NR(cmd), _IOC_SIZE(cmd), ret);
+	return ret;
 }
 
 static const struct file_operations
