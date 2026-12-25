@@ -130,6 +130,18 @@ pub trait GraphicsAdapter: Sized + Debug {
         self.create_framebuffer(buffer)
     }
 
+    /// Like `create_framebuffer_with`, but a framebuffer the hardware side rejects is an error for the client
+    /// (ADDFB/ADDFB2 fail) instead of a driver panic.
+    fn try_create_framebuffer_with(
+        &mut self,
+        buffer: &Self::Buffer,
+        width: u32,
+        height: u32,
+        pitch: u32,
+    ) -> syscall::Result<Self::Framebuffer> {
+        Ok(self.create_framebuffer_with(buffer, width, height, pitch))
+    }
+
     /// PRIME_FD_TO_HANDLE for a buffer from another scheme (e.g. a dma-buf
     /// from the driver's render node): `fd` was sent to this scheme and is
     /// now the driver's to keep or close. Not supported by default.

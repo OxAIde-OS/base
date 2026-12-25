@@ -782,6 +782,10 @@ impl GraphicsAdapter for DrmAdapter {
     }
 
     fn create_framebuffer_with(&mut self, buffer: &Self::Buffer, width: u32, height: u32, pitch: u32) -> Self::Framebuffer {
+        self.try_create_framebuffer_with(buffer, width, height, pitch).expect("i915d: ADDFB")
+    }
+
+    fn try_create_framebuffer_with(&mut self, buffer: &Self::Buffer, width: u32, height: u32, pitch: u32) -> syscall::Result<Self::Framebuffer> {
         let mut fb = drm_mode_fb_cmd {
             fb_id: 0,
             width,
@@ -791,9 +795,12 @@ impl GraphicsAdapter for DrmAdapter {
             depth: 24,
             handle: buffer.handle,
         };
-        self.drm.ioctl(nr::MODE_ADDFB, &mut fb).expect("i915d: ADDFB");
+        if let Err(e) = self.drm.ioctl(nr::MODE_ADDFB, &mut fb) {
+            log::warn!("i915d: ADDFB rejected for handle {} ({width}x{height}, pitch {pitch}): {e}", buffer.handle);
+            return Err(err(e));
+        }
         log::info!("i915d: fb {} = buffer handle {} ({width}x{height}, pitch {pitch})", fb.fb_id, buffer.handle);
-        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, handle: buffer.handle, map: buffer.map.clone(), pitch, dirty: std::sync::Mutex::new(None) }
+        Ok(DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, handle: buffer.handle, map: buffer.map.clone(), pitch })
     }
 
     fn set_crtc(
