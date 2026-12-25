@@ -190,9 +190,11 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         log::info!("cpswd: no link yet (cable unplugged?), continuing");
     }
 
-    // Ring completion interrupts; any failure (or /etc/cpswd-poll, CPSWD_IRQ=0) leaves the 2 ms poll.
-    let mut irq = if std::path::Path::new("/etc/cpswd-poll").exists() || std::env::var("CPSWD_IRQ").as_deref() == Ok("0") {
-        log::info!("cpswd: polling forced (/etc/cpswd-poll or CPSWD_IRQ=0)");
+    // Adaptive polling is the default. Ring completion interrupts are opt-in (/etc/cpswd-irq or CPSWD_IRQ=1); any
+    // failure leaves the polling.
+    let want_irq = std::path::Path::new("/etc/cpswd-irq").exists() || std::env::var("CPSWD_IRQ").as_deref() == Ok("1");
+    let mut irq = if !want_irq {
+        log::info!("cpswd: adaptive polling (interrupts: /etc/cpswd-irq or CPSWD_IRQ=1)");
         None
     } else {
         match irq::setup(cpsw.regs(), cpsw.plan()) {
@@ -201,7 +203,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 Some(i)
             }
             Err(e) => {
-                log::warn!("cpswd: ring interrupts unavailable ({e}); polling every 2 ms");
+                log::warn!("cpswd: ring interrupts unavailable ({e}); adaptive polling");
                 None
             }
         }
@@ -210,12 +212,19 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     let period_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(tick.as_micros() as u64));
     let period_thread = period_us.clone();
+    // Fast polling (plain sleeps of the adaptive period) or sleeping on the interrupt (parked, safety timeout).
+    let fast = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(irq.is_none()));
+    let fast_thread = fast.clone();
     let (mut tick_rx, mut tick_tx) = std::io::pipe().expect("cpswd: failed to create pipe");
     let tick_thread = thread::Builder::new()
         .name("cpswd-tick".into())
         .spawn(move || loop {
-            // Parked, so that the interrupt handler can start the fast polling at once.
-            thread::park_timeout(Duration::from_micros(period_thread.load(std::sync::atomic::Ordering::Relaxed)));
+            if fast_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                thread::sleep(Duration::from_micros(period_thread.load(std::sync::atomic::Ordering::Relaxed)));
+            } else {
+                // Parked, so that the interrupt handler can start the fast polling at once.
+                thread::park_timeout(TICK_IRQ);
+            }
             if tick_tx.write_all(&[0]).is_err() {
                 return;
             }
@@ -271,6 +280,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 pending = Some(count);
                 idle_since = Instant::now();
                 period_us.store(TICK_MIN_US, std::sync::atomic::Ordering::Relaxed);
+                fast.store(true, std::sync::atomic::Ordering::Relaxed);
                 tick_thread.unpark();
             }
         }
@@ -292,7 +302,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                             }
                             c.stats.poll_found += c.service() as u64;
                             pending = None;
-                            period_us.store(TICK_IRQ.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                            fast.store(false, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     None => {
@@ -302,6 +312,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                             pending = Some(count);
                             idle_since = Instant::now();
                             period_us.store(TICK_MIN_US, std::sync::atomic::Ordering::Relaxed);
+                            fast.store(true, std::sync::atomic::Ordering::Relaxed);
+                            tick_thread.unpark();
                         }
                     }
                 }
