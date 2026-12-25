@@ -183,9 +183,32 @@ impl Hist {
     }
 }
 
-fn service_and_tick(scheme: &mut NetworkScheme<Cpsw>) {
-    scheme.adapter_mut().service();
+fn service_and_tick(scheme: &mut NetworkScheme<Cpsw>) -> usize {
+    let n = scheme.adapter_mut().service();
     scheme.tick().expect("cpswd: scheme tick failed");
+    n
+}
+
+/// The kernel's sleeps end on its 2.25 ms timer tick (a 100 us sleep lasts 2 to 20 ms), so while frames keep arriving
+/// the driver yields instead of sleeping: up to SPIN_IDLE after the last frame, at most SPIN_MAX per call (so the
+/// link and statistics timers still run).
+const SPIN_IDLE: Duration = Duration::from_millis(1);
+const SPIN_MAX: Duration = Duration::from_millis(50);
+
+fn spin(scheme: &mut NetworkScheme<Cpsw>) {
+    let start = Instant::now();
+    let mut last = start;
+    loop {
+        if service_and_tick(scheme) > 0 {
+            last = Instant::now();
+        } else if last.elapsed() >= SPIN_IDLE {
+            return;
+        }
+        if start.elapsed() >= SPIN_MAX {
+            return;
+        }
+        thread::yield_now();
+    }
 }
 
 fn daemon(daemon: daemon::Daemon) -> ! {
@@ -305,6 +328,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let mut drain = [0u8; 64];
     let mut pending: Option<[u8; 8]> = None;
     let mut hist = Hist::new();
+    let mut spin_now;
     let mut cycles = 0u32;
     let mut idle_since = Instant::now();
     let mut event_queue = event_queue;
@@ -315,6 +339,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             Some(Err(e)) => panic!("cpswd: failed to get next event: {e}"),
             None => break,
         };
+        spin_now = false;
         if let Source::Irq = event.user_data {
             let i = irq.as_mut().expect("irq event without irq");
             let mut count = [0u8; 8];
@@ -378,6 +403,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             } else {
                 // Polling: spin briefly while traffic flows, back off to the idle period.
                 let n = c.service();
+                spin_now = n > 0;
                 let cur = period_us.load(std::sync::atomic::Ordering::Relaxed);
                 let next = if n > 0 { TICK_MIN_US } else { (cur * 2).min(TICK.as_micros() as u64) };
                 period_us.store(next, std::sync::atomic::Ordering::Relaxed);
@@ -392,6 +418,9 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             }
         }
         service_and_tick(&mut scheme);
+        if spin_now {
+            spin(&mut scheme);
+        }
     }
     unreachable!()
 }
