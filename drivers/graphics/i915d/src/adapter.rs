@@ -209,6 +209,8 @@ pub struct DrmAdapter {
     /// Page flips on; cleared by I915D_NO_PAGEFLIP or after a flip failed.
     page_flip: bool,
     stats: FlipStats,
+    crtc_order: Vec<u32>,
+    vblank_diag_done: bool,
 }
 
 fn mode_bytes(m: &drm_mode_modeinfo) -> [u8; size_of::<drm_mode_modeinfo>()] {
@@ -233,6 +235,8 @@ impl DrmAdapter {
             pending: HashMap::new(),
             page_flip: std::env::var_os("I915D_NO_PAGEFLIP").is_none(),
             stats: FlipStats::default(),
+            crtc_order: Vec::new(),
+            vblank_diag_done: false,
         })
     }
 
@@ -319,6 +323,34 @@ impl DrmAdapter {
         Ok(())
     }
 
+    /// Diagnostics for a missing vblank/flip event: the hardware frame
+    /// counter, how many interrupts the driver got, and whether a vblank
+    /// wait (which needs the vblank interrupt) completes.
+    fn vblank_diag(&mut self, crtc: u32, tag: &str) {
+        use std::sync::atomic::Ordering;
+        let seq = |s: &Self| {
+            // struct drm_crtc_get_sequence { u32 crtc_id, active; u64 sequence; s64 sequence_ns; }
+            let mut g = [0u64; 3];
+            g[0] = u64::from(crtc);
+            s.drm.ioctl(0x3b, &mut g).map(|()| (g[0] >> 32, g[1])).map_err(|e| e)
+        };
+        let irqs0 = crate::pci::IRQ_FIRES.load(Ordering::Relaxed);
+        let s0 = seq(self);
+        let index = self.crtc_order.iter().position(|&c| c == crtc).unwrap_or(0) as u64;
+        // union drm_wait_vblank: request { u32 type, sequence; unsigned long signal }, reply { u32 type, sequence; long tval_sec, tval_usec }
+        let mut w = [0u64; 3];
+        w[0] = 1 /* _DRM_VBLANK_RELATIVE */ | (index << 1) | (1u64 << 32);
+        let t0 = std::time::Instant::now();
+        let wr = self.drm.ioctl(0x3a, &mut w);
+        let wt = t0.elapsed();
+        let s1 = seq(self);
+        let irqs1 = crate::pci::IRQ_FIRES.load(Ordering::Relaxed);
+        log::info!(
+            "i915d: vblank diag [{tag}] CRTC {crtc} (index {index}): seq {s0:?} -> {s1:?} (active, sequence); WAIT_VBLANK {wr:?} in {wt:?} (reply seq {}); irqs {irqs0} -> {irqs1}",
+            w[0] >> 32
+        );
+    }
+
     /// Read the DRM file's events; true once the flip pending on `crtc` has completed.
     fn read_flip_events(&mut self, crtc: u32) -> bool {
         let mut buf = [0u8; 256];
@@ -363,6 +395,9 @@ impl DrmAdapter {
                 break;
             }
             if since.elapsed() > FLIP_TIMEOUT {
+                self.vblank_diag(crtc, "flip timeout");
+                let late = self.read_flip_events(crtc);
+                log::warn!("i915d: flip event after the diagnostics: {late}");
                 log::warn!("i915d: page flip on CRTC {crtc} did not complete in {FLIP_TIMEOUT:?}; page flips off");
                 self.page_flip = false;
                 self.pending.remove(&crtc);
@@ -473,6 +508,10 @@ impl DrmAdapter {
             self.hw.insert(crtc, next);
             return Ok(());
         }
+        if mode.is_some() && !self.vblank_diag_done {
+            self.vblank_diag_done = true;
+            self.vblank_diag(crtc, "first modeset");
+        }
         match mode {
             Some(m) => log::info!(
                 "i915d: CRTC {crtc}: fb {} on {:?}, {}x{}@{}",
@@ -513,6 +552,7 @@ impl GraphicsAdapter for DrmAdapter {
                 return;
             }
         };
+        self.crtc_order = crtcs.clone();
         let mut kms_crtcs = Vec::new();
         for &c in &crtcs {
             let (id, _primary) = objects.add_crtc(
