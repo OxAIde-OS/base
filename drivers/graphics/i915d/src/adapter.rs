@@ -704,6 +704,9 @@ impl GraphicsAdapter for DrmAdapter {
             _ => KmsConnectorStatus::Unknown,
         };
         c.connector_type = gc.connector_type;
+        if gc.connector_type_id != 0 {
+            c.connector_type_id = gc.connector_type_id;
+        }
         c.mm_width = gc.mm_width;
         c.mm_height = gc.mm_height;
         c.modes = modes;
