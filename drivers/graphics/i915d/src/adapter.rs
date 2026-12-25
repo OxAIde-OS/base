@@ -396,6 +396,11 @@ impl DrmAdapter {
         state: KmsPlaneState<Self>,
         damage: Option<Damage>,
     ) -> syscall::Result<()> {
+        if self.force_id.is_some() {
+            // Forced connector: no sink, no flip_done/vblank irq; the commit would time out (10 s).
+            *plane.state.lock().unwrap() = state;
+            return Ok(());
+        }
         const DRM_MODE_CURSOR_BO: u32 = 1;
         const DRM_MODE_CURSOR_MOVE: u32 = 2;
         let mut c: drm_mode_cursor2 = unsafe { std::mem::zeroed() };
@@ -448,6 +453,13 @@ impl DrmAdapter {
                 mode.as_ref().map(|m| (m.hdisplay, m.vdisplay, m.vrefresh)),
                 next.connectors
             );
+        }
+        if is_flip && self.force_id.is_some_and(|f| next.connectors.contains(&f)) {
+            // Forced connector without a sink: the hardware never completes the flip (flip_done timeout, 10 s per
+            // commit). The mode is already programmed; the new framebuffer only matters for the readback.
+            log::debug!("i915d: CRTC {crtc}: flip to fb {} (not programmed, forced connector)", next.fb_id);
+            self.hw.insert(crtc, next);
+            return Ok(());
         }
         let mut sc: drm_mode_crtc = unsafe { std::mem::zeroed() };
         sc.crtc_id = crtc;
