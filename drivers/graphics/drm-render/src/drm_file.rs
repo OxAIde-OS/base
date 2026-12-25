@@ -14,6 +14,7 @@ extern "C" {
     fn lkpi_dev_open(name: *const c_char, flags: c_int, out: *mut *mut LkpiDevFile) -> c_int;
     fn lkpi_dev_close(f: *mut LkpiDevFile);
     fn lkpi_dev_ioctl(f: *mut LkpiDevFile, cmd: c_uint, arg: *mut c_void) -> c_long;
+    fn lkpi_dev_read(f: *mut LkpiDevFile, buf: *mut c_void, len: c_ulong) -> c_long;
     fn lkpi_dev_mmap(
         f: *mut LkpiDevFile,
         offset: c_ulonglong,
@@ -92,6 +93,14 @@ impl DrmFile {
         } else {
             Ok(())
         }
+    }
+
+    /// `read(2)` on the DRM file: pending events (page flip, vblank). The
+    /// file is non-blocking, so no event reads as `Err(-EAGAIN)` (-35 here:
+    /// the driver's errno, see `EAGAIN`).
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        let r = unsafe { lkpi_dev_read(self.0, buf.as_mut_ptr().cast(), buf.len() as c_ulong) };
+        if r < 0 { Err(r as Errno) } else { Ok(r as usize) }
     }
 
     /// Map a DRM mmap offset (MAP_DUMB etc.) into this process.

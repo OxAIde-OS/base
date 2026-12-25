@@ -8,6 +8,7 @@ pub mod nr {
     pub const SET_MASTER: u32 = 0x1e;
     pub const MODE_GETRESOURCES: u32 = 0xa0;
     pub const MODE_SETCRTC: u32 = 0xa2;
+    pub const MODE_PAGE_FLIP: u32 = 0xb0;
     pub const MODE_GETENCODER: u32 = 0xa6;
     pub const MODE_GETCONNECTOR: u32 = 0xa7;
     pub const MODE_ADDFB: u32 = 0xae;
