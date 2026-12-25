@@ -10,6 +10,8 @@
 //!   scanout).
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::time::{Duration, Instant};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -26,6 +28,70 @@ use drm_sys::{
 use syscall::{Error, EIO};
 
 use crate::drm::{nr, DrmFile, Errno};
+
+/// Opt-in debug: report one connector as connected (OxAIde-OS/base#38), for VMs with a passed-through GPU and
+/// no monitor. `/etc/i915d.force-connector` or `I915D_FORCE_CONNECTOR`: a connector name (`HDMI-A-1`, `DP-1`) or
+/// `auto` (the first HDMI/DVI connector, else the first one).
+const FORCE_FILE: &str = "/etc/i915d.force-connector";
+/// Opt-in debug: write the scanned-out framebuffer as PPM, at most every N seconds
+/// (`/etc/i915d.readback` holding N, or `I915D_READBACK=N`; empty file = 3).
+const READBACK_FILE: &str = "/etc/i915d.readback";
+const READBACK_PATH: &str = "/scheme/shm/i915d-scanout.ppm";
+
+fn read_opt(file: &str, var: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(var) {
+        return Some(v.trim().to_string());
+    }
+    std::fs::read_to_string(file).ok().map(|s| s.trim().to_string())
+}
+
+fn connector_type_name(t: u32) -> &'static str {
+    match t {
+        1 => "VGA",
+        2 => "DVI-I",
+        3 => "DVI-D",
+        4 => "DVI-A",
+        10 => "DP",
+        11 => "HDMI-A",
+        12 => "HDMI-B",
+        14 => "eDP",
+        _ => "Unknown",
+    }
+}
+
+/// Built-in modes of a forced connector, the first is preferred (CEA/VESA timings, 60 Hz).
+fn builtin_modes() -> Vec<drm_mode_modeinfo> {
+    // (name, clock kHz, h: disp, sync start, sync end, total, v: disp, sync start, sync end, total, flags)
+    const M: [(&str, u32, [u16; 4], [u16; 4], u32); 4] = [
+        ("1920x1080", 148500, [1920, 2008, 2052, 2200], [1080, 1084, 1089, 1125], 0x5),
+        ("1280x800", 71000, [1280, 1328, 1360, 1440], [800, 803, 809, 823], 0x5),
+        ("1280x720", 74250, [1280, 1390, 1430, 1650], [720, 725, 730, 750], 0x5),
+        ("1024x768", 65000, [1024, 1048, 1184, 1344], [768, 771, 777, 806], 0xa),
+    ];
+    M.iter()
+        .enumerate()
+        .map(|(i, &(name, clock, h, v, flags))| {
+            let mut m: drm_mode_modeinfo = unsafe { std::mem::zeroed() };
+            m.clock = clock;
+            m.hdisplay = h[0];
+            m.hsync_start = h[1];
+            m.hsync_end = h[2];
+            m.htotal = h[3];
+            m.vdisplay = v[0];
+            m.vsync_start = v[1];
+            m.vsync_end = v[2];
+            m.vtotal = v[3];
+            m.vrefresh = 60;
+            m.flags = flags;
+            // DRM_MODE_TYPE_DRIVER, the first one also PREFERRED
+            m.type_ = if i == 0 { 0x40 | 0x8 } else { 0x40 };
+            for (d, b) in m.name.iter_mut().zip(name.bytes()) {
+                *d = b as _;
+            }
+            m
+        })
+        .collect()
+}
 
 fn err(e: Errno) -> Error {
     Error::new(if e < 0 { -e } else { EIO })
@@ -174,6 +240,12 @@ pub struct DrmAdapter {
     last_probe: std::collections::HashMap<u32, std::time::Instant>,
     want: HashMap<u32, CrtcWant>,
     hw: HashMap<u32, CrtcHw>,
+    /// `I915D_FORCE_CONNECTOR`: the setting, and the DRM id it resolved to.
+    force: Option<String>,
+    force_id: Option<u32>,
+    /// Scanout readback: interval and time of the last write.
+    readback: Option<Duration>,
+    last_readback: Option<Instant>,
 }
 
 fn mode_bytes(m: &drm_mode_modeinfo) -> [u8; size_of::<drm_mode_modeinfo>()] {
@@ -195,6 +267,11 @@ impl DrmAdapter {
             last_probe: Default::default(),
             want: HashMap::new(),
             hw: HashMap::new(),
+            force: read_opt(FORCE_FILE, "I915D_FORCE_CONNECTOR").filter(|s| !s.is_empty()),
+            force_id: None,
+            readback: read_opt(READBACK_FILE, "I915D_READBACK")
+                .map(|s| Duration::from_secs(s.parse().unwrap_or(3).max(1))),
+            last_readback: None,
         })
     }
 
@@ -234,7 +311,73 @@ impl DrmAdapter {
             }
             modes.truncate(gc.count_modes as usize);
             encs.truncate(gc.count_encoders as usize);
+            if self.force_id == Some(id) {
+                if gc.connection != 1 {
+                    gc.connection = 1;
+                }
+                if modes.is_empty() {
+                    modes = builtin_modes();
+                    gc.count_modes = modes.len() as u32;
+                }
+                if gc.mm_width == 0 || gc.mm_height == 0 {
+                    gc.mm_width = 510;
+                    gc.mm_height = 287;
+                }
+            }
             return Ok((gc, modes, encs));
+        }
+    }
+
+    /// Pick the connector named by the force setting (before `force_id` is set, so GETCONNECTOR is the raw state).
+    fn resolve_force(&mut self, want: &str, conns: &[u32]) {
+        let mut names = Vec::new();
+        for &c in conns {
+            if let Ok((gc, _, _)) = self.connector(c) {
+                let name = format!("{}-{}", connector_type_name(gc.connector_type), gc.connector_type_id);
+                log::warn!("i915d: connector {c}: {name}, status {}", gc.connection);
+                names.push((c, name, gc.connector_type));
+            }
+        }
+        let found = if want.eq_ignore_ascii_case("auto") {
+            names
+                .iter()
+                .find(|(_, _, t)| matches!(*t, 2 | 3 | 11 | 12))
+                .or_else(|| names.first())
+        } else {
+            names.iter().find(|(_, n, _)| n.eq_ignore_ascii_case(want))
+        };
+        match found {
+            Some((id, name, _)) => {
+                log::warn!("i915d: ***** DEBUG: connector {id} ({name}) is FORCED to 'connected' with built-in modes ({want}) *****");
+                self.force_id = Some(*id);
+            }
+            None => log::warn!("i915d: force-connector '{want}' matches no connector ({names:?})"),
+        }
+    }
+
+    /// Debug readback: the scanned-out framebuffer as PPM (XRGB8888 only), rate limited.
+    fn write_readback(&mut self, map: &Mapping, pitch: usize, width: u32, height: u32) {
+        let Some(every) = self.readback else { return };
+        if self.last_readback.is_some_and(|t| t.elapsed() < every) {
+            return;
+        }
+        self.last_readback = Some(Instant::now());
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 || pitch * h > map.size {
+            return;
+        }
+        // frames drawn by the GPU sit in the LLC; the mapping is write-back, so reading it is coherent
+        let mut out = Vec::with_capacity(w * h * 3 + 32);
+        out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+        for y in 0..h {
+            let row = unsafe { std::slice::from_raw_parts(map.ptr.add(y * pitch), w * 4) };
+            for px in row.chunks_exact(4) {
+                out.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
+        }
+        match std::fs::File::create(READBACK_PATH).and_then(|mut f| f.write_all(&out)) {
+            Ok(()) => log::warn!("i915d: readback: {w}x{h} written to {READBACK_PATH}"),
+            Err(e) => log::warn!("i915d: readback to {READBACK_PATH}: {e}"),
         }
     }
 
@@ -378,6 +521,9 @@ impl GraphicsAdapter for DrmAdapter {
             );
             log::info!("i915d: KMS crtc {id:?} = DRM CRTC {c}");
             kms_crtcs.push(id);
+        }
+        if let Some(want) = self.force.clone() {
+            self.resolve_force(&want, &conns);
         }
         for &c in &conns {
             let possible = match self.connector(c) {
@@ -591,6 +737,10 @@ impl GraphicsAdapter for DrmAdapter {
             }
         }
         self.program(crtc, fb.map_or(0, |f| f.0), mode, conns)?;
+        if let Some(f) = new_plane_state.fb.as_ref() {
+            let (map, pitch) = (f.driver_data.map.clone(), f.driver_data.pitch as usize);
+            self.write_readback(&map, pitch, f.width, f.height);
+        }
         // Same fb still on screen: tell the driver what changed.
         if let (Some((fb_id, w, h)), Some(before)) = (fb, before) {
             if before.fb_id == fb_id {
