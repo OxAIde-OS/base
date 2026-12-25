@@ -159,6 +159,7 @@ impl Sci {
             return Err(Error::Mismatch);
         }
         if reply[1] & FLAG_RESP_ACK == 0 {
+            log::warn!("tiscid: msg {msg:#x} NACK: request body {body:02x?}, response header {:#010x} flags {:#x}", reply[0], reply[1]);
             return Err(Error::Nack);
         }
         Ok(reply)

@@ -118,14 +118,32 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
     let path = format!("/scheme/irq/phandle-{gic}/0,{spi},4");
     let mut file = File::create(&path).map_err(|e| format!("open {path}: {e}"))?;
 
-    // IA -> router -> GIC. Linux-style (router device as destination) first, then the core (GIC, device 1) as the
-    // destination. Each candidate is tried by raising the virtual interrupt by hand.
-    let candidates = [
-        format!("src={DEV_INTA} idx={vint} dst={DEV_INTR} host={out}"),
-        format!("src={DEV_INTA} idx={vint} dst=1 host={spi}"),
+    // Ring events -> global events -> status bits of the vint (event origin = the ring accelerator, index = ring).
+    let mut events = Vec::new();
+    let mut ev_cmds: Vec<String> = Vec::new();
+    for (bit, ring) in [(0u32, plan.rings[3]), (1u32, plan.rings[1])] {
+        let c = format!("src={DEV_RINGACC} idx={ring} ia={DEV_INTA} vint={vint} event={} bit={bit}", event + bit);
+        if let Err(e) = irq_cmd("set", &c) {
+            for r in &ev_cmds {
+                let _ = irq_cmd("release", r);
+            }
+            return Err(format!("ring event ({c}): {e}"));
+        }
+        ev_cmds.push(c);
+        events.push(ring);
+        log::info!("cpswd: ring {ring} event {} -> vint {vint} bit {bit}", event + bit);
+    }
+
+    // vint -> router -> GIC. Mux message: src and dst are both the router (input = vint, output = host). Then
+    // Linux-style (source = aggregator) and TI-style (core device as destination, sent with the first ring event).
+    // Each candidate is tried by raising the virtual interrupt by hand.
+    let candidates: [(String, Option<usize>); 3] = [
+        (format!("src={DEV_INTR} idx={vint} dst={DEV_INTR} host={out}"), None),
+        (format!("src={DEV_INTA} idx={vint} dst={DEV_INTR} host={out}"), None),
+        (format!("{} dst=1 host={spi}", ev_cmds[0]), Some(0)),
     ];
-    let mut routed = None;
-    for (n, c) in candidates.iter().enumerate() {
+    let mut routed = false;
+    for (n, (c, ev)) in candidates.iter().enumerate() {
         if let Err(e) = irq_cmd("set", c) {
             log::warn!("cpswd: route candidate {n} ({c}): {e}");
             continue;
@@ -148,24 +166,21 @@ pub fn setup(regs: &Regs, plan: &Plan) -> Result<Irq, String> {
         if got {
             let _ = file.write(&count);
             log::info!("cpswd: route candidate {n} works: the software-raised vint reached the GIC (masked status {st:#x})");
-            routed = Some(c.clone());
+            routed = true;
             break;
         }
         log::warn!("cpswd: route candidate {n}: no interrupt after 100 ms (masked status {st:#x}); released");
         let _ = irq_cmd("release", c);
-    }
-    let Some(route) = routed else { return Err("no working vint -> GIC route".into()) };
-
-    // Ring events -> global events -> status bits of the vint.
-    let mut events = Vec::new();
-    for (bit, ring) in [(0u32, plan.rings[3]), (1u32, plan.rings[1])] {
-        let c = format!("src={DEV_RINGACC} idx={ring} ia={DEV_INTA} vint={vint} event={} bit={bit}", event + bit);
-        if let Err(e) = irq_cmd("set", &c) {
-            let _ = irq_cmd("release", &route);
-            return Err(format!("ring event ({c}): {e}"));
+        if ev.is_some() {
+            // The combined message re-set the first ring event too; restore the plain mapping.
+            let _ = irq_cmd("set", &ev_cmds[0]);
         }
-        events.push(ring);
-        log::info!("cpswd: ring {ring} event {} -> vint {vint} bit {bit}", event + bit);
+    }
+    if !routed {
+        for r in &ev_cmds {
+            let _ = irq_cmd("release", r);
+        }
+        return Err("no working vint -> GIC route".into());
     }
     regs.wr(base + VINT_STATUS_CLEAR, BITS);
     regs.wr(base + VINT_ENABLE_SET, BITS);
