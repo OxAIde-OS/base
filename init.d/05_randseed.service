@@ -1,0 +1,8 @@
+[unit]
+description = "Saved random seed (load at boot, save every 10 minutes)"
+
+# The root filesystem is writable here. A shutdown hook would call "randseed save"; init has none yet.
+[service]
+cmd = "randseed"
+args = ["daemon"]
+type = "oneshot_async"

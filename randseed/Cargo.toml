@@ -1,0 +1,8 @@
+[package]
+name = "randseed"
+description = "Random seed file: load at boot, save periodically"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true

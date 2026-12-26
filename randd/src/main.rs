@@ -1,5 +1,7 @@
 use std::arch::asm;
 
+mod jitter;
+
 use rand_chacha::ChaCha20Rng;
 use rand_core::RngCore;
 #[cfg(target_arch = "x86_64")]
@@ -64,7 +66,7 @@ fn bootloader_seed() -> Option<Vec<u8>> {
 /// On Intel x64 from rdrand instruction.
 /// On AArch64 from RNDRRS system register.
 /// Will seed with a zero (insecure) if getting support is not present.
-fn create_rdrand_seed() -> [u8; SEED_BYTES] {
+fn create_rdrand_seed() -> ([u8; SEED_BYTES], bool) {
     let mut rng = [0; SEED_BYTES];
     let mut have_seeded = false;
     #[cfg(target_arch = "x86_64")]
@@ -116,12 +118,16 @@ fn create_rdrand_seed() -> [u8; SEED_BYTES] {
         digest.input(&rng);
         digest.input(&fw);
         rng.copy_from_slice(digest.result().as_slice());
-        have_seeded = true;
+        // The default EFI algorithm may be a timer based generator: it is mixed in but never counts
+        // as entropy (the bootloader sets RNG_SEED_CREDITED=0 for it).
+        let credited = std::env::var("RNG_SEED_CREDITED").map(|v| v != "0").unwrap_or(true);
+        println!("randd: firmware seed {}", if credited { "credited" } else { "mixed in, NOT credited as entropy" });
+        have_seeded |= credited;
     }
     if !have_seeded {
-        println!("randd: Seeding failed, no entropy source.  Random numbers on this platform are NOT SECURE");
+        println!("randd: no credited entropy source at start; the jitter source is gathering in the background (reads are served meanwhile)");
     }
-    rng
+    (rng, have_seeded)
 }
 
 /// Contains information about an open file
@@ -156,14 +162,51 @@ struct RandScheme {
     // https://docs.rs/rand/0.5.0/rand/prng/chacha/struct.ChaChaRng.html
     // Allows 2^64 streams of random numbers, which we will equate with file numbers
     handles: HandleMap<Handle>,
+    /// A seed from the jitter source, once its thread is done.
+    jitter: Option<std::sync::mpsc::Receiver<[u8; SEED_BYTES]>>,
 }
 
 impl RandScheme {
-    /// Create new rand scheme from a message socket
+    /// Create new rand scheme from a message socket. Never waits: the generator starts from what
+    /// the hardware and firmware gave, and the jitter source (only if there was nothing credited)
+    /// runs in a thread and is mixed in at the next request after it finishes.
     fn new() -> RandScheme {
+        let (seed, seeded) = create_rdrand_seed();
+        let jitter = if seeded {
+            None
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || match jitter::seed() {
+                Ok(j) => {
+                    if j.credited_bits >= 256.0 {
+                        println!("randd: seeded from the jitter source (credited {:.0} bits)", j.credited_bits);
+                    }
+                    let _ = tx.send(j.bytes);
+                }
+                Err(e) => println!(
+                    "randd: jitter source unusable: {e}. Random numbers on this platform are NOT SECURE"
+                ),
+            });
+            Some(rx)
+        };
         RandScheme {
-            prng: ChaCha20Rng::from_seed(create_rdrand_seed()),
+            prng: ChaCha20Rng::from_seed(seed),
             handles: HandleMap::new(),
+            jitter,
+        }
+    }
+
+    /// Mix in the jitter seed if it has arrived (the generator is never blocked on it).
+    fn take_jitter(&mut self) {
+        if let Some(rx) = &self.jitter {
+            if let Ok(seed) = rx.try_recv() {
+                let mut buf = [0u8; SEED_BYTES];
+                self.prng.fill_bytes(&mut buf);
+                let mut v = buf.to_vec();
+                v.extend_from_slice(&seed);
+                self.reseed_prng(&v);
+                self.jitter = None;
+            }
         }
     }
 
@@ -254,6 +297,7 @@ impl SchemeSync for RandScheme {
         _ctx: &CallerCtx,
     ) -> Result<usize> {
         // Check fd and permissions
+        self.take_jitter();
         self.can_perform_op_on_fd(id, O_RDONLY)?;
 
         // Setting the stream will ensure that if two clients are reading concurrently, they won't get the same numbers

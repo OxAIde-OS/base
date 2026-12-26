@@ -17,6 +17,7 @@ members = [
     "ptyd",
     "ramfs",
     "randd",
+    "randseed",
     "scheme-utils",
     "udsd",
     "zerod",

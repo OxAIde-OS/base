@@ -5,5 +5,5 @@ default_dependencies = false
 [service]
 cmd = "randd"
 args = ["rand"]
-inherit_envs = ["RNG_SEED_ADDR", "RNG_SEED_SIZE"]
+inherit_envs = ["RNG_SEED_ADDR", "RNG_SEED_SIZE", "RNG_SEED_CREDITED"]
 type = { scheme = "rand" }
