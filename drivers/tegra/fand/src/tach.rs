@@ -131,16 +131,30 @@ impl Tach {
         };
         let period = (tach0 & PERIOD_MASK) as u64;
         let win = 1u64 << ((tach0 >> WIN_SHIFT) & 3);
-        let (rpm, note) = if tach0 & OVERFLOW != 0 {
-            (Some(0), "overflow: fan stalled or no tach signal (flag not cleared in this stage)")
-        } else if period == 0 || period == PERIOD_MASK as u64 {
-            (None, "period 0/max: no valid measurement")
+        // Bit 24 (overflow) stays set after the counter ran out while the fan was off (board test: TACH0 0x0107ffff at duty 0,
+        // then 0x010052e2 once it spun: bit 24 still set, the period valid, TACH1 about half the period = a square wave).
+        // So a valid period is used whatever the flag says; the flag only means "stalled" when the period is saturated.
+        let (rpm, note) = if period == 0 || period == PERIOD_MASK as u64 {
+            if tach0 & OVERFLOW != 0 {
+                (Some(0), "overflow and no period: fan stalled or no tach signal")
+            } else {
+                (None, "period 0/max: no valid measurement")
+            }
         } else if self.clk_hz == 0 {
             (None, "tach clock rate unknown")
         } else {
             // seconds per revolution = (period + 1) * pulses_per_rev / (win * clk); rpm = 60 / that
             let rpm = 60 * win * self.clk_hz / ((period + 1) * self.pulses_per_rev);
-            (Some(rpm), if (900_000..=1_100_000).contains(&self.clk_hz) { "" } else { "clock off nominal, unreliable" })
+            (
+                Some(rpm),
+                if !(900_000..=1_100_000).contains(&self.clk_hz) {
+                    "clock off nominal, unreliable"
+                } else if tach0 & OVERFLOW != 0 {
+                    "overflow flag set (sticky), period valid"
+                } else {
+                    ""
+                },
+            )
         };
         Reading { tach0, tach1, rpm, note }
     }
