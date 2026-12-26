@@ -18,6 +18,7 @@ const BASE: usize = 0x0c2a_0000;
 const CLK_32K: u32 = 289;
 
 fn main() {
+    common::init();
     let dtb = match dt_interface::read_dtb() {
         Ok(d) => d,
         Err(e) => return eprintln!("rtcprobe: devicetree: {e}"),

@@ -23,6 +23,8 @@ const BASE: usize = 0x039c_0000;
 const MAP_LEN: usize = 0x1000;
 const CLK: u32 = 152;
 const RST: u32 = 95;
+/// Tach counter clock: 38.4 MHz / 38.
+const TACH_CLK_HZ: u64 = 1_010_526;
 const PULSES_PER_REV: u64 = 2;
 
 const TACH0: usize = 0x0;
@@ -87,7 +89,16 @@ impl Tach {
                 return None;
             }
         }
+        // The tach counter must run at about 1.01 MHz (38.4 MHz / 38) for the period and RPM maths: ask BPMP for it,
+        // once. The clock only feeds the tachometer block. The rate that results is read back and logged.
+        let before = bpmp(&format!("clk/{clk}")).unwrap_or_default();
+        let want = TACH_CLK_HZ;
+        match fs::write(format!("/scheme/bpmp/clk/{clk}"), format!("rate {want}")) {
+            Ok(()) => log::info!("fand: tach clock {clk}: asked for {want} Hz (was: {})", before.trim()),
+            Err(e) => log::warn!("fand: tach clock {clk}: rate {want} refused ({e}); was: {}", before.trim()),
+        }
         let clk_hz = bpmp(&format!("clk/{clk}"))
+            .inspect(|s| log::info!("fand: tach clock {clk} now: {}", s.trim()))
             .and_then(|s| {
                 s.split_whitespace().find_map(|w| w.strip_prefix("rate=").and_then(|v| v.parse::<u64>().ok()))
             })
@@ -106,7 +117,7 @@ impl Tach {
             r.tach0, r.tach1, 1u32 << ((r.tach0 >> WIN_SHIFT) & 3)
         );
         if !(900_000..=1_100_000).contains(&clk_hz) {
-            log::warn!("fand: tach clock is {clk_hz} Hz, not about 1.01 MHz: RPM values are NOT reliable until it is set (not done in this read-only stage)");
+            log::warn!("fand: tach clock is {clk_hz} Hz, not about 1.01 MHz: RPM values are NOT reliable until it is set (the rate request above did not take)");
         }
         Some(t)
     }
