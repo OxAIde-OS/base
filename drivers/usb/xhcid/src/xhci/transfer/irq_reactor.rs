@@ -110,6 +110,10 @@ pub struct IrqReactor<const N: usize> {
     recent: [Option<EventRec>; RECENT_EVENTS],
     recent_next: usize,
     dump_seen: u64,
+    /// Doorbell watchdog (Cadence only, see `doorbell_watchdog`): when each endpoint was last re-rung, and the
+    /// time of the last scan.
+    wd_last: std::collections::HashMap<(u8, u8), std::time::Instant>,
+    wd_scan: std::time::Instant,
     // TODO: Since the IRQ reactor is the only part of this driver that gets event TRBs, perhaps
     // the event ring should be owned here?
 }
@@ -150,6 +154,8 @@ impl<const N: usize> IrqReactor<N> {
             recent: [None; RECENT_EVENTS],
             recent_next: 0,
             dump_seen: 0,
+            wd_last: std::collections::HashMap::new(),
+            wd_scan: std::time::Instant::now(),
         }
     }
     // TODO: Configure the amount of time wait when no more work can be done (for IRQ-less polling).
@@ -178,6 +184,7 @@ impl<const N: usize> IrqReactor<N> {
         'trb_loop: loop {
             self.pause();
             self.dump_if_requested(event_trb_index);
+            self.doorbell_watchdog(event_trb_index);
 
             // Pick up newly registered waiters even when no new event arrives,
             // so one whose completion was already buffered isn't left waiting.
@@ -259,6 +266,7 @@ impl<const N: usize> IrqReactor<N> {
             let event = event_queue.next_event().unwrap();
             let loop_t0 = crate::stats::now_ns();
             self.dump_if_requested(event_trb_index);
+            self.doorbell_watchdog(event_trb_index);
             if event.fd == timer_fd {
                 crate::stats::inc(&crate::stats::WAKE_TIMER);
                 let mut buf = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
@@ -811,6 +819,100 @@ impl<const N: usize> IrqReactor<N> {
         });
     }
 
+    /// Doorbell watchdog (Cadence controller only, see `set_doorbell_watchdog`): a bulk OUT or control TD, or a
+    /// command, that has been pending for more than 1 s gets its doorbell rung again (at most once a second per endpoint). A
+    /// doorbell on a Running endpoint with nothing new is a no-op per the xHCI spec; if the controller had lost or
+    /// ignored the first one, the TD is picked up now (seen on the AI-64: a second doorbell freed a stuck 4096 B bulk
+    /// OUT write 15 us later; command doorbells have been freed the same way). Each re-ring is counted and logged
+    /// (slot, doorbell, age, whether an event followed within 1 ms). Bulk IN, interrupt and isochronous endpoints
+    /// are left alone. A command the controller really has in progress and never finishes is not helped by this;
+    /// that is what the 5 s abort in `execute_command` is for.
+    fn doorbell_watchdog(&mut self, event_trb_index: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !DOORBELL_WATCHDOG.load(Relaxed) || self.wd_scan.elapsed() < std::time::Duration::from_millis(100) {
+            return;
+        }
+        self.wd_scan = std::time::Instant::now();
+        let now = crate::stats::now_ns();
+        let mut todo: Vec<(u8, u8, u64)> = Vec::new();
+        for state in self.states.iter() {
+            if !matches!(state.kind, StateKind::Transfer { .. } | StateKind::CommandCompletion { .. }) {
+                continue;
+            }
+            let db = state.timing.db.load(Relaxed);
+            let rung = state.timing.rung.load(Relaxed);
+            if rung == 0 || now.saturating_sub(rung) < 1_000_000_000 {
+                continue;
+            }
+            // The command ring is doorbell 0 (slot 0, value 0). A transfer waiter that carries stream bits or an
+            // unknown doorbell is left alone.
+            let is_cmd = matches!(state.kind, StateKind::CommandCompletion { .. });
+            if db >> 63 == 0 || (!is_cmd && (db & 0xFFFF_FFFF == 0 || db & 0xFFFF_FFFF > 31)) {
+                continue;
+            }
+            todo.push((((db >> 32) & 0xFF) as u8, (db & 0xFF) as u8, now - rung));
+        }
+        for (slot, dci, age_ns) in todo {
+            if self.wd_last.get(&(slot, dci)).map_or(false, |t| t.elapsed() < std::time::Duration::from_secs(1)) {
+                continue;
+            }
+            let is_cmd = slot == 0 && dci == 0;
+            // Endpoint type from the device context: 2 bulk OUT, 4 control (the command ring is 8). Bulk IN,
+            // interrupt and isochronous endpoints are left alone: a pending TD there is normal (NIC, hub, HID).
+            let ep_type = if is_cmd {
+                8
+            } else {
+                match self.hci.dev_ctx.contexts.get(slot as usize) {
+                    Some(ctx) => (ctx.endpoints[dci as usize - 1].b.read() >> 3) & 7,
+                    None => continue,
+                }
+            };
+            if !matches!(ep_type, 2 | 4 | 8) {
+                continue;
+            }
+            self.wd_last.insert((slot, dci), std::time::Instant::now());
+            let peek = || {
+                let ring = self.hci.primary_event_ring.lock().unwrap();
+                let t = &ring.ring.trbs[event_trb_index];
+                (t.completion_code() != TrbCompletionCode::Invalid as u8)
+                    .then(|| (t.event_slot(), t.endpoint_id(), t.trb_type()))
+            };
+            if peek().is_some() {
+                continue; // an event is waiting: the reactor handles it first
+            }
+            self.hci.dbs.lock().unwrap()[usize::from(slot)].write(if is_cmd { 0 } else { u32::from(dci) });
+            let t0 = std::time::Instant::now();
+            let mut followed = None;
+            while t0.elapsed() < std::time::Duration::from_millis(1) {
+                if let Some(e) = peek() {
+                    followed = Some((t0.elapsed(), e));
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            let n = WD_RERINGS.fetch_add(1, Relaxed) + 1;
+            let own = followed.map_or(false, |(_, (es, ee, ty))| {
+                if is_cmd { ty == TrbType::CommandCompletion as u8 } else { es == slot && ee == dci }
+            });
+            if own {
+                WD_FOLLOWED.fetch_add(1, Relaxed);
+            }
+            warn!(
+                "xhci watchdog: re-rang slot {slot} doorbell {dci} ({}) after {} ms pending; {} (re-rings so far {n}, followed by an event {})",
+                if is_cmd { "command ring".to_string() } else { format!("endpoint type {ep_type}") },
+                age_ns / 1_000_000,
+                match followed {
+                    Some((d, (es, ee, _))) => format!(
+                        "an event followed after {d:?}: slot {es} ep {ee} ({})",
+                        if own { "this endpoint/command" } else { "another endpoint" }
+                    ),
+                    None => "no event within 1 ms".to_string(),
+                },
+                WD_FOLLOWED.load(Relaxed)
+            );
+        }
+    }
+
     fn acknowledge(&mut self, trb: Trb) {
         //TODO: handle TRBs without an attached state
         if trb.trb_type() == TrbType::Transfer as u8 {
@@ -1036,6 +1138,15 @@ fn arm_timer(t: &mut std::fs::File, ms: i64) {
     }
 }
 
+/// Doorbell watchdog (see `IrqReactor::doorbell_watchdog`): enabled for the Cadence controller.
+static DOORBELL_WATCHDOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WD_RERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WD_FOLLOWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_doorbell_watchdog(on: bool) {
+    DOORBELL_WATCHDOG.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 struct FutureState {
     message: Arc<Mutex<Option<NextEventTrb>>>,
     is_isoch_or_vf: bool,
@@ -1057,6 +1168,11 @@ impl EventDoorbell {
             index,
             data,
         }
+    }
+
+    /// (1 << 63) | slot << 32 | doorbell value: what the watchdog needs to ring the same doorbell again.
+    pub fn packed(&self) -> u64 {
+        (1 << 63) | ((self.index as u64) << 32) | u64::from(self.data)
     }
 
     pub fn ring(self) {
@@ -1118,6 +1234,7 @@ impl Future for EventTrbFuture {
                             .timing
                             .rung
                             .store(crate::stats::now_ns(), std::sync::atomic::Ordering::Relaxed);
+                        state.timing.db.store(doorbell.packed(), std::sync::atomic::Ordering::Relaxed);
                         doorbell.ring();
                     }
                     crate::req_track::set_stage("future: doorbell rung, pending");
