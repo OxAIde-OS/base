@@ -1,0 +1,17 @@
+[package]
+name = "fand"
+description = "Tegra194 fan control: PWM duty from the BPMP thermal zones, never below the firmware's duty, full speed on error or over-temperature"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+dt-interface = { path = "../../dt-interface" }
+
+[lints]
+workspace = true

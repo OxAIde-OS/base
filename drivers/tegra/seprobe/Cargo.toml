@@ -1,0 +1,12 @@
+[package]
+name = "seprobe"
+description = "Read-only probe: Tegra security-engine / RNG devicetree nodes and the state of their BPMP clocks, resets and power gates"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+dt-interface = { path = "../../dt-interface" }
+
+[lints]
+workspace = true

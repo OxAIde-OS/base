@@ -1312,6 +1312,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e88a8acf291dafb59c2d96e8f59828f3838bb1a70398823ade51a84de6a6deed"
 
 [[package]]
+name = "fand"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "daemon",
+ "dt-interface",
+ "libredox 0.2.0",
+ "log",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3051,6 +3062,13 @@ dependencies = [
  "generic-array 0.14.7",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "seprobe"
+version = "0.1.0"
+dependencies = [
+ "dt-interface",
 ]
 
 [[package]]

@@ -1,0 +1,5 @@
+# Tegra194 PWM controller; fand drives it only if the devicetree's pwm-fan node points at it. Rootfs pass (hwd --spawn).
+[[drivers]]
+name = "NVIDIA Tegra fan"
+compatible = ["nvidia,tegra194-pwm"]
+command = ["fand"]
