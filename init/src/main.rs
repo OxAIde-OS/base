@@ -192,8 +192,14 @@ fn main() {
 
     libredox::call::setrens(0, 0).expect("init: failed to enter null namespace");
 
+    // Reap every orphan: procmgr reparents the children of an exited process to init, whatever their process group.
+    // (pid 0 would only match init's own process group, so orphans of user sessions stayed zombies.)
     loop {
         let mut status = 0;
-        libredox::call::waitpid(0, &mut status, 0).unwrap();
+        // usize::MAX = -1 = any child
+        if libredox::call::waitpid(usize::MAX, &mut status, 0).is_err() {
+            // ECHILD: nothing to wait for yet
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
     }
 }
