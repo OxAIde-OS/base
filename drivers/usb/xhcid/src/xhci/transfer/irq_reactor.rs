@@ -244,6 +244,22 @@ impl<const N: usize> IrqReactor<N> {
             .subscribe(timer_fd, 1, event::EventFlags::READ)
             .unwrap();
         arm_timer(&mut timer, 5);
+        // Quiet mode: a second one-shot timer, armed by every doorbell (EventDoorbell::ring), re-checks the event
+        // ring a few ms after the controller was told to work, so a lost interrupt costs ms, not the 100 ms of the
+        // slow fallback timer, and only while transfers happen.
+        let kick_fd = if QUIET_IDLE.load(std::sync::atomic::Ordering::Relaxed) {
+            let f = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
+                .expect("xhcid irq_reactor: cannot open the doorbell timer");
+            let fd = f.as_raw_fd() as usize;
+            event_queue.subscribe(fd, 2, event::EventFlags::READ).unwrap();
+            let _ = KICK.set(std::sync::Mutex::new(f));
+            Some(fd)
+        } else {
+            None
+        };
 
         let mut event_trb_index = {
             hci_clone
@@ -271,7 +287,13 @@ impl<const N: usize> IrqReactor<N> {
                 arm_timer(&mut timer, if busy { 5 } else { 100 });
             }
 
-            if event.fd != timer_fd {
+            if Some(event.fd) == kick_fd {
+                crate::stats::inc(&crate::stats::WAKE_TIMER);
+                if let Some(k) = KICK.get() {
+                    let mut buf = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
+                    let _ = k.lock().unwrap().read(&mut buf);
+                }
+            } else if event.fd != timer_fd {
                 crate::stats::inc(&crate::stats::WAKE_IRQ);
             }
 
@@ -1040,6 +1062,8 @@ impl<const N: usize> IrqReactor<N> {
 /// whose interrupts are known to work.
 static QUIET_IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static KICK: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();
+
 pub fn set_quiet_idle(on: bool) {
     QUIET_IDLE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1086,6 +1110,12 @@ impl EventDoorbell {
         trace!("Ring doorbell {} with data {}", self.index, self.data);
         self.dbs.lock().unwrap()[self.index].write(self.data);
         trace!("Doorbell was rung.");
+        // Quiet mode: have the reactor look at the event ring again shortly (see run_with_irq_file).
+        if let Some(k) = KICK.get() {
+            if let Ok(mut f) = k.lock() {
+                arm_timer(&mut f, 3);
+            }
+        }
     }
 }
 
