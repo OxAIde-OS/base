@@ -263,7 +263,11 @@ impl<const N: usize> IrqReactor<N> {
                 crate::stats::inc(&crate::stats::WAKE_TIMER);
                 let mut buf = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
                 let _ = timer.read(&mut buf);
-                let busy = !self.states.is_empty() || !self.early_events.is_empty();
+                // Quiet mode (Tegra194, interrupts known to work): pending waiters alone (a keyboard's
+                // interrupt endpoint waits for a key for ever) do not keep the 5 ms fallback running,
+                // only a buffered early event does.
+                let busy = !self.early_events.is_empty()
+                    || (!self.states.is_empty() && !QUIET_IDLE.load(std::sync::atomic::Ordering::Relaxed));
                 arm_timer(&mut timer, if busy { 5 } else { 100 });
             }
 
@@ -337,6 +341,11 @@ impl<const N: usize> IrqReactor<N> {
                 run.ints[0].erdp_high.write((ptr >> 32) as u32);
             }
 
+
+            if QUIET_IDLE.load(std::sync::atomic::Ordering::Relaxed) && !self.early_events.is_empty() {
+                // An event nobody claimed yet: look again soon (the timer may be on its 100 ms period).
+                arm_timer(&mut timer, 5);
+            }
 
             wakeups += 1;
             if pending {
@@ -1025,6 +1034,14 @@ impl<const N: usize> IrqReactor<N> {
             self.run_polling();
         }
     }
+}
+
+/// Idle-quiet mode of the reactor's fallback timer (see the timer branch). Set once at start-up by a platform
+/// whose interrupts are known to work.
+static QUIET_IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_quiet_idle(on: bool) {
+    QUIET_IDLE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn arm_timer(t: &mut std::fs::File, ms: i64) {

@@ -223,6 +223,8 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
         // spawned from here (usbscsid) get an EMPTY write allow-list, so every write is refused (EROFS). Only
         // nvmed keeps the p6 entry. Set while still single-threaded, before the spawner helper starts.
         unsafe { std::env::set_var("DISK_WRITE_ALLOW", "") };
+        // Interrupts work here: do not run the 5 ms fallback timer just because a keyboard waits for a key.
+        xhci::irq_reactor::set_quiet_idle(true);
         log::info!("xhcid: Tegra194 USB storage is read-only: DISK_WRITE_ALLOW forced empty for the USB class drivers");
         daemon.take().expect("daemon").ready();
         let fw = std::env::var("XUSB_FIRMWARE").unwrap_or_else(|_| xusbprobe::DEFAULT_FIRMWARE.to_string());
