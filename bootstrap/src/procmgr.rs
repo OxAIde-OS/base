@@ -2911,8 +2911,28 @@ impl<'a> ProcScheme<'a> {
         Ok(())
     }
     fn on_close(&mut self, id: usize) {
-        if self.handles.try_remove(id).is_none() {
+        let Some(handle) = self.handles.try_remove(id) else {
             log::error!("on_close for nonexistent handle, id={id}");
+            return;
+        };
+        if let Handle::Proc(pid) = handle
+            && pid != INIT_PID
+            && !self
+                .handles
+                .iter()
+                .any(|(_, h)| matches!(h, Handle::Proc(p) if *p == pid))
+            && let Some(proc_rc) = self.processes.get(&pid)
+        {
+            let proc = proc_rc.borrow();
+            if matches!(proc.status, ProcessStatus::PossiblyRunnable) && !proc.threads.is_empty() {
+                log::warn!(
+                    "PROCMGR on_close(Proc {pid:?}): last Proc handle closed while PossiblyRunnable; terminating {} thread(s)",
+                    proc.threads.len()
+                );
+                for thread in &proc.threads {
+                    let _ = thread.borrow().status_hndl.write(&usize::MAX.to_ne_bytes());
+                }
+            }
         }
     }
     fn pgrp_is_orphaned(&self, grp: ProcessId) -> Option<bool> {
