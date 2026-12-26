@@ -13,7 +13,8 @@ static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub fn init() {
-    if std::path::Path::new("/etc/udsd.trace").exists() {
+    // udsd starts from the initfs, before the root filesystem (/etc) exists: always on in this diagnostic branch
+    {
         // opened now: udsd drops its namespace (setrens 0) right after start
         let f = std::fs::OpenOptions::new().create(true).append(true).open("/scheme/shm/udsd-trace.log").ok();
         if f.is_none() {
