@@ -25,6 +25,41 @@ use sha2::{Digest, Sha256};
 // Rand crate recommends at least 256 bits of entropy to seed the RNG
 const SEED_BYTES: usize = 32;
 
+/// The seed the bootloader took from the firmware's RNG (`RNG_SEED_ADDR`/`RNG_SEED_SIZE`, like the
+/// redoxfs password): read from physical memory, then wiped. None if there is none.
+fn bootloader_seed() -> Option<Vec<u8>> {
+    use libredox::call::MmapArgs;
+
+    let addr = usize::from_str_radix(&std::env::var("RNG_SEED_ADDR").ok()?, 16).ok()?;
+    let size = usize::from_str_radix(&std::env::var("RNG_SEED_SIZE").ok()?, 16).ok()?;
+    if size == 0 || size > syscall::PAGE_SIZE {
+        return None;
+    }
+    let fd = libredox::Fd::open("memory:physical", libredox::flag::O_CLOEXEC, 0).ok()?;
+    let map = unsafe {
+        libredox::call::mmap(MmapArgs {
+            addr: core::ptr::null_mut(),
+            length: syscall::PAGE_SIZE,
+            prot: libredox::flag::PROT_READ | libredox::flag::PROT_WRITE,
+            flags: libredox::flag::MAP_SHARED,
+            fd: fd.raw(),
+            offset: addr as u64,
+        })
+        .ok()?
+        .cast::<u8>()
+    };
+    let seed = unsafe { std::slice::from_raw_parts(map, size) }.to_vec();
+    // Wipe the page: nobody else needs the seed.
+    unsafe { std::ptr::write_bytes(map, 0, size) };
+    let _ = unsafe { libredox::call::munmap(map.cast(), syscall::PAGE_SIZE) };
+    // An all-zero page means the bootloader had nothing to say.
+    if seed.iter().all(|b| *b == 0) {
+        return None;
+    }
+    println!("randd: mixed {} bytes of firmware entropy into the seed", seed.len());
+    Some(seed)
+}
+
 /// Create a true random seed for the RNG if hardware support is present.
 /// On Intel x64 from rdrand instruction.
 /// On AArch64 from RNDRRS system register.
@@ -74,6 +109,15 @@ fn create_rdrand_seed() -> [u8; SEED_BYTES] {
             have_seeded = !failure;
         }
     } // TODO integrate alternative entropy sources
+    // Firmware entropy (EFI_RNG_PROTOCOL, read by the bootloader before ExitBootServices): mixed
+    // in, so the result is at least as good as the better of the two sources.
+    if let Some(fw) = bootloader_seed() {
+        let mut digest = Sha256::new();
+        digest.input(&rng);
+        digest.input(&fw);
+        rng.copy_from_slice(digest.result().as_slice());
+        have_seeded = true;
+    }
     if !have_seeded {
         println!("randd: Seeding failed, no entropy source.  Random numbers on this platform are NOT SECURE");
     }
