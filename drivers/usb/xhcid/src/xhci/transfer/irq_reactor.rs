@@ -454,6 +454,12 @@ impl<const N: usize> IrqReactor<N> {
         }
 
         crate::stats::inc(&crate::stats::EVENTS);
+        crate::stats::event_kind(
+            event_trb.trb_type(),
+            event_trb.event_slot(),
+            event_trb.endpoint_id(),
+            event_trb.completion_code(),
+        );
         event_trb.reserved(false);
 
         self.update_erdp(&*event_ring);

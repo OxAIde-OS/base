@@ -152,7 +152,37 @@ pub fn data_out(r: syscall::Result<usize>) -> syscall::Result<usize> {
 }
 
 /// Log and reset (max values are per interval).
+/// Histogram of the events the controller posted since the last report, keyed by
+/// (TRB type, slot, endpoint id, completion code). Idle-interrupt diagnosis: shows what fires.
+static EVENT_KINDS: std::sync::Mutex<Vec<((u8, u8, u8, u8), u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn event_kind(trb_type: u8, slot: u8, endpoint: u8, code: u8) {
+    if let Ok(mut v) = EVENT_KINDS.lock() {
+        let key = (trb_type, slot, endpoint, code);
+        match v.iter_mut().find(|e| e.0 == key) {
+            Some(e) => e.1 += 1,
+            None => {
+                if v.len() < 64 {
+                    v.push((key, 1));
+                }
+            }
+        }
+    }
+}
+
+fn report_event_kinds() {
+    let mut v = EVENT_KINDS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    let top: Vec<String> = v
+        .iter()
+        .take(10)
+        .map(|((t, s, e, c), n)| format!("type {t} slot {s} ep {e} code {c}: {n}"))
+        .collect();
+    log::info!("events by kind (TRB type 32 transfer, 34 port status, 33 command, 37 host ctrl, 39 mfindex wrap; code 1 success 13 short packet): {}", top.join("; "));
+}
+
 pub fn report() {
+    report_event_kinds();
     let t = |c: &AtomicU64| c.swap(0, Relaxed);
     let avg = |s: u64, n: u64| if n == 0 { 0 } else { s / n / 1000 };
     let mut timing = String::new();
