@@ -197,9 +197,12 @@ fn main() {
     loop {
         let mut status = 0;
         // usize::MAX = -1 = any child
-        if libredox::call::waitpid(usize::MAX, &mut status, 0).is_err() {
-            // ECHILD: nothing to wait for yet
-            std::thread::sleep(std::time::Duration::from_millis(500));
+        match libredox::call::waitpid(usize::MAX, &mut status, 0) {
+            Ok(pid) => eprintln!("init: REAPDBG reaped pid {pid} status {status:#x}"),
+            Err(_) => {
+                // ECHILD: nothing to wait for yet
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
     }
 }

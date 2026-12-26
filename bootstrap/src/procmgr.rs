@@ -1821,13 +1821,31 @@ impl<'a> ProcScheme<'a> {
 
         match target {
             WaitpidTarget::AnyChild | WaitpidTarget::AnyGroupMember => {
-                let kv = (if matches!(target, WaitpidTarget::AnyChild) {
-                    proc.waitpid.first_key_value()
-                } else {
-                    let pgid = proc.pgid;
-                    proc.waitpid.iter().find(|(k, _)| k.pgid == Some(pgid))
-                })
-                .map(|(k, v)| (*k, *v));
+                // Skip (and discard) stop/continue records the caller did not ask for. Returning
+                // Pending for them without queueing the request would hang the waiter forever
+                // (init's waitpid(-1) then never reaped anything again).
+                let kv = loop {
+                    let found = (if matches!(target, WaitpidTarget::AnyChild) {
+                        proc.waitpid.first_key_value()
+                    } else {
+                        let pgid = proc.pgid;
+                        proc.waitpid.iter().find(|(k, _)| k.pgid == Some(pgid))
+                    })
+                    .map(|(k, v)| (*k, *v));
+                    let Some((wid, (w_pid, status))) = found else {
+                        break None;
+                    };
+                    let wanted = match status {
+                        WaitpidStatus::Terminated { .. } => true,
+                        WaitpidStatus::Stopped { .. } => flags.contains(WaitFlags::WUNTRACED),
+                        WaitpidStatus::Continued => flags.contains(WaitFlags::WCONTINUED),
+                    };
+                    if wanted {
+                        break found;
+                    }
+                    log::warn!("REAPDBG dropped unwanted stop/continue record for {w_pid:?}");
+                    proc.waitpid.remove(&wid);
+                };
                 if let Some((wid, (w_pid, status))) = kv {
                     let _ = proc.waitpid.remove(&wid);
                     drop(proc_guard);
@@ -2088,12 +2106,30 @@ impl<'a> ProcScheme<'a> {
                     {
                         proc.ppid = INIT_PID;
                     }
+                    let dbg_euid = proc.euid;
+                    let dbg_pstate = if proc.ppid == proc.pid { "self" } else { "?" };
                     let (ppid, pgid) = (proc.ppid, proc.pgid);
                     // Termination records of already-exited children live in this process's
                     // waitpid map; hand them to init so the zombies can be reaped.
                     let orphan_records = core::mem::take(&mut proc.waitpid);
                     drop(proc_guard);
 
+                    if dbg_euid >= 1000 {
+                        log::warn!(
+                            "EXITDBG pid={:?} ppid={:?} pgid={:?} {} dest={}",
+                            current_pid,
+                            ppid,
+                            pgid,
+                            dbg_pstate,
+                            if self.processes.get(&ppid).is_none() {
+                                "DROPPED"
+                            } else if ppid == INIT_PID {
+                                "init-map"
+                            } else {
+                                "parent-map"
+                            }
+                        );
+                    }
                     if let Some(parent_rc) = self.processes.get(&ppid) {
                         // When a process exits, the parent is sent SIGCHLD. The process has no threads
                         // at this point.
