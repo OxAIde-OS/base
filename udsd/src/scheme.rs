@@ -267,6 +267,14 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
         metadata: &[u64],
         ctx: &CallerCtx,
     ) -> Result<usize> {
+        crate::trace::op("call", id);
+        if crate::trace::ON.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(v) = metadata.first() {
+                // verb kinds separately (sendmsg/recvmsg/...)
+                let k: &'static str = match *v { 0 => "call0", 1 => "call1", 2 => "call2", 3 => "call3", 4 => "call4", 5 => "call5", 6 => "call6", 7 => "call7", _ => "callN" };
+                crate::trace::op(k, id);
+            }
+        }
         let Some(verb) =
             SocketCall::try_from_raw(*metadata.first().ok_or(Error::new(EINVAL))? as usize)
         else {
@@ -345,6 +353,7 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
     }
 
     fn dup(&mut self, id: usize, buf: &[u8], ctx: &CallerCtx) -> Result<OpenResult> {
+        crate::trace::op("dup", id);
         match buf {
             // Connect for socket pair
             b"listen" => S::handle_listen(self, id, ctx),
@@ -373,6 +382,7 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
         _flags: u32,
         ctx: &CallerCtx,
     ) -> Result<usize> {
+        crate::trace::op("write", id);
         S::write_inner(self, self.get_socket(id)?, buf, ctx)
     }
 
@@ -399,6 +409,7 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
         flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
+        crate::trace::op("read", id);
         self.get_socket(id)?.borrow_mut().read_inner(buf, flags)
     }
 
@@ -462,6 +473,7 @@ impl<'sock, S: Socket> SchemeSync for UdsScheme<'sock, S> {
     }
 
     fn fevent(&mut self, id: usize, flags: EventFlags, _ctx: &CallerCtx) -> Result<EventFlags> {
+        crate::trace::op("fevent", id);
         let socket_rc = self.get_socket(id)?;
         let socket = socket_rc.borrow();
         Ok(socket.events() & flags)

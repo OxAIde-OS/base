@@ -7,6 +7,7 @@ mod common;
 mod dgram;
 mod scheme;
 mod stream;
+mod trace;
 
 use self::dgram::UdsDgramScheme;
 use self::stream::UdsStreamScheme;
@@ -53,6 +54,7 @@ fn inner(daemon: daemon::Daemon) -> anyhow::Result<()> {
     register_sync_scheme(&uds_dgram_socket, "uds_dgram", &mut uds_dgram)
         .map_err(|e| anyhow::anyhow!("failed to register uds dgram scheme: {e}"))?;
 
+    trace::init();
     daemon.ready();
 
     // Create event listener for both files
@@ -79,6 +81,7 @@ fn inner(daemon: daemon::Daemon) -> anyhow::Result<()> {
         let event = event_queue
             .next_event()
             .map_err(|e| anyhow::anyhow!("error occured in event queue: {e}"))?;
+        trace::tick();
 
         match event.user_data {
             EventSource::UdsStreamSocket => {
