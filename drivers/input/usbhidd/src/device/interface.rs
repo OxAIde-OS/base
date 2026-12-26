@@ -116,9 +116,11 @@ pub(crate) fn configure(
     // Only set idle on actual HID devices (this driver also supports mapping some non-HID devices)
     if if_desc.class == 3 {
         //TODO: dynamically create good values, fix xhcid so it does not block on each request
-        // This sets all reports to a duration of 4ms
-        if let Err(err) = requests::set_idle(handle, 1, 0, u16::from(interface_num)) {
-            log::warn!("failed to set idle: {}", err);
+        // Idle duration 0 = report only when something changes (as Linux does). The old value 1 (= 4 ms) made a
+        // keyboard that supports SET_IDLE resend its unchanged report every 4 ms (~250 interrupts/s, found on
+        // the Jetson with the keyboard idle); the report decoding here works on state changes, not on repeats.
+        if let Err(err) = requests::set_idle(handle, 0, 0, u16::from(interface_num)) {
+            log::debug!("SET_IDLE not supported (STALL is normal for many keyboards): {}", err);
         }
     }
 
