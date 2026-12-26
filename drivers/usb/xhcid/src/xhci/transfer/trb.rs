@@ -156,6 +156,15 @@ impl Trb {
         self.control.write(control);
     }
 
+    /// Give a TRB written with the wrong (not yet owned) cycle bit to the controller: its other fields and the
+    /// rest of the TD must be visible first. Used for the first TRB of a TD, as Linux does, so a controller
+    /// that rescans a running ring never sees a half-written TD.
+    pub fn publish_cycle(&mut self, cycle: bool) {
+        crate::xhci::barrier::dma_wmb();
+        let c = self.control.read();
+        self.control.write((c & !1) | u32::from(cycle));
+    }
+
     pub fn reserved(&mut self, cycle: bool) {
         self.set(0, 0, ((TrbType::Reserved as u32) << 10) | u32::from(cycle));
     }

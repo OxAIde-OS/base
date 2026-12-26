@@ -158,8 +158,9 @@ impl<const N: usize> Xhci<N> {
             let ring = endpoint_state.ring().ok_or(Error::new(EIO))?;
 
             let first_index = ring.next_index();
-            let (cmd, cycle) = (&mut ring.trbs[first_index], ring.cycle);
-            cmd.setup(setup, tk, cycle);
+            let (cmd, first_cycle) = (&mut ring.trbs[first_index], ring.cycle);
+            // The first TRB is handed to the controller last (publish_cycle below).
+            cmd.setup(setup, tk, !first_cycle);
 
             if tk != TransferKind::NoData {
                 loop {
@@ -181,6 +182,7 @@ impl<const N: usize> Xhci<N> {
             let ch = false;
             let ent = false;
             cmd.status(interrupter, input, ioc, ch, ent, cycle);
+            ring.trbs[first_index].publish_cycle(first_cycle);
 
             {
                 let base = ring.trbs.physical() as u64;
@@ -400,13 +402,22 @@ impl<const N: usize> Xhci<N> {
         // them); the waiter must match the whole TD, not just the last TRB, or such a read hangs
         // forever (SP3 #16: axged bulk-in stalled, endpoint never completed).
         let mut first_index: Option<usize> = None;
+        let mut first_cycle = false;
         let future = loop {
             let last_index = ring.next_index();
+            let is_first = first_index.is_none();
             first_index.get_or_insert(last_index);
             let (trb, cycle) = (&mut ring.trbs[last_index], ring.cycle);
+            if is_first {
+                first_cycle = cycle;
+            }
 
-            match d(trb, cycle) {
+            // The first TRB of the TD is written with the not-yet-owned cycle bit and handed over last.
+            match d(trb, if is_first { !cycle } else { cycle }) {
                 ControlFlow::Break => {
+                    if let Some(fi) = first_index {
+                        ring.trbs[fi].publish_cycle(first_cycle);
+                    }
                     break self.next_transfer_event_trb(
                         RingId {
                             port: port_num,

@@ -126,11 +126,11 @@ impl<const N: usize> Xhci<N> {
                 .expect("no ring for the default control pipe");
 
             let first_index = ring.next_index();
-            let (cmd, cycle) = (&mut ring.trbs[first_index], ring.cycle);
+            let (cmd, first_cycle) = (&mut ring.trbs[first_index], ring.cycle);
             cmd.setup(
                 usb::Setup::get_descriptor(kind, value, index, len as u16),
                 TransferKind::In,
-                cycle,
+                !first_cycle,
             );
 
             let (cmd, cycle) = ring.next();
@@ -146,6 +146,7 @@ impl<const N: usize> Xhci<N> {
             let ch = false;
             let ent = false;
             cmd.status(interrupter, input, ioc, ch, ent, cycle);
+            ring.trbs[first_index].publish_cycle(first_cycle);
 
             self.next_transfer_event_trb(
                 RingId::default_control_pipe(port),
