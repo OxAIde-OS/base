@@ -37,6 +37,17 @@ pub struct NvmeCmd {
     pub cdw15: u32,
 }
 
+/// Orders the loads that follow a read of a DMA flag (the CQE phase bit) after that read.
+#[inline(always)]
+fn dma_read_barrier() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dmb oshld", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+}
+
 /// A completion queue entry.
 #[derive(Clone, Copy, Debug)]
 #[repr(C, packed)]
@@ -72,9 +83,33 @@ impl NvmeCompQueue {
 
     /// Get a new completion queue entry, or return None if no entry is available yet.
     pub(crate) fn complete(&mut self) -> Option<NvmeComp> {
-        let entry = unsafe { ptr::read_volatile(self.data[usize::from(self.head)].get()) };
+        let slot = self.data[usize::from(self.head)].get() as *const u8;
 
-        if ((entry.status & 1) == 1) == self.phase {
+        // CQE dword 3 holds the command id (bits 15:0) and the status with the phase bit (31:16).
+        // Load it ONCE, check the phase bit in that same value, then order the loads of the other
+        // dwords after it. The old code loaded sq_head and cid (separate halfword loads, in
+        // program order BEFORE the status halfword) and only then tested the phase: an entry the
+        // device completed between those loads gave the new phase bit with the previous lap's
+        // cid and sq_head, so the completion matched no waiter and the command never finished.
+        let dw3 = unsafe { ptr::read_volatile(slot.add(12) as *const u32) };
+        let status = (dw3 >> 16) as u16;
+
+        if ((status & 1) == 1) == self.phase {
+            dma_read_barrier();
+            let (dw0, dw2) = unsafe {
+                (
+                    ptr::read_volatile(slot as *const u32),
+                    ptr::read_volatile(slot.add(8) as *const u32),
+                )
+            };
+            let entry = NvmeComp {
+                command_specific: dw0,
+                _rsvd: 0,
+                sq_head: dw2 as u16,
+                sq_id: (dw2 >> 16) as u16,
+                cid: dw3 as u16,
+                status,
+            };
             self.head = (self.head + 1) % (self.data.len() as u16);
             if self.head == 0 {
                 self.phase = !self.phase;
