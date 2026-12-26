@@ -1,0 +1,13 @@
+[package]
+name = "xusbprobe"
+description = "Tegra194 XUSB bring-up probe: stage 1 (power gates, padctl reset) and stage 2 (USB2 pads, USB3 lane), each step read-back verified"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+common = { path = "../../common" }
+dt-interface = { path = "../../dt-interface" }
+
+[lints]
+workspace = true
