@@ -194,6 +194,8 @@ fn main() {
 
     // Reap every orphan: procmgr reparents the children of an exited process to init, whatever their process group.
     // (pid 0 would only match init's own process group, so orphans of user sessions stayed zombies.)
+    static PAD: [u8; 12288] = [0x5a; 12288];
+    std::hint::black_box(&PAD);
     loop {
         let mut status = 0;
         // usize::MAX = -1 = any child
