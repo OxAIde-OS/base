@@ -2897,6 +2897,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtcprobe"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "dt-interface",
+ "libredox 0.2.0",
+]
+
+[[package]]
 name = "rtl8139d"
 version = "0.1.0"
 dependencies = [

@@ -71,6 +71,7 @@ members = [
     "drivers/tegra/bpmpd",
     "drivers/tegra/fand",
     "drivers/tegra/seprobe",
+    "drivers/tegra/rtcprobe",
     "drivers/net/eqosd",
     "drivers/net/ixgbed",
     "drivers/net/axged",

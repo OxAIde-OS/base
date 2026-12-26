@@ -1,0 +1,14 @@
+[package]
+name = "rtcprobe"
+description = "Read-only probe: the Tegra194 SoC RTC (rtc@c2a0000): raw registers and the time they hold"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+dt-interface = { path = "../../dt-interface" }
+common = { path = "../../common" }
+libredox.workspace = true
+
+[lints]
+workspace = true
