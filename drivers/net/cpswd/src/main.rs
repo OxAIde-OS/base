@@ -332,6 +332,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             Scheme,
         }
     }
+    // The tick pipe must be NON-blocking: events are edge-style and can be stale (their byte was already drained by an
+    // earlier read, and one read takes up to 64 bytes), and a blocking read here then parks the main thread until the
+    // next tick byte, up to the 100 ms safety tick, while interrupt events wait behind it (OxAIde-OS/base#24).
+    let _ = syscall::fcntl(tick_rx.as_raw_fd() as usize, syscall::F_SETFL, syscall::O_NONBLOCK);
     let event_queue = EventQueue::<Source>::new().expect("cpswd: failed to create event queue");
     if let Some(i) = &irq {
         event_queue
@@ -380,7 +384,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             }
         }
         if let Source::Tick = event.user_data {
-            let _ = tick_rx.read(&mut drain);
+            // drain until the pipe is empty (EAGAIN): a stale event finds nothing and does not block
+            while matches!(tick_rx.read(&mut drain), Ok(n) if n > 0) {}
             hist.tick(!fast.load(std::sync::atomic::Ordering::Relaxed));
             let c = scheme.adapter_mut();
             if let Some(i) = irq.as_mut() {
