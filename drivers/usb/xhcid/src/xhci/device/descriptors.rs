@@ -101,11 +101,26 @@ impl<const N: usize> Xhci<N> {
         index: u16,
         desc: &mut Dma<T>,
     ) -> Result<()> {
+        self.get_desc_raw_len(port, slot, kind, value, index, desc, size_of::<T>())
+            .await
+    }
+
+    /// Like `get_desc_raw`, but requests `len` bytes (at most the size of the buffer).
+    async fn get_desc_raw_len<T>(
+        &self,
+        port: PortId,
+        slot: u8,
+        kind: usb::DescriptorKind,
+        value: u8,
+        index: u16,
+        desc: &mut Dma<T>,
+        len: usize,
+    ) -> Result<()> {
+        assert!(len <= size_of::<T>());
         if self.interrupt_is_pending(0) {
             debug!("EHB is already set!");
             self.force_clear_interrupt(0);
         }
-        let len = size_of::<T>();
         log::debug!(
             "get_desc_raw port {} slot {} kind {:?} value {} index {} len {}",
             port,
@@ -191,16 +206,25 @@ impl<const N: usize> Xhci<N> {
         slot: u8,
         config: u8,
     ) -> Result<(usb::ConfigDescriptor, [u8; 4087])> {
+        // Header first (exactly 9 bytes), then exactly wTotalLength bytes: no short packets, as the Linux core
+        // does. A device or controller that answers a 4096-byte request with a short packet returned an empty
+        // header on the Jetson's XUSB (total_length 0), which used to underflow below.
+        let mut hdr = unsafe { self.alloc_dma_zeroed::<usb::ConfigDescriptor>()? };
+        self.get_desc_raw(port, slot, usb::DescriptorKind::Configuration, config, 0, &mut hdr)
+            .await?;
+        let total = { hdr.total_length } as usize;
+        let hdr_len = size_of::<usb::ConfigDescriptor>();
+        log::info!("port {port} slot {slot} config {config}: header read, wTotalLength {total}");
+        if total < hdr_len {
+            log::error!("port {port} slot {slot} config {config}: bogus wTotalLength {total} (header {:02X?})", unsafe {
+                core::slice::from_raw_parts(&*hdr as *const _ as *const u8, hdr_len)
+            });
+            return Err(Error::new(EIO));
+        }
+        let total = total.min(hdr_len + 4087);
         let mut desc = unsafe { self.alloc_dma_zeroed::<(usb::ConfigDescriptor, [u8; 4087])>()? };
-        self.get_desc_raw(
-            port,
-            slot,
-            usb::DescriptorKind::Configuration,
-            config,
-            0,
-            &mut desc,
-        )
-        .await?;
+        self.get_desc_raw_len(port, slot, usb::DescriptorKind::Configuration, config, 0, &mut desc, total)
+            .await?;
         Ok(*desc)
     }
 
@@ -386,8 +410,13 @@ impl<const N: usize> Xhci<N> {
                 desc
             );
 
-            let extra_length = desc.total_length as usize - size_of_val(&desc);
-            let data = &data[..extra_length];
+            let extra_length = (desc.total_length as usize)
+                .checked_sub(size_of_val(&desc))
+                .ok_or_else(|| {
+                    log::error!("port {port_id} config {index}: wTotalLength {} shorter than the header", { desc.total_length });
+                    Error::new(EIO)
+                })?;
+            let data = &data[..extra_length.min(data.len())];
 
             let mut i = 0;
             let mut descriptors = Vec::new();
