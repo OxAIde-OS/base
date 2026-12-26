@@ -134,6 +134,11 @@ impl<T: Disk + ?Sized> Disk for Box<T> {
 /// partitions are allowed. A write to the whole disk, or to an MBR partition or any other GPT
 /// partition, fails with EROFS. It is checked in every write path (`write`, `write_dma`, ring
 /// and non-ring), so a client of the scheme cannot get around it.
+/// Read the fence from the environment now (and log it), instead of at the first write.
+pub fn log_write_fence() {
+    let _ = write_allowed(None);
+}
+
 pub(crate) fn write_allowed(partition: Option<&partitionlib::Partition>) -> bool {
     use std::sync::OnceLock;
     static ALLOW: OnceLock<Option<Vec<String>>> = OnceLock::new();

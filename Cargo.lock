@@ -3931,6 +3931,7 @@ dependencies = [
  "smallvec",
  "thiserror",
  "toml",
+ "xusbprobe",
 ]
 
 [[package]]
@@ -3939,6 +3940,7 @@ version = "0.1.0"
 dependencies = [
  "common",
  "dt-interface",
+ "log",
 ]
 
 [[package]]

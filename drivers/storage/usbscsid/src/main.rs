@@ -37,6 +37,17 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         scheme, port, protocol
     );
 
+    // Write fence of this disk (driver-block reads DISK_WRITE_ALLOW once). Printed here as well, because this
+    // daemon has no logger: xhcid sets it empty on the Jetson, which must read "lists 0 partition(s)".
+    match env::var("DISK_WRITE_ALLOW") {
+        Ok(list) => println!(
+            "usbscsid: write fence: DISK_WRITE_ALLOW lists {} partition(s)",
+            list.split(',').filter(|g| !g.trim().is_empty()).count()
+        ),
+        Err(_) => println!("usbscsid: write fence: DISK_WRITE_ALLOW unset (all writes allowed)"),
+    }
+    driver_block::log_write_fence();
+
     let disk_scheme_name = format!("disk.usb-{scheme}+{port}-scsi");
 
     // TODO: Use eventfds.

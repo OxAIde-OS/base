@@ -212,6 +212,41 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     let name = format!("platform-{phys:x}_xhci");
     common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
 
+    // NVIDIA Tegra194 XUSB: power, pads, clocks, FPCI and the falcon firmware first (the xHCI registers do not
+    // respond before that). The firmware is not part of the image: it is copied onto the running root. So that
+    // boot does not wait for it, readiness is reported at once and the firmware is waited for (up to 30 min,
+    // logged every minute); a firmware or bring-up failure ends the daemon with an error line.
+    let mut daemon = Some(daemon);
+    #[cfg(target_arch = "aarch64")]
+    if device.compatible.iter().any(|c| c == "nvidia,tegra194-xusb") {
+        // The Jetson's USB storage is read-only for now, whatever the kernel env says: the USB class drivers
+        // spawned from here (usbscsid) get an EMPTY write allow-list, so every write is refused (EROFS). Only
+        // nvmed keeps the p6 entry. Set while still single-threaded, before the spawner helper starts.
+        unsafe { std::env::set_var("DISK_WRITE_ALLOW", "") };
+        log::info!("xhcid: Tegra194 USB storage is read-only: DISK_WRITE_ALLOW forced empty for the USB class drivers");
+        daemon.take().expect("daemon").ready();
+        let fw = std::env::var("XUSB_FIRMWARE").unwrap_or_else(|_| xusbprobe::DEFAULT_FIRMWARE.to_string());
+        let start = std::time::Instant::now();
+        let mut last = 0u64;
+        while !std::path::Path::new(&fw).exists() {
+            let waited = start.elapsed().as_secs();
+            if waited >= 1800 {
+                log::error!("xhcid: Tegra194 XUSB firmware {fw} never appeared; giving up (USB stays off)");
+                std::process::exit(1);
+            }
+            if waited / 60 != last || waited == 0 {
+                last = waited / 60;
+                log::warn!("xhcid: Tegra194 XUSB firmware {fw} missing; waiting for it to be copied onto the root ({waited} s)");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        // let a copy in progress finish
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Err(err) = xusbprobe::bring_up(&fw) {
+            log::error!("xhcid: Tegra194 XUSB bring-up failed: {err}");
+            std::process::exit(1);
+        }
+    }
     let address = unsafe { device.map_reg(0) }.expect("xhcid: map registers") as usize;
     let is_fsl_dwc3 = device
         .compatible
@@ -235,10 +270,18 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     log::info!("XHCI {} at {:#x}", device.path, phys);
 
     let cap = unsafe { &mut *(address as *mut xhci::CapabilityRegs) };
-    if cap.csz() {
-        run::<{ xhci::CONTEXT_64 }>(daemon, name, address, irq_file, interrupt_method, None)
-    } else {
-        run::<{ xhci::CONTEXT_32 }>(daemon, name, address, irq_file, interrupt_method, None)
+    let csz = cap.csz();
+    // `daemon` is None when readiness was already reported (Tegra194 above).
+    let go = move |d: daemon::Daemon| -> ! {
+        if csz {
+            run::<{ xhci::CONTEXT_64 }>(d, name, address, irq_file, interrupt_method, None)
+        } else {
+            run::<{ xhci::CONTEXT_32 }>(d, name, address, irq_file, interrupt_method, None)
+        }
+    };
+    match daemon {
+        Some(d) => go(d),
+        None => daemon::Daemon::new_unsupervised(go),
     }
 }
 

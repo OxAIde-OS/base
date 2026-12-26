@@ -5,7 +5,16 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[lib]
+name = "xusbprobe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xusbprobe"
+path = "src/main.rs"
+
 [dependencies]
+log.workspace = true
 common = { path = "../../common" }
 dt-interface = { path = "../../dt-interface" }
 

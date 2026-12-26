@@ -5,3 +5,5 @@ description = "Devicetree driver spawner (root filesystem hwd.d)"
 cmd = "/scheme/initfs/bin/hwd"
 args = ["--spawn"]
 type = "oneshot"
+# Write fence of the storage drivers (usbscsid etc. started by xhcid): the bootloader sets DISK_WRITE_ALLOW.
+inherit_envs = ["DISK_WRITE_ALLOW"]
