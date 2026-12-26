@@ -16,6 +16,17 @@
 //!
 //! | `pmic-rtc`   | PMIC RTC regs 0x02..0x0D, unlatched, decoded (MRQ_I2C, bus 5, addr 0x68, read only) | - (never) |
 //!
+//! Read-only inspection nodes (no setter is reachable through them):
+//!
+//! | path                    | read                                                        |
+//! |-------------------------|-------------------------------------------------------------|
+//! | `clkinfo/<id>`          | `name=<n> flags=<hex> parent=<id> parents=<ids>` (GET_ALL_INFO) |
+//! | `clkround/<id>/<Hz>`    | `rate=<Hz>`: the rate the BPMP would pick (ROUND_RATE; does not change the clock) |
+//! | `clkfmax/<id>`          | `rate=<Hz>` (GET_FMAX_AT_VMIN)                              |
+//! | `clkmax`                | `max_id=<n>` (GET_MAX_CLK_ID)                               |
+//! | `ndiv/<cluster>`        | `ref_clk_hz= pdiv= mdiv= ndiv_min= ndiv_max=` and the derived min/max kHz (MRQ_CPU_NDIV_LIMITS) |
+//! | `abi/<mrq>`             | `status=<n>` (MRQ_QUERY_ABI; 0 = supported)                  |
+//!
 //! A write returns an error if the BPMP rejects the request.
 
 use dt_interface::{DtDevice, Tree};
@@ -40,6 +51,13 @@ enum Kind {
     Thermal,
     /// Read-only PMIC RTC registers over MRQ_I2C (unlatched).
     PmicRtc,
+    ClkInfo,
+    /// ROUND_RATE with the requested rate.
+    ClkRound(i64),
+    ClkFmax,
+    ClkMax,
+    Ndiv,
+    Abi,
 }
 
 enum Handle {
@@ -133,6 +151,33 @@ impl BpmpScheme {
             }
             Kind::PmicRtc => Ok(render_pmic_rtc(b)),
             Kind::Reset | Kind::Uphy => Ok(String::new()),
+            Kind::ClkInfo => {
+                let i = b.clk_get_all_info(id).map_err(map_err)?;
+                let ps: Vec<String> = i.parents.iter().map(|p| p.to_string()).collect();
+                Ok(format!("name={} flags={:#x} parent={} parents={}\n", i.name, i.flags, i.parent, ps.join(",")))
+            }
+            Kind::ClkRound(rate) => {
+                let r = b.clk_round_rate(id, rate).map_err(map_err)?;
+                Ok(format!("rate={r}\n"))
+            }
+            Kind::ClkFmax => {
+                let r = b.clk_get_fmax_at_vmin(id).map_err(map_err)?;
+                Ok(format!("rate={r}\n"))
+            }
+            Kind::ClkMax => Ok(format!("max_id={}\n", b.clk_get_max_id().map_err(map_err)?)),
+            Kind::Ndiv => {
+                let l = b.cpu_ndiv_limits(id).map_err(map_err)?;
+                // freq = ref_clk * ndiv / (mdiv * pdiv)
+                let khz = |n: u16| {
+                    let d = l.mdiv as u64 * l.pdiv as u64;
+                    if d == 0 { 0 } else { l.ref_clk_hz as u64 * n as u64 / d / 1000 }
+                };
+                Ok(format!(
+                    "ref_clk_hz={} pdiv={} mdiv={} ndiv_min={} ndiv_max={} min_khz={} max_khz={}\n",
+                    l.ref_clk_hz, l.pdiv, l.mdiv, l.ndiv_min, l.ndiv_max, khz(l.ndiv_min), khz(l.ndiv_max)
+                ))
+            }
+            Kind::Abi => Ok(format!("status={}\n", b.query_abi(id).map_err(map_err)?)),
         }
     }
 
@@ -149,6 +194,7 @@ impl BpmpScheme {
             Kind::Uphy => "uphy",
             Kind::Thermal => "thermal",
             Kind::PmicRtc => return Err(Error::new(EACCES)), // read only
+            _ => "ro",
         });
         let r = match (kind, verb) {
             (Kind::Clk, "enable") => b.clk_enable(id),
@@ -169,6 +215,7 @@ impl BpmpScheme {
             (Kind::Uphy, "on") => b.uphy_pcie_controller_state(id as u8, true),
             (Kind::Uphy, "off") => b.uphy_pcie_controller_state(id as u8, false),
             (Kind::Thermal, _) => return Err(Error::new(EACCES)), // read only
+            // The inspection nodes are read-only.
             _ => return Err(Error::new(EINVAL)),
         };
         r.map_err(map_err)
@@ -209,6 +256,25 @@ impl SchemeSync for BpmpScheme {
                     },
                     id,
                 )
+            }
+            (Some("clkmax"), None) => (Kind::ClkMax, 0),
+            (Some(k @ ("clkinfo" | "clkfmax" | "ndiv" | "abi")), Some(id)) => {
+                let id = parse_id(id).ok_or(Error::new(ENOENT))?;
+                (
+                    match k {
+                        "clkinfo" => Kind::ClkInfo,
+                        "clkfmax" => Kind::ClkFmax,
+                        "ndiv" => Kind::Ndiv,
+                        _ => Kind::Abi,
+                    },
+                    id,
+                )
+            }
+            (Some("clkround"), Some(rest)) => {
+                let mut it = rest.splitn(2, '/');
+                let id = it.next().and_then(parse_id).ok_or(Error::new(ENOENT))?;
+                let rate: i64 = it.next().and_then(|r| r.parse().ok()).ok_or(Error::new(ENOENT))?;
+                (Kind::ClkRound(rate), id)
             }
             _ => return Err(Error::new(ENOENT)),
         };

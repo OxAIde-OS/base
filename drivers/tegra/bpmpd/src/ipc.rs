@@ -95,8 +95,26 @@ pub const MRQ_I2C: u32 = 21;
 pub const MRQ_RESET: u32 = 20;
 pub const MRQ_CLK: u32 = 22;
 pub const MRQ_THERMAL: u32 = 27;
+/// Numbers from the mainline bpmp-abi.h (verified 2026-12-26): MRQ_QUERY_ABI 23, MRQ_CPU_NDIV_LIMITS 67.
+pub const MRQ_QUERY_ABI: u32 = 23;
+pub const MRQ_CPU_NDIV_LIMITS: u32 = 67;
 pub const MRQ_PG: u32 = 66;
 pub const MRQ_UPHY: u32 = 69;
+
+pub struct ClkInfo {
+    pub flags: u32,
+    pub parent: u32,
+    pub parents: Vec<u32>,
+    pub name: String,
+}
+
+pub struct NdivLimits {
+    pub ref_clk_hz: u32,
+    pub pdiv: u16,
+    pub mdiv: u16,
+    pub ndiv_max: u16,
+    pub ndiv_min: u16,
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -248,6 +266,49 @@ impl Bpmp {
     }
     pub fn clk_disable(&mut self, id: u32) -> Result<(), Error> {
         self.clk(8, id, &[], 0).map(|_| ())
+    }
+
+    // ---- read-only extras (mainline bpmp-abi.h: CMD_CLK_GET_ALL_INFO 14, GET_MAX_CLK_ID 15,
+    // GET_FMAX_AT_VMIN 16). Getters only.
+
+    pub fn clk_get_all_info(&mut self, id: u32) -> Result<ClkInfo, Error> {
+        // flags u32, parent u32, parents[16] u32, num_parents u8, name[40]
+        let r = self.clk(14, id, &[], 4 + 4 + 64 + 1 + 40)?;
+        let flags = u32::from_le_bytes(r[0..4].try_into().unwrap());
+        let parent = u32::from_le_bytes(r[4..8].try_into().unwrap());
+        let num = r[72] as usize;
+        let parents = (0..num.min(16))
+            .map(|i| u32::from_le_bytes(r[8 + i * 4..12 + i * 4].try_into().unwrap()))
+            .collect();
+        let nm = &r[73..113];
+        let end = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
+        Ok(ClkInfo { flags, parent, parents, name: String::from_utf8_lossy(&nm[..end]).into_owned() })
+    }
+    pub fn clk_get_max_id(&mut self) -> Result<u32, Error> {
+        let r = self.clk(15, 0, &[], 4)?;
+        Ok(u32::from_le_bytes(r[..4].try_into().unwrap()))
+    }
+    pub fn clk_get_fmax_at_vmin(&mut self, id: u32) -> Result<i64, Error> {
+        let r = self.clk(16, id, &[], 8)?;
+        Ok(i64::from_le_bytes(r[..8].try_into().unwrap()))
+    }
+
+    /// MRQ_QUERY_ABI {mrq}: reply {status}; 0 = the firmware implements `mrq`.
+    pub fn query_abi(&mut self, mrq: u32) -> Result<i32, Error> {
+        let r = self.call(MRQ_QUERY_ABI, &mrq.to_le_bytes(), 4)?;
+        Ok(i32::from_le_bytes(r[..4].try_into().unwrap()))
+    }
+
+    /// MRQ_CPU_NDIV_LIMITS {cluster_id}: reply {ref_clk_hz u32, pdiv u16, mdiv u16, ndiv_max u16, ndiv_min u16}.
+    pub fn cpu_ndiv_limits(&mut self, cluster: u32) -> Result<NdivLimits, Error> {
+        let r = self.call(MRQ_CPU_NDIV_LIMITS, &cluster.to_le_bytes(), 12)?;
+        Ok(NdivLimits {
+            ref_clk_hz: u32::from_le_bytes(r[0..4].try_into().unwrap()),
+            pdiv: u16::from_le_bytes(r[4..6].try_into().unwrap()),
+            mdiv: u16::from_le_bytes(r[6..8].try_into().unwrap()),
+            ndiv_max: u16::from_le_bytes(r[8..10].try_into().unwrap()),
+            ndiv_min: u16::from_le_bytes(r[10..12].try_into().unwrap()),
+        })
     }
 
     // ---- MRQ_RESET: {cmd, reset_id}
