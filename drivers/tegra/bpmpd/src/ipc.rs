@@ -91,6 +91,7 @@ const HSP_DIMENSIONING: usize = 0x380;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 pub const MRQ_PING: u32 = 0;
+pub const MRQ_I2C: u32 = 21;
 pub const MRQ_RESET: u32 = 20;
 pub const MRQ_CLK: u32 = 22;
 pub const MRQ_THERMAL: u32 = 27;
@@ -334,3 +335,49 @@ pub fn doorbell_block_offset(dimensioning: u32) -> usize {
 }
 pub const HSP_DIMENSIONING_OFFSET: usize = HSP_DIMENSIONING;
 pub const DOORBELL_STRIDE: usize = DB_STRIDE;
+
+// ---- MRQ_I2C: READ-ONLY access to the PMIC's RTC block (nothing else, by construction).
+//
+// Layout from NVIDIA's bpmp-abi.h (GPL-2.0 OR MIT, used under MIT): request {cmd u32 = 1, bus_id u32, data_size u32,
+// data_buf: packed messages {addr u16, flags u16, len u16, data[len] for writes only}}; the reply is {data_size u32,
+// the bytes the read messages returned}. SERIALI2C_RD = 1. RTC block of the MAX77620 family: separate I2C slave 0x68
+// (see FreeBSD sys/arm64/nvidia/tegra210/max77620_rtc.c, BSD-2-Clause, Copyright 2020 Michal Meloun).
+//
+// This is the only I2C code in the daemon. The only transaction it can build is "write one register index byte, then
+// read N bytes" to ONE allow-listed address on the PMIC bus, with the index and the whole read inside the allow-listed
+// register range. There is no data write path.
+pub const PMIC_I2C_BUS: u32 = 5;
+pub const PMIC_RTC_ADDR: u16 = 0x68;
+/// RTC registers that may be read: CONTROLM .. DATE. Not 0x00/0x01 (interrupt status, may clear on read), not alarms.
+pub const PMIC_RTC_REG_FIRST: u8 = 0x02;
+pub const PMIC_RTC_REG_LAST: u8 = 0x0D;
+const SERIALI2C_RD: u16 = 0x0001;
+
+impl Bpmp {
+    /// Read `len` bytes of the PMIC RTC block starting at register `reg` (register index write + read, one request).
+    pub fn pmic_rtc_read(&mut self, reg: u8, len: usize) -> Result<Vec<u8>, Error> {
+        if len == 0 || reg < PMIC_RTC_REG_FIRST || usize::from(reg) + len - 1 > usize::from(PMIC_RTC_REG_LAST) {
+            return Err(Error::TooBig);
+        }
+        let mut msgs: Vec<u8> = Vec::new();
+        // message 1: write the register index (1 byte)
+        msgs.extend_from_slice(&PMIC_RTC_ADDR.to_le_bytes());
+        msgs.extend_from_slice(&0u16.to_le_bytes());
+        msgs.extend_from_slice(&1u16.to_le_bytes());
+        msgs.push(reg);
+        // message 2: read `len` bytes
+        msgs.extend_from_slice(&PMIC_RTC_ADDR.to_le_bytes());
+        msgs.extend_from_slice(&SERIALI2C_RD.to_le_bytes());
+        msgs.extend_from_slice(&(len as u16).to_le_bytes());
+        let mut req = 1u32.to_le_bytes().to_vec(); // CMD_I2C_XFER
+        req.extend_from_slice(&PMIC_I2C_BUS.to_le_bytes());
+        req.extend_from_slice(&(msgs.len() as u32).to_le_bytes());
+        req.extend_from_slice(&msgs);
+        let r = self.call(MRQ_I2C, &req, 4 + len)?;
+        let n = u32::from_le_bytes(r[..4].try_into().unwrap()) as usize;
+        if n != len {
+            return Err(Error::Bpmp(-1000 - n as i32));
+        }
+        Ok(r[4..4 + len].to_vec())
+    }
+}

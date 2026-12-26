@@ -74,6 +74,18 @@ fn main() {
     if sec_shadow == 0 && sec == 0 {
         println!("rtcprobe: the counter is 0: the RTC was never set (or lost its state), time unknown");
     }
+
+    // The battery-backed PMIC RTC: read-only through bpmpd (MRQ_I2C, registers read as they stand, NOT latched).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    match fs::read_to_string("/scheme/bpmp/pmic-rtc") {
+        Ok(t) => {
+            for l in t.lines() {
+                println!("rtcprobe: pmic-rtc: {l}");
+            }
+        }
+        Err(e) => println!("rtcprobe: pmic-rtc: cannot read /scheme/bpmp/pmic-rtc: {e} (see the bpmpd log for the BPMP error)"),
+    }
+    println!("rtcprobe: system clock now {} (UTC; Redox time, not set from any RTC)", utc(now));
 }
 
 /// seconds since 1970 as `YYYY-MM-DD hh:mm:ss`.

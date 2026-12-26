@@ -14,6 +14,8 @@
 //! | `thermal/zones` | `zones=<N> valid=<ids>`                         | -                                              |
 //! | `thermal/<z>` | `temp_mc=<millicelsius> thermtrip_mc=<m>` | - (MRQ_THERMAL, read only)                  |
 //!
+//! | `pmic-rtc`   | PMIC RTC regs 0x02..0x0D, unlatched, decoded (MRQ_I2C, bus 5, addr 0x68, read only) | - (never) |
+//!
 //! A write returns an error if the BPMP rejects the request.
 
 use dt_interface::{DtDevice, Tree};
@@ -36,6 +38,8 @@ enum Kind {
     Pg,
     Uphy,
     Thermal,
+    /// Read-only PMIC RTC registers over MRQ_I2C (unlatched).
+    PmicRtc,
 }
 
 enum Handle {
@@ -55,6 +59,31 @@ fn map_err(e: ipc::Error) -> Error {
         ipc::Error::Timeout => Error::new(ETIMEDOUT),
         ipc::Error::TooBig | ipc::Error::Bpmp(_) => Error::new(EINVAL),
         ipc::Error::NoDoorbell(_) => Error::new(EIO),
+    }
+}
+
+/// The PMIC RTC registers 0x02..0x0D as they stand: NOT latched (no read-buffer update strobe is written), so the time
+/// bytes may be stale. Decoded as BCD/24h per the control register, year base 2000.
+fn render_pmic_rtc(b: &mut Bpmp) -> String {
+    let n = usize::from(ipc::PMIC_RTC_REG_LAST - ipc::PMIC_RTC_REG_FIRST) + 1;
+    match b.pmic_rtc_read(ipc::PMIC_RTC_REG_FIRST, n) {
+        Err(e) => format!("error: {e}\n"),
+        Ok(r) => {
+            let hex: Vec<String> = r.iter().map(|v| format!("{v:02x}")).collect();
+            let mut out = format!("addr={:#x} regs {:02x}..{:02x} (unlatched): {}\n", ipc::PMIC_RTC_ADDR, ipc::PMIC_RTC_REG_FIRST, ipc::PMIC_RTC_REG_LAST, hex.join(" "));
+            // r[1] = CONTROL (0x03): bit0 BCD, bit1 24h. Time registers 0x07.. = r[5..12]
+            let bcd = r[1] & 1 != 0;
+            let dec = |v: u8, mask: u8| -> u32 {
+                let v = v & mask;
+                if bcd { u32::from(v >> 4) * 10 + u32::from(v & 0xf) } else { u32::from(v) }
+            };
+            out.push_str(&format!(
+                "time={:04}-{:02}-{:02} {:02}:{:02}:{:02} (unlatched, may be stale; control {:#04x}: bcd={} 24h={})\n",
+                2000 + dec(r[10], 0x7f), dec(r[9], 0x1f), dec(r[11], 0x3f), dec(r[7], 0x3f), dec(r[6], 0x7f), dec(r[5], 0x7f),
+                r[1], bcd as u8, (r[1] >> 1) & 1
+            ));
+            out
+        }
     }
 }
 
@@ -102,6 +131,7 @@ impl BpmpScheme {
                 let trip = b.thermal_get_thermtrip(id).map(|v| v.to_string()).unwrap_or_else(|_| "-".into());
                 Ok(format!("temp_mc={t} thermtrip_mc={trip}\n"))
             }
+            Kind::PmicRtc => Ok(render_pmic_rtc(b)),
             Kind::Reset | Kind::Uphy => Ok(String::new()),
         }
     }
@@ -118,6 +148,7 @@ impl BpmpScheme {
             Kind::Pg => "pg",
             Kind::Uphy => "uphy",
             Kind::Thermal => "thermal",
+            Kind::PmicRtc => return Err(Error::new(EACCES)), // read only
         });
         let r = match (kind, verb) {
             (Kind::Clk, "enable") => b.clk_enable(id),
@@ -164,6 +195,7 @@ impl SchemeSync for BpmpScheme {
         let mut parts = path.splitn(2, '/');
         let (kind, id) = match (parts.next(), parts.next()) {
             (Some("ping"), None) => (Kind::Ping, 0),
+            (Some("pmic-rtc"), None) => (Kind::PmicRtc, 0),
             (Some("thermal"), Some("zones")) => (Kind::Thermal, u32::MAX),
             (Some(k @ ("clk" | "reset" | "pg" | "uphy" | "thermal")), Some(id)) => {
                 let id = parse_id(id).ok_or(Error::new(ENOENT))?;
