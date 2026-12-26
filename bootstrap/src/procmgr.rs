@@ -2078,6 +2078,16 @@ impl<'a> ProcScheme<'a> {
                         self.sessions.remove(&proc.sid);
                     }
 
+                    // A child can be created (fork from another thread) while its parent is
+                    // already past its reparenting step; its ppid then names a process that is
+                    // gone or already Exited and would never wait. Adopt it to init.
+                    if proc.ppid != proc.pid
+                        && !self.processes.get(&proc.ppid).is_some_and(|p| {
+                            !matches!(p.borrow().status, ProcessStatus::Exited { .. })
+                        })
+                    {
+                        proc.ppid = INIT_PID;
+                    }
                     let (ppid, pgid) = (proc.ppid, proc.pgid);
                     // Termination records of already-exited children live in this process's
                     // waitpid map; hand them to init so the zombies can be reaped.
