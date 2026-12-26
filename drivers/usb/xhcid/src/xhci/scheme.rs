@@ -68,6 +68,7 @@ pub enum Handle {
     ConfigureEndpoints(PortId),                  // port
     AttachDevice(PortId),                        // port
     DetachDevice(PortId),                        // port
+    Workers(Vec<u8>),                            // read-only worker table snapshot
     SchemeRoot,
 }
 
@@ -132,6 +133,7 @@ impl Handle {
             Handle::DetachDevice(port_num) => {
                 format!("port{}/detach", port_num)
             }
+            Handle::Workers(_) => String::from("workers"),
             Handle::SchemeRoot => String::from(""),
         }
     }
@@ -159,6 +161,7 @@ impl Handle {
             &Handle::ConfigureEndpoints(_) => HandleType::Character,
             &Handle::AttachDevice(_) => HandleType::Character,
             &Handle::DetachDevice(_) => HandleType::Character,
+            &Handle::Workers(_) => HandleType::File,
             &Handle::Endpoint(_, _, ref st) => match st {
                 EndpointHandleTy::Data => HandleType::Character,
                 EndpointHandleTy::Ctl => HandleType::Character,
@@ -191,6 +194,7 @@ impl Handle {
             &Handle::ConfigureEndpoints(_) => None,
             &Handle::AttachDevice(_) => None,
             &Handle::DetachDevice(_) => None,
+            &Handle::Workers(ref buf) => Some(buf.len()),
             &Handle::Endpoint(_, _, ref st) => match st {
                 EndpointHandleTy::Data => None,
                 EndpointHandleTy::Ctl => None,
@@ -229,6 +233,34 @@ impl<const N: usize> Xhci<N> {
     /// - Handle::TopLevel - The file was opened.
     /// - EISDIR           - This is a directory endpoint, but neither O_DIRECTORY nor O_STAT were passed.
     ///
+    fn open_handle_workers(&self, flags: usize) -> Result<Handle> {
+        if flags & O_DIRECTORY != 0 && flags & O_STAT == 0 {
+            return Err(Error::new(ENOTDIR));
+        }
+        Ok(Handle::Workers(crate::workers::format_snapshot().into_bytes()))
+    }
+    fn note_worker_endpoint(&self, port_num: PortId, endp_num: EndpNum, is_ctl: bool) {
+        if let Some(ps) = self.port_states.get(&port_num) {
+            let slot = ps.slot;
+            let (dci, is_in, is_intr) = if let Some(ed) = ps.get_endp_desc(endp_num) {
+                (ed.xhci_dci(), ed.address & 0x80 != 0, ed.is_interrupt())
+            } else {
+                (endp_num.get(), false, false)
+            };
+            let client = if let Some(ref dd) = ps.dev_desc {
+                let if_class = dd
+                    .config_descs
+                    .first()
+                    .and_then(|c| c.interface_descs.first())
+                    .map(|i| i.class)
+                    .unwrap_or(dd.class);
+                crate::workers::classify_client(dd.vendor, if_class)
+            } else {
+                crate::workers::CLIENT_UNKNOWN
+            };
+            crate::workers::set_endpoint(slot, endp_num.get(), dci, is_in, is_intr, is_ctl, client);
+        }
+    }
     fn open_handle_top_level(&self, flags: usize) -> Result<Handle> {
         if flags & O_DIRECTORY != 0 || flags & O_STAT != 0 {
             let mut contents = Vec::new();
@@ -242,6 +274,7 @@ impl<const N: usize> Xhci<N> {
             {
                 write!(contents, "port{}\n", index).unwrap();
             }
+            contents.extend_from_slice(b"workers\n");
 
             Ok(Handle::TopLevel(contents))
         } else {
@@ -429,6 +462,7 @@ impl<const N: usize> Xhci<N> {
 
 impl<const N: usize> SchemeSync for &Xhci<N> {
     fn scheme_root(&mut self) -> Result<usize> {
+        let _w = crate::workers::WorkerGuard::enter(crate::workers::KIND_OTHER, 0, 0, 0);
         let _t = crate::req_track::Track::start("scheme_root".into());
         let fd = self.next_handle.fetch_add(1, atomic::Ordering::Relaxed);
         self.handles.insert(fd, Handle::SchemeRoot);
@@ -442,6 +476,12 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
+        let _w = crate::workers::WorkerGuard::enter(
+            crate::workers::KIND_OPENAT,
+            dirfd,
+            path_str.len(),
+            ctx.pid,
+        );
         let _t = crate::req_track::Track::start(format!("openat dirfd {} {:?}", dirfd, path_str));
         let full_path = match *self.handles.get(&dirfd).ok_or(Error::new(EBADF))? {
             Handle::SchemeRoot => path_str.trim_start_matches('/').to_string(),
@@ -471,6 +511,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         //find the correct routine to open a handle
         let handle = match scheme_parameters {
             SchemeParameters::TopLevel => self.open_handle_top_level(flags)?,
+            SchemeParameters::Workers => self.open_handle_workers(flags)?,
             SchemeParameters::Port(port_number) => self.open_handle_port(port_number, flags)?,
             SchemeParameters::PortDesc(port_number) => {
                 self.open_handle_port_descriptors(port_number, flags)?
@@ -510,7 +551,8 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         })
     }
 
-    fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
+    fn fstat(&mut self, id: usize, stat: &mut Stat, ctx: &CallerCtx) -> Result<()> {
+        let _w = crate::workers::WorkerGuard::enter(crate::workers::KIND_FSTAT, id, 0, ctx.pid);
         let _t = crate::req_track::Track::start(format!("fstat fd {}", id));
         let guard = self.handles.get(&id).ok_or(Error::new(EBADF))?;
 
@@ -536,7 +578,13 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         Ok(())
     }
 
-    fn fpath(&mut self, fd: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+    fn fpath(&mut self, fd: usize, buf: &mut [u8], ctx: &CallerCtx) -> Result<usize> {
+        let _w = crate::workers::WorkerGuard::enter(
+            crate::workers::KIND_FPATH,
+            fd,
+            buf.len(),
+            ctx.pid,
+        );
         FpathWriter::with(buf, "xhci", |w| {
             let handle = self.handles.get(&fd).ok_or(Error::new(EBADF))?;
             write!(w, "{}", handle.to_path()).unwrap();
@@ -550,9 +598,15 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         buf: &mut [u8],
         offset: u64,
         _fcntl_flags: u32,
-        _ctx: &CallerCtx,
+        ctx: &CallerCtx,
     ) -> Result<usize> {
         let offset = offset as usize;
+        let _w = crate::workers::WorkerGuard::enter(
+            crate::workers::KIND_READ,
+            fd,
+            buf.len(),
+            ctx.pid,
+        );
         let _t = crate::req_track::Track::start(format!("read fd {} len {}", fd, buf.len()));
         let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
         _t.stage("got handle");
@@ -579,6 +633,9 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         if let Some((port_num, endp)) = sync_read {
             drop(guard);
             _t.stage("sync read (handles guard released)");
+            if let Some(endp_num) = endp {
+                self.note_worker_endpoint(port_num, endp_num, true);
+            }
             return match endp {
                 Some(endp_num) => self.on_read_endp_ctl(port_num, endp_num, buf),
                 None => self.read_port_state(port_num, buf, offset),
@@ -592,11 +649,13 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         };
         if let Some((port_num, endp_num)) = xfer_ep {
             drop(guard);
+            self.note_worker_endpoint(port_num, endp_num, false);
             _t.stage(crate::req_track::EXPECTED_WAIT);
             return crate::stats::data_in(block_on(self.on_xfer_read(port_num, endp_num, buf)));
         }
         if let Some((port_num, endp_num)) = data_ep {
             drop(guard);
+            self.note_worker_endpoint(port_num, endp_num, false);
             // Waiting for device data (HID reports, hub status, NIC RX) is
             // expected to block indefinitely; don't report it.
             _t.stage(crate::req_track::EXPECTED_WAIT);
@@ -623,6 +682,14 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                 buf[..bytes_to_read].copy_from_slice(&src_buf[..bytes_to_read]);
 
                 Ok(bytes_to_read)
+            }
+            Handle::Workers(ref src_buf) => {
+                if offset >= src_buf.len() {
+                    return Ok(0);
+                }
+                let n = cmp::min(src_buf.len() - offset, buf.len());
+                buf[..n].copy_from_slice(&src_buf[offset..offset + n]);
+                Ok(n)
             }
             Handle::ConfigureEndpoints(_) => Err(Error::new(EBADF)),
             Handle::AttachDevice(_) => Err(Error::new(EBADF)),
@@ -651,8 +718,14 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         buf: &[u8],
         _offset: u64,
         _fcntl_flags: u32,
-        _ctx: &CallerCtx,
+        ctx: &CallerCtx,
     ) -> Result<usize> {
+        let _w = crate::workers::WorkerGuard::enter(
+            crate::workers::KIND_WRITE,
+            fd,
+            buf.len(),
+            ctx.pid,
+        );
         let _t = crate::req_track::Track::start(format!("write fd {} len {}", fd, buf.len()));
         let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
         _t.stage("got handle");
@@ -698,14 +771,19 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
                     Ok(buf.len())
                 }
                 Op::Ctl(port_num, endp_num) => {
+                    self.note_worker_endpoint(port_num, endp_num, true);
                     block_on(self.on_write_endp_ctl(port_num, endp_num, buf))
                 }
                 Op::Xfer(port_num, endp_num) => {
+                    self.note_worker_endpoint(port_num, endp_num, false);
                     crate::stats::data_out(block_on(self.on_xfer_write(port_num, endp_num, buf)))
                 }
-                Op::Data(port_num, endp_num) => crate::stats::data_out(block_on(
-                    self.on_write_endp_data(port_num, endp_num, buf),
-                )),
+                Op::Data(port_num, endp_num) => {
+                    self.note_worker_endpoint(port_num, endp_num, false);
+                    crate::stats::data_out(block_on(
+                        self.on_write_endp_data(port_num, endp_num, buf),
+                    ))
+                }
             };
         }
         trace!(
@@ -751,6 +829,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
     }
 
     fn on_close(&mut self, fd: usize) {
+        let _w = crate::workers::WorkerGuard::enter(crate::workers::KIND_CLOSE, fd, 0, 0);
         let _t = crate::req_track::Track::start(format!("close fd {}", fd));
         self.handles.remove(&fd);
     }

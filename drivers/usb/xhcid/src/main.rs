@@ -48,6 +48,7 @@ mod chmap;
 mod req_track;
 mod spawner;
 mod stats;
+mod workers;
 mod intel_quirks;
 mod usb;
 mod xhci;
@@ -148,6 +149,7 @@ fn run<const N: usize>(
         req_track::set_dump(Box::new(move |slot| hci.dump_slot_ep0(slot)));
     }
     req_track::start_monitor();
+    workers::start_watchdog();
     log::info!("controller initialized, starting event reactor and device enumerator");
 
     xhci::start_irq_reactor(&hci, irq_file);
@@ -180,9 +182,13 @@ fn run<const N: usize>(
         let hci = Arc::clone(&hci);
         std::thread::Builder::new()
             .name(format!("xhcid-req-{i}"))
-            .spawn(move || serve_requests(socket, &*hci))
+            .spawn(move || {
+                workers::set_worker_id(i);
+                serve_requests(socket, &*hci)
+            })
             .expect("xhcid: failed to spawn request worker");
     }
+    workers::set_worker_id(0);
     serve_requests(socket, &*hci)
 }
 

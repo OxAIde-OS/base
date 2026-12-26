@@ -336,6 +336,7 @@ impl<const N: usize> Xhci<N> {
 
             match d(trb, cycle) {
                 ControlFlow::Break => {
+                    crate::workers::record_ring_enq(slot, endp_num.get(), trb as *const _ as u64);
                     break self.next_transfer_event_trb(
                         RingId {
                             port: port_num,

@@ -47,6 +47,9 @@ static REGEX_PORT_ROOT: LazyLock<Regex> = LazyLock::new(|| {
 static REGEX_TOP_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^$").expect("Failed to create the regex for the top-level scheme")
 });
+static REGEX_WORKERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^workers$").expect("Failed to create the regex for the workers scheme")
+});
 
 /// Parameters to a handle that were extracted from a scheme.
 ///
@@ -56,6 +59,8 @@ static REGEX_TOP_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
 pub(super) enum SchemeParameters {
     /// The scheme references the top-level XHCI driver endpoint
     TopLevel,
+    /// /workers (read-only per-worker state snapshot)
+    Workers,
     /// /port<n>
     Port(PortId), // port number
     /// /port<n>/descriptors
@@ -191,6 +196,8 @@ impl SchemeParameters {
         } else if REGEX_PORT_ROOT.is_match(scheme) {
             let port_num = get_port_id_from_regex(&REGEX_PORT_ROOT, scheme, 0)?;
             Ok(Self::Port(port_num))
+        } else if REGEX_WORKERS.is_match(scheme) {
+            Ok(Self::Workers)
         } else if REGEX_TOP_LEVEL.is_match(scheme) {
             Ok(Self::TopLevel)
         } else {
