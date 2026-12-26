@@ -1,0 +1,55 @@
+//! Opt-in request trace (OxAIde-OS/base#43): enabled when /etc/udsd.trace exists at start.
+//! Every 2 s one line per scheme with the loop iterations and the requests per (op, socket id).
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+pub static ON: AtomicBool = AtomicBool::new(false);
+pub static LOOPS: AtomicU64 = AtomicU64::new(0);
+static OPS: Mutex<BTreeMap<(&'static str, usize), u64>> = Mutex::new(BTreeMap::new());
+static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn init() {
+    if std::path::Path::new("/etc/udsd.trace").exists() {
+        ON.store(true, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn op(name: &'static str, id: usize) {
+    if ON.load(Ordering::Relaxed) {
+        *OPS.lock().unwrap().entry((name, id)).or_insert(0) += 1;
+    }
+}
+
+pub fn tick() {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    LOOPS.fetch_add(1, Ordering::Relaxed);
+    let mut last = LAST.lock().unwrap();
+    let now = Instant::now();
+    match *last {
+        None => *last = Some(now),
+        Some(t) if now.duration_since(t) >= Duration::from_secs(2) => {
+            *last = Some(now);
+            let mut ops = OPS.lock().unwrap();
+            let mut line = format!("udsd-trace loops {} ops", LOOPS.swap(0, Ordering::Relaxed));
+            for ((n, id), c) in ops.iter() {
+                line.push_str(&format!(" {n}:{id}={c}"));
+            }
+            ops.clear();
+            line.push('\n');
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/scheme/shm/udsd-trace.log")
+            {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        _ => {}
+    }
+}
