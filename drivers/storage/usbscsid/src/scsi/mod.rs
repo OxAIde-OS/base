@@ -34,6 +34,9 @@ pub enum ScsiError {
 
     #[error("overflow")]
     Overflow(&'static str),
+
+    #[error("the device returned an unusable reply to {0} (all zeros or too short)")]
+    BadReply(&'static str),
 }
 
 impl Scsi {
@@ -51,7 +54,23 @@ impl Scsi {
         };
 
         // Get the max length that the device supports, of the Standard Inquiry Data.
-        let max_inquiry_len = this.get_inquiry_alloc_len(protocol)?;
+        // A device that has just been enumerated can answer with an all-zero
+        // reply (seen on a flash stick); retry a few times instead of going
+        // on to panic on the garbage later.
+        let mut attempt = 0;
+        let max_inquiry_len = loop {
+            let len = this.get_inquiry_alloc_len(protocol)?;
+            let data = this.res_standard_inquiry_data();
+            if len > 4 || data.version() != 0 {
+                break len;
+            }
+            attempt += 1;
+            if attempt >= 5 {
+                return Err(ScsiError::BadReply("INQUIRY"));
+            }
+            eprintln!("usbscsid: all-zero INQUIRY reply, retrying ({}/5)", attempt);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
         // Get the Standard Inquiry Data.
         this.get_standard_inquiry_data(protocol, max_inquiry_len)?;
 
@@ -60,18 +79,38 @@ impl Scsi {
 
         this.wait_ready(protocol)?;
 
-        let (block_size, block_count) = {
-            let (_, blkdescs, mode_page_iter) = this.get_mode_sense10(protocol)?;
-
-            for page in mode_page_iter {
-                println!("PAGE: {:?}", page);
+        // MODE SENSE only adds the block descriptor and mode pages (write
+        // protect, cache); READ CAPACITY gives the same size. So a bad MODE
+        // SENSE reply (all zeros or too short, seen right after enumeration)
+        // is retried 3 times and then ignored, not fatal.
+        let mut blkdesc = None;
+        for attempt in 1..=3 {
+            match this.get_mode_sense10(protocol) {
+                Ok((_, blkdescs, mode_page_iter)) => {
+                    for page in mode_page_iter {
+                        println!("PAGE: {:?}", page);
+                    }
+                    // TODO: Can there be multiple disks at all?
+                    if let Some(only_blkdesc) = blkdescs.get(0) {
+                        println!("Found block desc: {:?}", only_blkdesc);
+                        blkdesc = Some((only_blkdesc.block_size(), only_blkdesc.block_count()));
+                    }
+                    break;
+                }
+                Err(ScsiError::BadReply(what)) => {
+                    eprintln!("usbscsid: unusable {what} reply ({attempt}/3)");
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    } else {
+                        eprintln!("usbscsid: giving up on MODE SENSE, using READ CAPACITY only");
+                    }
+                }
+                Err(e) => return Err(e),
             }
-
-            // TODO: Can there be multiple disks at all?
-            if let Some(only_blkdesc) = blkdescs.get(0) {
-                println!("Found block desc: {:?}", only_blkdesc);
-                (only_blkdesc.block_size(), only_blkdesc.block_count())
-            } else {
+        }
+        let (block_size, block_count) = match blkdesc {
+            Some(v) => v,
+            None => {
                 println!("read_capacity10");
                 let r = this.read_capacity(protocol)?;
                 println!("read_capacity10 result: {:?}", r);
@@ -260,6 +299,10 @@ impl Scsi {
         }
 
         let optimal_alloc_len = self.res_mode_param_header10().mode_data_len() + 2; // the length of the mode data field itself
+        if (optimal_alloc_len as usize) < size_of::<cmds::ModeParamHeader10>() {
+            // An all-zero (or otherwise too short) reply: not a valid header.
+            return Err(ScsiError::BadReply("MODE SENSE(10)"));
+        }
 
         let mode_sense10 = self.cmd_mode_sense10();
         *mode_sense10 = cmds::ModeSense10::get_block_desc(optimal_alloc_len, 0);
