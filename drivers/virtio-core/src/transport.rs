@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, Waker};
 
+use common::barrier::dma_rmb;
 use common::dma::Dma;
 use event::RawEventQueue;
 use pcid_interface::irq_helpers::InterruptVector;
@@ -345,6 +346,8 @@ impl Queue {
             if consumed == device_head {
                 break;
             }
+            // virtio: read the used idx, then (virt_rmb) the used element it publishes.
+            dma_rmb();
 
             let element = self.used.get_element_at(consumed as usize);
             let table_index = element.table_index.get();

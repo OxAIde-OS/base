@@ -1,3 +1,4 @@
+use common::barrier::dma_rmb;
 use common::dma::Dma;
 use common::io::{Io, Mmio};
 use common::timeout::Timeout;
@@ -324,9 +325,11 @@ impl Rirb {
         }
         let read_pos: u16 = (self.rirb_rp + 1) % self.rirb_count as u16;
 
+        // RIRBWP is a register: order it before the read of the RIRB entry in DMA memory.
+        dma_rmb();
         let res: u64;
         unsafe {
-            res = *self.rirb_base.offset(read_pos as isize);
+            res = core::ptr::read_volatile(self.rirb_base.offset(read_pos as isize));
         }
         self.rirb_rp = read_pos;
         log::trace!("Rirb: {:08X}", res);

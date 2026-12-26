@@ -12,6 +12,8 @@ use libredox::flag::{self, O_CLOEXEC, O_RDONLY, O_RDWR, O_WRONLY};
 use libredox::Fd;
 use syscall::{ProcSchemeVerb, PAGE_SIZE};
 
+/// Memory barriers for device-written descriptor rings
+pub mod barrier;
 /// The Direct Memory Access (DMA) API for drivers
 pub mod dma;
 /// MMIO utilities

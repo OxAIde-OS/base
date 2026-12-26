@@ -1,6 +1,7 @@
 use std::convert::TryInto;
 use std::{cmp, ptr, slice, thread, time};
 
+use common::barrier::dma_rmb;
 use common::dma::Dma;
 use driver_network::NetworkAdapter;
 use syscall::error::Result;
@@ -127,10 +128,13 @@ impl NetworkAdapter for Intel8254x {
     }
 
     fn available_for_read(&mut self) -> usize {
-        let desc = unsafe { &*(self.receive_ring.as_ptr().add(self.receive_index) as *const Rd) };
+        let desc = unsafe { self.receive_ring.as_ptr().add(self.receive_index) as *const Rd };
 
-        if desc.status & RD_DD == RD_DD {
-            return desc.length as usize;
+        // Read the done flag first; only then (after dma_rmb) the other fields.
+        let status = unsafe { ptr::read_volatile(ptr::addr_of!((*desc).status)) };
+        if status & RD_DD == RD_DD {
+            dma_rmb();
+            return unsafe { ptr::read_volatile(ptr::addr_of!((*desc).length)) } as usize;
         }
 
         0
@@ -139,10 +143,14 @@ impl NetworkAdapter for Intel8254x {
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
         let desc = unsafe { &mut *(self.receive_ring.as_ptr().add(self.receive_index) as *mut Rd) };
 
-        if desc.status & RD_DD == RD_DD {
+        let status = unsafe { ptr::read_volatile(ptr::addr_of!(desc.status)) };
+        if status & RD_DD == RD_DD {
+            // The length and the packet bytes must not be read before the done flag.
+            dma_rmb();
+            let length = unsafe { ptr::read_volatile(ptr::addr_of!(desc.length)) };
             desc.status = 0;
 
-            let data = &self.receive_buffer[self.receive_index][..desc.length as usize];
+            let data = &self.receive_buffer[self.receive_index][..length as usize];
 
             let i = cmp::min(buf.len(), data.len());
             buf[..i].copy_from_slice(&data[..i]);

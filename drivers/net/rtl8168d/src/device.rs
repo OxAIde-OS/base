@@ -1,5 +1,6 @@
 use std::convert::TryInto;
 
+use common::barrier::dma_rmb;
 use common::dma::Dma;
 use common::io::{Io, Mmio, ReadOnly};
 use common::timeout::Timeout;
@@ -94,8 +95,11 @@ impl NetworkAdapter for Rtl8168 {
         }
 
         let rd = &mut self.receive_ring[self.receive_i];
-        if !rd.ctrl.readf(OWN) {
-            let rd_len = rd.ctrl.read() & 0x3FFF;
+        // Read ctrl once (OWN, length and EOR share the word); barrier before the buffer bytes.
+        let ctrl = rd.ctrl.read();
+        if ctrl & OWN == 0 {
+            dma_rmb();
+            let rd_len = ctrl & 0x3FFF;
 
             let data = &self.receive_buffer[self.receive_i];
 
@@ -105,7 +109,7 @@ impl NetworkAdapter for Rtl8168 {
                 i += 1;
             }
 
-            let eor = rd.ctrl.read() & EOR;
+            let eor = ctrl & EOR;
             rd.ctrl.write(OWN | eor | data.len() as u32);
 
             self.receive_i += 1;
@@ -212,8 +216,9 @@ impl Rtl8168 {
         }
 
         let rd = &self.receive_ring[receive_i];
-        if !rd.ctrl.readf(OWN) {
-            (rd.ctrl.read() & 0x3FFF) as usize
+        let ctrl = rd.ctrl.read();
+        if ctrl & OWN == 0 {
+            (ctrl & 0x3FFF) as usize
         } else {
             0
         }

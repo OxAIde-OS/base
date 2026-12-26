@@ -2,6 +2,7 @@ use std::convert::TryInto;
 use std::time::{Duration, Instant};
 use std::{cmp, ptr, slice, thread};
 
+use common::barrier::dma_rmb;
 use common::dma::Dma;
 use driver_network::NetworkAdapter;
 use syscall::error::Result;
@@ -40,15 +41,18 @@ impl NetworkAdapter for Intel8259x {
             &mut *(self.receive_ring.as_ptr().add(self.receive_index) as *mut ixgbe_adv_rx_desc)
         };
 
-        let status = unsafe { desc.wb.upper.status_error };
+        // Flag first (volatile), barrier, then the length in the other dword of the write-back.
+        let status = unsafe { ptr::read_volatile(ptr::addr_of!(desc.wb.upper.status_error)) };
 
         if (status & IXGBE_RXDADV_STAT_DD) != 0 {
+            dma_rmb();
             if (status & IXGBE_RXDADV_STAT_EOP) == 0 {
                 panic!("increase buffer size or decrease MTU")
             }
+            let length = unsafe { ptr::read_volatile(ptr::addr_of!(desc.wb.upper.length)) };
 
             let data = unsafe {
-                &self.receive_buffer[self.receive_index][..desc.wb.upper.length as usize]
+                &self.receive_buffer[self.receive_index][..length as usize]
             };
 
             let i = cmp::min(buf.len(), data.len());
@@ -161,14 +165,17 @@ impl Intel8259x {
             &*(self.receive_ring.as_ptr().add(self.receive_index) as *const ixgbe_adv_rx_desc)
         };
 
-        let status = unsafe { desc.wb.upper.status_error };
+        // Flag first (volatile), barrier, then the length in the other dword of the write-back.
+        let status = unsafe { ptr::read_volatile(ptr::addr_of!(desc.wb.upper.status_error)) };
 
         if (status & IXGBE_RXDADV_STAT_DD) != 0 {
+            dma_rmb();
             if (status & IXGBE_RXDADV_STAT_EOP) == 0 {
                 panic!("increase buffer size or decrease MTU")
             }
+            let length = unsafe { ptr::read_volatile(ptr::addr_of!(desc.wb.upper.length)) };
 
-            return unsafe { desc.wb.upper.length as usize };
+            return length as usize;
         }
 
         0

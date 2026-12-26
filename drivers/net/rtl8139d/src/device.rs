@@ -1,5 +1,6 @@
 use std::convert::TryInto;
 
+use common::barrier::dma_rmb;
 use common::dma::Dma;
 use common::io::{Io, Mmio, ReadOnly};
 use common::timeout::Timeout;
@@ -136,6 +137,8 @@ impl NetworkAdapter for Rtl8139 {
 
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
         if !self.regs.cr.readf(CR_BUFE) {
+            // The buffer-empty flag is a register; order it before the DMA buffer reads.
+            dma_rmb();
             let rxsts = u16::from(self.rx(0)) | u16::from(self.rx(1)) << 8;
 
             let size_with_crc = (self.rx(2) as usize) | (self.rx(3) as usize) << 8;
@@ -238,6 +241,8 @@ impl Rtl8139 {
 
     pub fn next_read(&self) -> usize {
         if !self.regs.cr.readf(CR_BUFE) {
+            // The buffer-empty flag is a register; order it before the DMA buffer reads.
+            dma_rmb();
             let rxsts = u16::from(self.rx(0)) | u16::from(self.rx(1)) << 8;
 
             let size_with_crc = (self.rx(2) as usize) | (self.rx(3) as usize) << 8;
