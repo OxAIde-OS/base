@@ -93,6 +93,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 pub const MRQ_PING: u32 = 0;
 pub const MRQ_RESET: u32 = 20;
 pub const MRQ_CLK: u32 = 22;
+pub const MRQ_THERMAL: u32 = 27;
 pub const MRQ_PG: u32 = 66;
 pub const MRQ_UPHY: u32 = 69;
 
@@ -271,6 +272,32 @@ impl Bpmp {
     pub fn uphy_pcie_controller_state(&mut self, controller: u8, enable: bool) -> Result<(), Error> {
         let req = [0, 0, 4, 0, controller, enable as u8];
         self.call(MRQ_UPHY, &req, 0).map(|_| ())
+    }
+
+    // ---- MRQ_THERMAL: {cmd u32, payload...}. Layout from NVIDIA's bpmp-abi.h (GPL-2.0 OR MIT,
+    // Copyright (c) 2014-2025 NVIDIA CORPORATION, used here under the MIT option): cmd 1 GET_TEMP
+    // {zone} -> {temp i32, millicelsius}; cmd 3 GET_NUM_ZONES -> {num u32}; cmd 4 GET_THERMTRIP
+    // {zone} -> {thermtrip i32, millicelsius}.
+    fn thermal(&mut self, cmd: u32, zone: Option<u32>, reply: usize) -> Result<Vec<u8>, Error> {
+        let mut req = cmd.to_le_bytes().to_vec();
+        if let Some(z) = zone {
+            req.extend_from_slice(&z.to_le_bytes());
+        }
+        self.call(MRQ_THERMAL, &req, reply)
+    }
+    pub fn thermal_num_zones(&mut self) -> Result<u32, Error> {
+        let r = self.thermal(3, None, 4)?;
+        Ok(u32::from_le_bytes(r[..4].try_into().unwrap()))
+    }
+    /// Temperature of `zone` in millicelsius.
+    pub fn thermal_get_temp(&mut self, zone: u32) -> Result<i32, Error> {
+        let r = self.thermal(1, Some(zone), 4)?;
+        Ok(i32::from_le_bytes(r[..4].try_into().unwrap()))
+    }
+    /// The zone's hardware shutdown temperature in millicelsius.
+    pub fn thermal_get_thermtrip(&mut self, zone: u32) -> Result<i32, Error> {
+        let r = self.thermal(4, Some(zone), 4)?;
+        Ok(i32::from_le_bytes(r[..4].try_into().unwrap()))
     }
 
     // ---- MRQ_PG: {cmd, id, payload...}

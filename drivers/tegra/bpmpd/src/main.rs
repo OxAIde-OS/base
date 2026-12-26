@@ -11,6 +11,8 @@
 //! | `reset/<id>`  | -                                     | `assert`, `deassert`, `module`                 |
 //! | `pg/<id>`     | `state=<0 off/1 on> name=<name>`      | `on`, `off`                                    |
 //! | `uphy/<ctrl>` | -                                     | `on`, `off` (PCIe controller state, MRQ_UPHY)  |
+//! | `thermal/zones` | `zones=<N> valid=<ids>`                         | -                                              |
+//! | `thermal/<z>` | `temp_mc=<millicelsius> thermtrip_mc=<m>` | - (MRQ_THERMAL, read only)                  |
 //!
 //! A write returns an error if the BPMP rejects the request.
 
@@ -20,7 +22,7 @@ use redox_scheme::{CallerCtx, OpenResult, Socket};
 use scheme_utils::{Blocking, FpathWriter, HandleMap};
 use syscall::data::Stat;
 use syscall::schemev2::NewFdFlags;
-use syscall::{Error, Result, EACCES, EBADF, EINVAL, EIO, ENOENT, ETIMEDOUT, MODE_FILE};
+use syscall::{Error, Result, EACCES, EBADF, EINVAL, EIO, ENODEV, ENOENT, ETIMEDOUT, MODE_FILE};
 
 mod ipc;
 
@@ -33,6 +35,7 @@ enum Kind {
     Reset,
     Pg,
     Uphy,
+    Thermal,
 }
 
 enum Handle {
@@ -79,6 +82,26 @@ impl BpmpScheme {
                 let name = b.pg_get_name(id).map_err(map_err)?;
                 Ok(format!("state={state} name={name}\n"))
             }
+            // Zone id u32::MAX stands for the `zones` file.
+            Kind::Thermal if id == u32::MAX => {
+                // BPMP reports a zone count, but not every id below it is a
+                // real zone (Xavier NX: 0 reads 0, 1 and 7 are rejected), so
+                // list only the ids that answer with a plausible temperature.
+                let n = b.thermal_num_zones().map_err(map_err)?;
+                let valid: Vec<String> = (0..n)
+                    .filter(|&z| matches!(b.thermal_get_temp(z), Ok(t) if t != 0))
+                    .map(|z| z.to_string())
+                    .collect();
+                Ok(format!("zones={n} valid={}\n", valid.join(",")))
+            }
+            Kind::Thermal => {
+                let t = b.thermal_get_temp(id).map_err(map_err)?;
+                if t == 0 {
+                    return Err(Error::new(ENODEV)); // not a real zone
+                }
+                let trip = b.thermal_get_thermtrip(id).map(|v| v.to_string()).unwrap_or_else(|_| "-".into());
+                Ok(format!("temp_mc={t} thermtrip_mc={trip}\n"))
+            }
             Kind::Reset | Kind::Uphy => Ok(String::new()),
         }
     }
@@ -94,6 +117,7 @@ impl BpmpScheme {
             Kind::Reset => "reset",
             Kind::Pg => "pg",
             Kind::Uphy => "uphy",
+            Kind::Thermal => "thermal",
         });
         let r = match (kind, verb) {
             (Kind::Clk, "enable") => b.clk_enable(id),
@@ -113,6 +137,7 @@ impl BpmpScheme {
             (Kind::Pg, "off") => b.pg_set_state(id, false),
             (Kind::Uphy, "on") => b.uphy_pcie_controller_state(id as u8, true),
             (Kind::Uphy, "off") => b.uphy_pcie_controller_state(id as u8, false),
+            (Kind::Thermal, _) => return Err(Error::new(EACCES)), // read only
             _ => return Err(Error::new(EINVAL)),
         };
         r.map_err(map_err)
@@ -139,13 +164,15 @@ impl SchemeSync for BpmpScheme {
         let mut parts = path.splitn(2, '/');
         let (kind, id) = match (parts.next(), parts.next()) {
             (Some("ping"), None) => (Kind::Ping, 0),
-            (Some(k @ ("clk" | "reset" | "pg" | "uphy")), Some(id)) => {
+            (Some("thermal"), Some("zones")) => (Kind::Thermal, u32::MAX),
+            (Some(k @ ("clk" | "reset" | "pg" | "uphy" | "thermal")), Some(id)) => {
                 let id = parse_id(id).ok_or(Error::new(ENOENT))?;
                 (
                     match k {
                         "clk" => Kind::Clk,
                         "reset" => Kind::Reset,
                         "uphy" => Kind::Uphy,
+                        "thermal" => Kind::Thermal,
                         _ => Kind::Pg,
                     },
                     id,
