@@ -9,10 +9,17 @@ use std::time::{Duration, Instant};
 pub static ON: AtomicBool = AtomicBool::new(false);
 pub static LOOPS: AtomicU64 = AtomicU64::new(0);
 static OPS: Mutex<BTreeMap<(&'static str, usize), u64>> = Mutex::new(BTreeMap::new());
+static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub fn init() {
     if std::path::Path::new("/etc/udsd.trace").exists() {
+        // opened now: udsd drops its namespace (setrens 0) right after start
+        let f = std::fs::OpenOptions::new().create(true).append(true).open("/scheme/shm/udsd-trace.log").ok();
+        if f.is_none() {
+            eprintln!("udsd-trace: cannot open /scheme/shm/udsd-trace.log");
+        }
+        *FILE.lock().unwrap() = f;
         ON.store(true, Ordering::Relaxed);
     }
 }
@@ -42,13 +49,10 @@ pub fn tick() {
             }
             ops.clear();
             line.push('\n');
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/scheme/shm/udsd-trace.log")
-            {
+            if let Some(f) = FILE.lock().unwrap().as_mut() {
                 let _ = f.write_all(line.as_bytes());
             }
+            eprint!("{line}");
         }
         _ => {}
     }
