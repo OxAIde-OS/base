@@ -8,6 +8,7 @@ use libredox::flag::{O_RDONLY, O_WRONLY};
 use crate::scheduler::Scheduler;
 use crate::unit::{UnitId, UnitStore};
 
+mod build_id;
 mod scheduler;
 mod script;
 mod service;
@@ -157,6 +158,7 @@ fn main() {
         Path::new("/etc"),
         Path::new("/"),
     );
+    build_id::report();
     {
         // FIXME introduce multi-user.target unit and replace the config dir iteration
         // scheduler.schedule_start_and_report_errors(&mut unit_store, UnitId("multi-user.target".to_owned()));
