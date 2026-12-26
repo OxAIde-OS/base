@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 pub static ON: AtomicBool = AtomicBool::new(false);
 pub static LOOPS: AtomicU64 = AtomicU64::new(0);
-static OPS: Mutex<BTreeMap<(&'static str, usize), u64>> = Mutex::new(BTreeMap::new());
+static OPS: Mutex<BTreeMap<(&'static str, usize, usize), u64>> = Mutex::new(BTreeMap::new());
 static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -26,9 +26,9 @@ pub fn init() {
 }
 
 #[inline]
-pub fn op(name: &'static str, id: usize) {
+pub fn op(name: &'static str, id: usize, pid: usize) {
     if ON.load(Ordering::Relaxed) {
-        *OPS.lock().unwrap().entry((name, id)).or_insert(0) += 1;
+        *OPS.lock().unwrap().entry((name, id, pid)).or_insert(0) += 1;
     }
 }
 
@@ -45,8 +45,8 @@ pub fn tick() {
             *last = Some(now);
             let mut ops = OPS.lock().unwrap();
             let mut line = format!("udsd-trace loops {} ops", LOOPS.swap(0, Ordering::Relaxed));
-            for ((n, id), c) in ops.iter() {
-                line.push_str(&format!(" {n}:{id}={c}"));
+            for ((n, id, pid), c) in ops.iter() {
+                line.push_str(&format!(" {n}:{id}@{pid}={c}"));
             }
             ops.clear();
             line.push('\n');
