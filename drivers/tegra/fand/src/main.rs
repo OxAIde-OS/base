@@ -17,6 +17,8 @@
 //! * Every duty change is logged, plus a heartbeat (temperatures, duty, control word read back) each 60 s.
 //! * Without the BPMP thermal service the fan is left alone (firmware value).
 
+mod tach;
+
 use dt_interface::{DtDevice, Tree};
 use std::fs;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -125,6 +127,10 @@ fn run(daemon: daemon::Daemon) -> Result<(), String> {
     };
     let readback = || unsafe { std::ptr::read_volatile(csr) };
 
+    // Tachometer (read-only): logged next to the duty. Never changes the fan; any failure just means no RPM.
+    let tach = tach::Tach::open(&tree);
+    let mut stalled_beats = 0u32;
+
     // Rules from the devicetree: thermal-zones/<z>/cooling-maps/* point at a trip of the zone and
     // name the fan's cooling state; the trip's temperature and hysteresis come from trips/*.
     let mut rules = thermal_rules(&tree, &levels);
@@ -196,6 +202,27 @@ fn run(daemon: daemon::Daemon) -> Result<(), String> {
                     temps,
                     readback()
                 );
+                if let Some(t) = &tach {
+                    // A changed duty needs a few seconds for the fan to settle: only the heartbeat judges a stall.
+                    let r = t.read();
+                    log::info!(
+                        "fand: tach TACH0 {:#010x} TACH1 {:#010x} -> {} RPM at duty {applied} {}",
+                        r.tach0,
+                        r.tach1,
+                        r.rpm.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                        r.note
+                    );
+                    if !changed {
+                        if applied > 0 && r.rpm == Some(0) {
+                            stalled_beats += 1;
+                            if stalled_beats >= 2 {
+                                log::warn!("fand: duty {applied} but the tachometer reads 0 RPM for {stalled_beats} heartbeats (log only; the fan duty is not changed by this)");
+                            }
+                        } else {
+                            stalled_beats = 0;
+                        }
+                    }
+                }
                 last_beat = std::time::Instant::now();
                 if changed {
                     last_change = std::time::Instant::now();
