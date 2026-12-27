@@ -310,17 +310,6 @@ where
         data: &mut Self::SchemeDataT,
     ) -> SyscallResult<()>;
 
-    /// Last file closed: start a graceful close. Returns true if the socket must stay in the set
-    /// (e.g. a TCP FIN still to be sent/acknowledged) until `is_closed` says it is done.
-    fn close_graceful(&mut self) -> bool {
-        false
-    }
-
-    /// For a socket kept after `close_graceful`: true once it can be removed.
-    fn is_closed(&self) -> bool {
-        true
-    }
-
     fn write_buf(&mut self, file: &mut SocketFile<Self::DataT>, buf: &[u8])
         -> SyscallResult<usize>;
 
@@ -389,8 +378,6 @@ where
 {
     pub handles: HandleMap<Handle<SocketT>>,
     ref_counts: BTreeMap<SocketHandle, usize>,
-    /// Sockets whose last file was closed but that still have a close handshake to finish.
-    lingering: Vec<SocketHandle>,
     context: Context,
     pub socket_set: Rc<RefCell<SocketSet>>,
     pub scheme_file: Socket,
@@ -404,22 +391,6 @@ impl<SocketT> SocketScheme<SocketT>
 where
     SocketT: SchemeSocket + AnySocket<'static>,
 {
-    /// Remove sockets whose close handshake has finished (old-tracker#22).
-    pub fn reap_lingering(&mut self) {
-        if self.lingering.is_empty() {
-            return;
-        }
-        let mut socket_set = self.socket_set.borrow_mut();
-        self.lingering.retain(|&h| {
-            if socket_set.get::<SocketT>(h).is_closed() {
-                socket_set.remove(h);
-                false
-            } else {
-                true
-            }
-        });
-    }
-
     pub fn new(
         name: &str,
         iface: Interface,
@@ -430,7 +401,6 @@ where
         let mut scheme = SocketScheme {
             handles: HandleMap::new(),
             ref_counts: BTreeMap::new(),
-            lingering: Vec::new(),
             socket_set,
             scheme_data: SocketT::new_scheme_data(),
             lingering: Vec::new(),

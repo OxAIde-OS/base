@@ -198,11 +198,7 @@ impl Smolnetd {
     }
 
     pub fn on_tcp_scheme_event(&mut self) -> Result<()> {
-        {
-            let _p = crate::prof::span(crate::prof::S::App);
-            self.tcp_scheme.on_scheme_event()?;
-        }
-        self.tcp_scheme.reap_lingering();
+        self.tcp_scheme.on_scheme_event()?;
         let _ = self.poll()?;
         Ok(())
     }
@@ -270,23 +266,14 @@ impl Smolnetd {
                 }
                 iter_limit -= 1;
 
-                {
-                    let _p = crate::prof::span(crate::prof::S::RouterRx);
-                    self.router_device.get_mut().poll(timestamp);
-                }
+                self.router_device.get_mut().poll(timestamp);
 
                 // TODO: Check what if the bool returned by poll can be useful
-                {
-                    let _p = crate::prof::span(crate::prof::S::Smoltcp);
-                    iface.poll(timestamp, &mut self.router_device, &mut socket_set);
-                }
+                iface.poll(timestamp, &mut self.router_device, &mut socket_set);
 
-                {
-                    let _p = crate::prof::span(crate::prof::S::Dispatch);
-                    self.router_device.get_mut().dispatch(timestamp);
-                }
+                self.router_device.get_mut().dispatch(timestamp);
 
-                if !self.router_device.get_ref().can_recv() && !self.router_device.get_ref().read_wanted() {
+                if !self.router_device.get_ref().can_recv() {
                     match iface.poll_delay(timestamp, &socket_set) {
                         Some(delay) if delay == Duration::ZERO => {}
                         Some(delay) => break ::std::cmp::min(MAX_DURATION, delay),
@@ -296,10 +283,7 @@ impl Smolnetd {
             }
         };
 
-        {
-            let _p = crate::prof::span(crate::prof::S::Notify);
-            self.notify_sockets()?;
-        }
+        self.notify_sockets()?;
 
         let timeout = ::std::cmp::min(
             ::std::cmp::max(Smolnetd::MIN_CHECK_TIMEOUT, timeout),
@@ -416,10 +400,6 @@ where
             wait_queue: Vec::new(),
         })
     }
-    pub fn reap_lingering(&mut self) {
-        self.scheme.reap_lingering();
-    }
-
     pub fn on_scheme_event(&mut self) -> Result<Option<()>> {
         let result = loop {
             let request = match self

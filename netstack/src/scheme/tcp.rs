@@ -74,18 +74,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         self.can_send()
     }
 
-    fn can_recv(&mut self, data: &Self::DataT) -> bool {
-        if let Some(endpoint) = *data {
-            // A listening handle whose smoltcp socket fell back to Closed (a connection aborted before it
-            // was accepted can leave it there) would refuse every new SYN: listen again.
-            relisten_if_closed(self, endpoint);
-        }
-        if data.is_some() {
-            // A listening handle: readable once a connection is waiting
-            // to be accepted. (Reporting it readable all the time made
-            // sshd spin poll/accept/EAGAIN with netstack at full CPU.)
-            return self.is_active();
-        }
+    fn can_recv(&mut self, _data: &Self::DataT) -> bool {
         smoltcp::socket::tcp::Socket::can_recv(self)
     }
 
@@ -308,8 +297,8 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
             return Err(SyscallError::new(ENOENT));
         }
 
-        let rx_packets = vec![0; tcp_buf_size()];
-        let tx_packets = vec![0; tcp_buf_size()];
+        let rx_packets = vec![0; 0xffff];
+        let tx_packets = vec![0; 0xffff];
         let rx_buffer = TcpSocketBuffer::new(rx_packets);
         let tx_buffer = TcpSocketBuffer::new(tx_packets);
         let socket = TcpSocket::new(rx_buffer, tx_buffer);
@@ -338,16 +327,6 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
             }
         }
         Ok(())
-    }
-
-    fn close_graceful(&mut self) -> bool {
-        // FIN after any queued data; the socket stays until the handshake (and TIME-WAIT) is over.
-        self.close();
-        !matches!(self.state(), TcpState::Closed | TcpState::Listen | TcpState::SynSent)
-    }
-
-    fn is_closed(&self) -> bool {
-        self.state() == TcpState::Closed
     }
 
     fn write_buf(

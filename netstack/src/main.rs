@@ -12,8 +12,6 @@ use redox_scheme::Socket;
 use crate::scheme::Smolnetd;
 
 mod error;
-mod lat;
-mod prof;
 mod link;
 mod logger;
 mod port_set;
@@ -123,15 +121,6 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
         [Network, Time, IpScheme, UdpScheme, IcmpScheme, NetcfgScheme].map(|s| Ok((s, None)))
     };
 
-    // A signal (e.g. SIGCONT after SIGSTOP) interrupts the blocking event read with EINTR. That is not fatal: retry.
-    // Returning here would exit netstack and leave every client polling a dead scheme (ENODEV, busy loops).
-    let queue = Rc::clone(&event_queue);
-    let live = std::iter::from_fn(move || loop {
-        match queue.next_event() {
-            Err(e) if e.errno() == syscall::EINTR => continue,
-            r => return Some(r),
-        }
-    });
     for event_res in all
         .into_iter()
         .chain(event_queue.iter().map(|r| r.map(|e| (e.user_data, Some(e.fd)))))
