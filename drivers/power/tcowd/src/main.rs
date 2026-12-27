@@ -134,6 +134,19 @@ fn main() {
         log::error!("tcowd: no I/O port access: {e}");
         std::process::exit(1);
     }
+    if args.get(1).map(String::as_str) == Some("--cmos") {
+        // Read-only dump of CMOS 0x40..0x7f (the kernel's lockup/panic record lives at 0x50..0x7f).
+        // Index without bit 7 (NMI mask) and only the upper half of bank 0, never the RTC registers.
+        for row in 0..4u8 {
+            let mut line = format!("{:02x}:", 0x40 + row * 16);
+            for i in 0..16u8 {
+                Pio::<u8>::new(0x70).write(0x40 + row * 16 + i);
+                line.push_str(&format!(" {:02x}", Pio::<u8>::new(0x71).read()));
+            }
+            println!("{line}");
+        }
+        return;
+    }
     let tco = match Tco::find() {
         Ok(t) => t,
         Err(e) => {
