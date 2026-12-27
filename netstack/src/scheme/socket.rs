@@ -13,8 +13,8 @@ use redox_scheme::scheme::{register_scheme_inner, Op, SchemeSync};
 use redox_scheme::{CallerCtx, OpenResult, Socket};
 use scheme_utils::HandleMap;
 use smoltcp::socket::AnySocket;
+use smoltcp::wire::{IpAddress, Ipv4Address};
 use syscall::data::TimeSpec;
-use syscall::flag::{EVENT_READ, EVENT_WRITE};
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error as SyscallError, EventFlags as SyscallEventFlags, Result as SyscallResult, EINVAL,
@@ -30,6 +30,72 @@ use crate::Smolnetd;
 const SO_RCVBUF: usize = 8;
 const SO_SNDBUF: usize = 7;
 
+pub trait SockAddr: Sized {
+    fn try_from_raw(bytes: &[u8]) -> Option<Self>;
+}
+
+#[derive(Debug, Copy, Clone)]
+pub struct InAddr {
+    addr: IpAddress,
+    port: u16,
+}
+
+impl SockAddr for InAddr {
+    fn try_from_raw(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != size_of::<libc::sockaddr_in>() {
+            return None;
+        }
+
+        let sa = unsafe { bytes.as_ptr().cast::<libc::sockaddr_in>().read_unaligned() };
+        if sa.sin_family != libc::AF_INET as libc::sa_family_t {
+            warn!("expected AF_INET found sin_family={}", sa.sin_family);
+            return None;
+        }
+
+        Some(Self {
+            addr: IpAddress::Ipv4(Ipv4Address::from_octets(sa.sin_addr.s_addr.to_ne_bytes())),
+            port: u16::from_be(sa.sin_port),
+        })
+    }
+}
+
+impl std::fmt::Display for InAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.addr, self.port)
+    }
+}
+
+impl From<InAddr> for smoltcp::wire::IpListenEndpoint {
+    fn from(value: InAddr) -> Self {
+        Self {
+            addr: if value.addr.is_unspecified() {
+                None
+            } else {
+                Some(value.addr)
+            },
+            port: value.port,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct IpUnspecifiedError;
+
+impl TryFrom<InAddr> for smoltcp::wire::IpEndpoint {
+    type Error = IpUnspecifiedError;
+
+    fn try_from(value: InAddr) -> Result<Self, Self::Error> {
+        if value.addr.is_unspecified() {
+            return Err(IpUnspecifiedError);
+        }
+
+        Ok(Self {
+            addr: value.addr,
+            port: value.port,
+        })
+    }
+}
+
 pub struct Context {
     pub iface: Interface,
     pub route_table: Rc<RefCell<RouteTable>>,
@@ -44,6 +110,7 @@ pub struct NullFile {
 }
 
 pub struct SocketFile<DataT> {
+    // TODO: bitflags
     pub flags: usize,
     pub data: DataT,
 
@@ -127,47 +194,40 @@ where
     where
         SocketT: AnySocket<'static>,
     {
-        let mut revents = 0;
-        if let &mut SchemeFile::Socket(SocketFile {
-            socket_handle,
-            events,
-            ref mut read_notified,
-            ref mut write_notified,
-            ref data,
-            ..
-        }) = self
-        {
-            let socket = socket_set.get_mut::<SocketT>(socket_handle);
+        use syscall::EventFlags;
+        let mut revents = EventFlags::empty();
+        if let SchemeFile::Socket(socket_file) = self {
+            let socket = socket_set.get_mut::<SocketT>(socket_file.socket_handle);
+            let events = EventFlags::from_bits_truncate(socket_file.events)
+                .intersection(socket.events(&socket_file));
 
-            if events & syscall::EVENT_READ.bits() == syscall::EVENT_READ.bits()
-                && (socket.can_recv(data) || socket.at_eof(data))
-            {
-                if !*read_notified {
-                    *read_notified = true;
-                    revents |= EVENT_READ.bits();
+            if events.contains(EventFlags::EVENT_READ) {
+                if !socket_file.read_notified {
+                    socket_file.read_notified = true;
+                    revents.insert(EventFlags::EVENT_READ);
                 }
             } else {
-                *read_notified = false;
+                socket_file.read_notified = false;
             }
 
-            if events & syscall::EVENT_WRITE.bits() == syscall::EVENT_WRITE.bits()
-                && socket.can_send()
-            {
-                if !*write_notified {
-                    *write_notified = true;
-                    revents |= EVENT_WRITE.bits();
+            if events.contains(EventFlags::EVENT_WRITE) {
+                if !socket_file.write_notified {
+                    socket_file.write_notified = true;
+                    revents.insert(EventFlags::EVENT_WRITE);
                 }
             } else {
-                *write_notified = false;
+                socket_file.write_notified = false;
             }
         }
-        revents
+        // TODO:
+        revents.bits()
     }
 }
 
+// TODO: cleanup
 pub type DupResult<T> = Option<(
-    SchemeFile<T>,
-    Option<(SocketHandle, <T as SchemeSocket>::DataT)>,
+    SchemeFile<T>,                                      /* new handle */
+    Option<(SocketHandle, <T as SchemeSocket>::DataT)>, /* update with */
 )>;
 
 pub trait SchemeSocket
@@ -175,12 +235,29 @@ where
     Self: ::std::marker::Sized,
 {
     type SchemeDataT;
-    type DataT;
+    type DataT; // per-socket data
     type SettingT: Copy;
+    type AddrT: SockAddr;
 
     const BASE_PATH: &'static str;
 
     fn new_scheme_data() -> Self::SchemeDataT;
+    fn bind(
+        &mut self,
+        file: &mut SocketFile<Self::DataT>,
+        data: &mut Self::SchemeDataT,
+        uid: u32,
+        addr: Self::AddrT,
+    ) -> SyscallResult<()>;
+    fn connect(
+        &mut self,
+        file: &mut SocketFile<Self::DataT>,
+        data: &mut Self::SchemeDataT,
+        peer: Self::AddrT,
+        context: &Context,
+    ) -> SyscallResult<()>;
+    fn listen(&mut self, file: &mut SocketFile<Self::DataT>) -> SyscallResult<()>;
+    fn events(&mut self, handle: &SocketFile<Self::DataT>) -> syscall::EventFlags;
 
     fn can_send(&self) -> bool;
     fn can_recv(&mut self, data: &Self::DataT) -> bool;
@@ -221,11 +298,10 @@ where
     ) -> SyscallResult<usize>;
 
     fn new_socket(
-        sockets: &mut SocketSet,
-        path: &str,
+        socket_set: &mut SocketSet,
         uid: u32,
-        data: &mut Self::SchemeDataT,
-        context: &Context,
+        path: &str,
+        ident_set: &mut Self::SchemeDataT,
     ) -> SyscallResult<(SocketHandle, Self::DataT)>;
 
     fn close_file(
@@ -243,7 +319,7 @@ where
         buf: &mut [u8],
     ) -> SyscallResult<usize>;
 
-    fn fpath(&self, file: &SchemeFile<Self>, buf: &mut [u8]) -> SyscallResult<usize>;
+    fn fpath(&self, file: &SocketFile<Self::DataT>, buf: &mut [u8]) -> SyscallResult<usize>;
 
     fn dup(
         sockets: &mut SocketSet,
@@ -252,10 +328,11 @@ where
         data: &mut Self::SchemeDataT,
     ) -> SyscallResult<DupResult<Self>>;
 
+    // TODO: should return SyscallResult<Self::AddrT>
     fn handle_get_peer_name(
         &self,
-        file: &SchemeFile<Self>,
-        payload: &mut [u8],
+        file: &SocketFile<Self::DataT>,
+        buf: &mut [u8],
     ) -> SyscallResult<usize>;
 
     fn handle_shutdown(&mut self, file: &mut SchemeFile<Self>, how: usize) -> SyscallResult<usize>;
@@ -489,27 +566,72 @@ where
         fd: usize,
         payload: &mut [u8],
         metadata: &[u64],
-        _ctx: &CallerCtx,
+        ctx: &CallerCtx,
     ) -> SyscallResult<usize> {
         // metadata to Vec<u8>
-        let Some(verb) = SocketCall::try_from_raw(metadata[0] as usize) else {
+        let Some(verb) =
+            SocketCall::try_from_raw(*metadata.get(0).ok_or(SyscallError::new(EINVAL))? as usize)
+        else {
             warn!("Invalid verb in metadata: {:?}", metadata);
             return Err(SyscallError::new(EINVAL));
         };
+        let handle = self.handles.get_mut(fd)?;
         match verb {
-            // TODO
-            // SocketCall::Bind => self.handle_bind(id, &payload),
-            // SocketCall::Connect => self.handle_connect(id, &payload),
             SocketCall::SetSockOpt => {
                 // currently not used
                 // self.handle_setsockopt(id, metadata[1] as i32, &payload)
                 // TODO: SO_REUSEADDR from null socket
                 Ok(0)
             }
-            SocketCall::GetSockOpt => {
-                let handle = self.handles.get_mut(fd)?;
+            SocketCall::Bind => {
+                let Handle::File(SchemeFile::Socket(ref mut socket_file)) = handle else {
+                    return Err(SyscallError::new(EOPNOTSUPP));
+                };
 
-                match *handle {
+                let addr =
+                    SocketT::AddrT::try_from_raw(payload).ok_or(SyscallError::new(EINVAL))?;
+
+                let mut socket_set = self.socket_set.borrow_mut();
+                let socket = socket_set.get_mut::<SocketT>(socket_file.socket_handle);
+                SocketT::bind(socket, socket_file, &mut self.scheme_data, ctx.uid, addr)?;
+                Ok(0)
+            }
+            SocketCall::Connect => {
+                let Handle::File(SchemeFile::Socket(ref mut socket_file)) = handle else {
+                    return Err(SyscallError::new(EOPNOTSUPP));
+                };
+
+                let peer =
+                    SocketT::AddrT::try_from_raw(payload).ok_or(SyscallError::new(EINVAL))?;
+
+                let mut socket_set = self.socket_set.borrow_mut();
+                let socket = socket_set.get_mut::<SocketT>(socket_file.socket_handle);
+                SocketT::connect(
+                    socket,
+                    socket_file,
+                    &mut self.scheme_data,
+                    peer,
+                    &self.context,
+                )?;
+
+                Ok(0)
+            }
+            SocketCall::Listen => {
+                let Handle::File(SchemeFile::Socket(ref mut socket_file)) = handle else {
+                    return Err(SyscallError::new(EOPNOTSUPP));
+                };
+
+                let backlog = metadata.get(1).ok_or(SyscallError::new(EINVAL))?;
+                warn!("listen backlog is unused: {backlog}");
+
+                let mut socket_set = self.socket_set.borrow_mut();
+                let socket = socket_set.get_mut::<SocketT>(socket_file.socket_handle);
+                SocketT::listen(socket, socket_file)?;
+
+                Ok(0)
+            }
+            SocketCall::GetSockOpt => {
+                match handle {
                     Handle::File(ref mut file) => {
                         let mut socket_set = self.socket_set.borrow_mut();
                         let socket = socket_set.get_mut::<SocketT>(file.socket_handle());
@@ -520,7 +642,7 @@ where
                         // The socket exists but hasn't been bound/connected yet.
                         // We return default values for buffer sizes to satisfy apps like iperf3.
                         // Figure out maybe a better way?
-                        let name = metadata[1] as usize;
+                        let name = *metadata.get(1).ok_or(SyscallError::new(EINVAL))? as usize;
                         if name == SO_RCVBUF || name == SO_SNDBUF {
                             let val: i32 = (Router::MTU * Smolnetd::SOCKET_BUFFER_SIZE) as i32;
                             let bytes = val.to_ne_bytes();
@@ -541,22 +663,18 @@ where
             // SocketCall::Unbind => self.handle_unbind(id),
             // SocketCall::GetToken => self.handle_get_token(id, payload),
             SocketCall::GetPeerName => {
-                let file = self.handles.get_mut(fd)?;
-
-                let file = match *file {
-                    Handle::File(ref mut f) => f,
-                    _ => return Err(SyscallError::new(syscall::EBADF)),
+                let Handle::File(SchemeFile::Socket(ref mut socket_file)) = handle else {
+                    return Err(SyscallError::new(EOPNOTSUPP));
                 };
                 let mut socket_set = self.socket_set.borrow_mut();
-                let socket = socket_set.get_mut::<SocketT>(file.socket_handle());
+                let socket = socket_set.get_mut::<SocketT>(socket_file.socket_handle);
 
-                SocketT::handle_get_peer_name(socket, file, payload)
+                SocketT::handle_get_peer_name(socket, socket_file, payload)
             }
             SocketCall::RecvMsg => {
-                let flags = metadata[1] as usize;
-                let handle = self.handles.get_mut(fd)?;
+                let flags = *metadata.get(1).ok_or(SyscallError::new(EINVAL))? as usize;
 
-                match *handle {
+                match handle {
                     Handle::File(ref mut file) => {
                         let mut socket_set = self.socket_set.borrow_mut();
                         let socket = socket_set.get_mut::<SocketT>(file.socket_handle());
@@ -569,9 +687,9 @@ where
             }
 
             SocketCall::Shutdown => {
-                let how = metadata[1] as usize;
+                let how = *metadata.get(1).ok_or(SyscallError::new(EINVAL))? as usize;
 
-                match self.handles.get_mut(fd)? {
+                match handle {
                     Handle::File(file) => {
                         let mut socket_set = self.socket_set.borrow_mut();
                         let socket = socket_set.get_mut::<SocketT>(file.socket_handle());
@@ -606,51 +724,33 @@ where
         read_enabled: bool,
         write_enabled: bool,
     ) -> SyscallResult<OpenResult> {
-        if path.is_empty() {
-            let null = NullFile {
-                flags,
-                uid,
-                gid,
-                read_enabled,
-                write_enabled,
-            };
+        let (socket_handle, data) = SocketT::new_socket(
+            &mut self.socket_set.borrow_mut(),
+            uid,
+            path,
+            &mut self.scheme_data,
+        )?;
 
-            let id = self.handles.insert(Handle::Null(null));
+        let file = SchemeFile::Socket(SocketFile {
+            flags,
+            events: 0,
+            socket_handle,
+            read_notified: false,
+            write_notified: false,
+            write_timeout: None,
+            read_timeout: None,
+            read_enabled,
+            write_enabled,
+            data,
+        });
 
-            Ok(OpenResult::ThisScheme {
-                number: id,
-                flags: NewFdFlags::empty(),
-            })
-        } else {
-            let (socket_handle, data) = SocketT::new_socket(
-                &mut self.socket_set.borrow_mut(),
-                path,
-                uid,
-                &mut self.scheme_data,
-                &self.context,
-            )?;
+        self.ref_counts.insert(socket_handle, 1);
+        let id = self.handles.insert(Handle::File(file));
 
-            let file = SchemeFile::Socket(SocketFile {
-                flags,
-                events: 0,
-                socket_handle,
-                read_notified: false,
-                write_notified: false,
-                write_timeout: None,
-                read_timeout: None,
-                read_enabled,
-                write_enabled,
-                data,
-            });
-
-            self.ref_counts.insert(socket_handle, 1);
-            let id = self.handles.insert(Handle::File(file));
-
-            Ok(OpenResult::ThisScheme {
-                number: id,
-                flags: NewFdFlags::empty(),
-            })
-        }
+        Ok(OpenResult::ThisScheme {
+            number: id,
+            flags: NewFdFlags::empty(),
+        })
     }
 }
 
@@ -711,12 +811,12 @@ where
 
                 let remove = match self.ref_counts.entry(socket_handle) {
                     Entry::Vacant(_) => {
-                        warn!("Closing a socket_handle with no ref");
+                        warn!("Vacant: Closing a socket_handle with no ref id={fd}");
                         true
                     }
                     Entry::Occupied(mut e) => {
                         if *e.get() == 0 {
-                            warn!("Closing a socket_handle with no ref");
+                            warn!("Occupied: Closing a socket_handle with no ref id={fd}");
                             e.remove();
                             true
                         } else {
@@ -951,12 +1051,12 @@ where
     fn fpath(&mut self, fd: usize, buf: &mut [u8], _ctx: &CallerCtx) -> SyscallResult<usize> {
         let file = self.handles.get_mut(fd)?;
 
-        match *file {
-            Handle::File(ref mut f) => {
+        match file {
+            Handle::File(SchemeFile::Socket(socket_file)) => {
                 let socket_set = self.socket_set.borrow();
-                let socket = socket_set.get::<SocketT>(f.socket_handle());
+                let socket = socket_set.get::<SocketT>(socket_file.socket_handle);
 
-                socket.fpath(f, buf)
+                socket.fpath(socket_file, buf)
             }
             Handle::Null(_) => {
                 let path = SocketT::BASE_PATH.as_bytes();

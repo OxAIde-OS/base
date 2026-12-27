@@ -148,7 +148,7 @@ fn handle_parsed_header(
             bars,
             rom,
             legacy_interrupt_line: None, // Will be filled in when enabling the device
-            full_device_id: full_device_id.clone(),
+            full_device_id,
         },
 
         capabilities,
@@ -315,7 +315,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     register_sync_scheme(handler.socket(), "pci", &mut scheme)
         .expect("failed to register pci scheme to namespace");
 
-    let _ = daemon.ready();
+    daemon.ready();
 
     handler
         .process_requests_blocking(scheme)

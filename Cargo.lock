@@ -9,12 +9,12 @@ dependencies = [
  "audiod",
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "spin",
 ]
@@ -41,7 +41,7 @@ dependencies = [
  "common",
  "daemon",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "num-derive",
  "num-traits",
@@ -50,7 +50,7 @@ dependencies = [
  "plain",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "ron",
  "rustc-hash",
  "scheme-utils",
@@ -89,11 +89,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -234,10 +234,10 @@ dependencies = [
  "daemon",
  "ioslice",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-rings",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -254,10 +254,10 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "xhcid",
 ]
 
@@ -266,9 +266,9 @@ name = "backlight"
 version = "0.1.0"
 dependencies = [
  "common",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "pcid",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -293,8 +293,8 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "battery"
 version = "0.1.0"
 dependencies = [
- "libredox 0.2.0",
- "redox_syscall 0.9.5",
+ "libredox 0.2.3",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -305,9 +305,9 @@ dependencies = [
  "daemon",
  "driver-block",
  "fdt",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -435,7 +435,7 @@ dependencies = [
  "log",
  "orbclient",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "xhcid",
 ]
@@ -617,10 +617,10 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 name = "common"
 version = "0.1.0"
 dependencies = [
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox-log",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -756,9 +756,9 @@ name = "daemon"
 version = "0.0.0"
 dependencies = [
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -837,9 +837,9 @@ dependencies = [
 
 [[package]]
 name = "display-types"
-version = "0.5.1"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a14d4076790bab27f37a48c0e8fb29993ec8254effcb930b9dab9df29040e2"
+checksum = "028c67840fbf2713c44c0e2e3ee81adf3208aaa2da0d13ae95cfebde21e4fbec"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -870,13 +870,13 @@ dependencies = [
  "daemon",
  "executor",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "partitionlib",
  "redox-rings",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "zerocopy",
 ]
@@ -886,16 +886,17 @@ name = "driver-graphics"
 version = "0.1.0"
 dependencies = [
  "common",
+ "display-types",
  "drm-fourcc",
  "drm-sys",
  "graphics-ipc",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "piaf",
  "redox-ioctl",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -904,9 +905,9 @@ name = "driver-network"
 version = "0.1.0"
 dependencies = [
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -948,7 +949,7 @@ dependencies = [
  "libc",
  "log",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -970,11 +971,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1024,11 +1025,10 @@ dependencies = [
 
 [[package]]
 name = "embassy-time"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "592b0c143ec626e821d4d90da51a2bd91d559d6c442b7c74a47d368c9e23d97a"
+checksum = "1652ffc1adabf45158c1d03766cce56726ec9b39c869c06df4d4f46cf7192595"
 dependencies = [
- "cfg-if",
  "critical-section",
  "document-features",
  "embassy-time-driver",
@@ -1040,9 +1040,9 @@ dependencies = [
 
 [[package]]
 name = "embassy-time-driver"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ee71af1b3a0deaa53eaf2d39252f83504c853646e472400b763060389b9fcc9"
+checksum = "8e63151c2a3f1f2a4e632de8e96430681b4cac6c4ed45dfcc47a2329a8829916"
 dependencies = [
  "document-features",
 ]
@@ -1199,10 +1199,10 @@ dependencies = [
  "graphics-ipc",
  "inputd",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "orbclient",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1214,13 +1214,13 @@ dependencies = [
  "daemon",
  "graphics-ipc",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "orbclient",
  "psf-rs",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "serde",
  "toml",
@@ -1549,9 +1549,9 @@ dependencies = [
  "common",
  "daemon",
  "fdt",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "ron",
 ]
 
@@ -1562,10 +1562,10 @@ dependencies = [
  "common",
  "hidinput",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1578,12 +1578,12 @@ dependencies = [
  "drm-render",
  "drm-sys",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -1618,11 +1618,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1633,13 +1633,13 @@ dependencies = [
  "bitflags 2.13.2",
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox-rings",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "spin",
 ]
@@ -1656,7 +1656,7 @@ dependencies = [
  "drm-sys",
  "embedded-hal 0.2.7",
  "ihdgd_macros",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "nb 1.1.0",
  "pcid",
@@ -1664,7 +1664,7 @@ dependencies = [
  "range-alloc",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "void",
 ]
 
@@ -1693,9 +1693,9 @@ version = "0.1.0"
 dependencies = [
  "config",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "plain",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "serde",
  "serde_json",
  "toml",
@@ -1717,11 +1717,11 @@ dependencies = [
  "anyhow",
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "orbclient",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -1747,10 +1747,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -1774,10 +1774,10 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1856,15 +1856,15 @@ dependencies = [
 
 [[package]]
 name = "libredox"
-version = "0.2.0"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "482919959e69f0d67493e9220edb433ffc42ae98e59ceba4ed58697eb49b9bf8"
+checksum = "94c8350351a0e3f53f972fe6a43cf6188a8765f2fa14b3886c7cc93abbe4f71c"
 dependencies = [
  "bitflags 2.13.2",
  "ioslice",
  "libc",
  "plain",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1892,9 +1892,9 @@ dependencies = [
  "anyhow",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1918,9 +1918,9 @@ name = "logd"
 version = "0.1.0"
 dependencies = [
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -1967,7 +1967,7 @@ dependencies = [
  "driver-network",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1992,18 +1992,18 @@ dependencies = [
  "anyhow",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
 name = "netbench"
 version = "0.1.0"
 dependencies = [
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -2012,8 +2012,8 @@ name = "netlogd"
 version = "0.1.0"
 dependencies = [
  "libc",
- "libredox 0.2.0",
- "redox_syscall 0.9.5",
+ "libredox 0.2.3",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2022,12 +2022,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "daemon",
- "libredox 0.2.0",
+ "libc",
+ "libredox 0.2.3",
  "log",
+ "plain",
  "redox-log",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "smoltcp",
 ]
@@ -2090,13 +2092,13 @@ dependencies = [
  "executor",
  "futures",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "parking_lot",
  "partitionlib",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "smallvec",
 ]
 
@@ -2124,7 +2126,7 @@ version = "0.4.7"
 source = "git+https://gitlab.redox-os.org/redox-os/orbclient.git#861606ee7aaca28e87dc2836f228e7b6b203dec4"
 dependencies = [
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "sdl2",
 ]
 
@@ -2209,14 +2211,14 @@ dependencies = [
  "daemon",
  "fdt",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pci_types",
  "pico-args",
  "plain",
  "postcard",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "serde",
 ]
@@ -2229,11 +2231,11 @@ dependencies = [
  "common",
  "config",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "pico-args",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "serde",
  "toml",
 ]
@@ -2248,9 +2250,9 @@ dependencies = [
 
 [[package]]
 name = "piaf"
-version = "0.7.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae048a4e0bd9de5acc06d4c5ed23685dfa788ee470731ef82ca248fc41557f6"
+checksum = "14c1e9a3de8a831c736d76eed96fedfd9445190f529e017fea8825d0c383a341"
 dependencies = [
  "bitflags 2.13.2",
  "display-types",
@@ -2362,12 +2364,12 @@ dependencies = [
  "common",
  "daemon",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "orbclient",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2387,10 +2389,10 @@ version = "0.1.0"
 dependencies = [
  "daemon",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "redox_termios",
  "scheme-utils",
 ]
@@ -2423,13 +2425,13 @@ dependencies = [
  "daemon",
  "env_logger",
  "indexmap",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox-path",
  "redox-rings",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "zerocopy",
 ]
@@ -2500,12 +2502,12 @@ name = "randd"
 version = "0.1.0"
 dependencies = [
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "rand_chacha 0.2.2",
  "rand_core 0.5.1",
  "raw-cpuid",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "sha2",
 ]
@@ -2548,10 +2550,10 @@ dependencies = [
 [[package]]
 name = "redox-ioctl"
 version = "0.1.0"
-source = "git+https://gitlab.redox-os.org/redox-os/relibc.git#74b5e7e315043a21b599f271d5692727aa54f64d"
+source = "git+https://gitlab.redox-os.org/redox-os/relibc.git#dad9b1bc480d00d55108afad93c057fbb2021502"
 dependencies = [
  "drm-sys",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2573,22 +2575,22 @@ checksum = "083c57139a99303d842a4cfe1f0fd6483d77d81eda1442be84bcb1a0f737ed96"
 
 [[package]]
 name = "redox-rings"
-version = "0.2.0"
-source = "git+https://gitlab.redox-os.org/redox-os/redox-rings.git#d787c28c2dba79b9325d2a5a3e8c96dce4ebb2eb"
+version = "0.2.1"
+source = "git+https://gitlab.redox-os.org/redox-os/redox-rings.git#f0775f826330ff03e60ee1f33888c9b870a83777"
 dependencies = [
  "bitflags 2.13.2",
- "libredox 0.2.0",
- "redox_syscall 0.9.5",
+ "libredox 0.2.3",
+ "redox_syscall 0.10.0",
  "zerocopy",
 ]
 
 [[package]]
 name = "redox-scheme"
-version = "0.13.0"
-source = "git+https://gitlab.redox-os.org/redox-os/redox-scheme.git#3514d5696fb8cbbe7d517d37d3074d7cd5cfdded"
+version = "0.13.2"
+source = "git+https://gitlab.redox-os.org/redox-os/redox-scheme.git#e9363f16194dfbbe51e3f5655e99cbc760cef3eb"
 dependencies = [
- "libredox 0.2.0",
- "redox_syscall 0.9.5",
+ "libredox 0.2.3",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2598,7 +2600,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19d5e82d50f9c0baa461ece6d4e4cb87efe7b666a9a5c9461fafcae46429e21e"
 dependencies = [
  "bitflags 2.13.2",
- "libredox 0.2.0",
+ "libredox 0.2.3",
 ]
 
 [[package]]
@@ -2620,6 +2622,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd973c57f78f119dcdcc597c41488cf409f26341a478d2fb580bbef1f731819"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "redox_termios"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2633,10 +2644,10 @@ dependencies = [
  "common",
  "fdt",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "qemu-exit",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "redox_termios",
 ]
 
@@ -2709,11 +2720,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2724,11 +2735,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2774,11 +2785,11 @@ dependencies = [
  "bitflags 2.13.2",
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "spin",
 ]
@@ -2787,9 +2798,9 @@ dependencies = [
 name = "scheme-utils"
 version = "0.0.0"
 dependencies = [
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -3194,10 +3205,10 @@ dependencies = [
  "anyhow",
  "daemon",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -3234,7 +3245,7 @@ dependencies = [
  "log",
  "orbclient",
  "plain",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "rehid",
  "smallvec",
  "xhcid",
@@ -3246,7 +3257,7 @@ version = "0.1.0"
 dependencies = [
  "common",
  "log",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "xhcid",
 ]
 
@@ -3257,10 +3268,10 @@ dependencies = [
  "base64 0.23.1",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "plain",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "thiserror",
  "xhcid",
 ]
@@ -3288,11 +3299,11 @@ version = "0.1.0"
 dependencies = [
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "orbclient",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -3314,9 +3325,9 @@ dependencies = [
  "common",
  "daemon",
  "driver-graphics",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -3328,11 +3339,11 @@ dependencies = [
  "daemon",
  "driver-block",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "spin",
  "static_assertions",
  "thiserror",
@@ -3347,12 +3358,12 @@ dependencies = [
  "common",
  "crossbeam-queue",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "plain",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "static_assertions",
  "thiserror",
 ]
@@ -3367,14 +3378,14 @@ dependencies = [
  "daemon",
  "fuse-abi",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "plain",
  "redox-path",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "thiserror",
  "virtio-core",
@@ -3400,11 +3411,11 @@ dependencies = [
  "daemon",
  "driver-graphics",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "static_assertions",
  "virtio-core",
 ]
@@ -3416,11 +3427,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "static_assertions",
  "virtio-core",
 ]
@@ -3674,13 +3685,13 @@ dependencies = [
  "crossbeam-channel",
  "daemon",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "plain",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "regex",
  "scheme-utils",
  "serde",
@@ -3715,9 +3726,9 @@ name = "zerod"
 version = "0.1.0"
 dependencies = [
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 

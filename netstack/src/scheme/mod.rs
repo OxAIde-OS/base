@@ -260,10 +260,7 @@ impl Smolnetd {
             let mut socket_set = self.socket_set.borrow_mut();
 
             loop {
-                // NOT Instant::from(self.timer): smoltcp 0.14 converts a std Instant as "time since an arbitrary
-                // reference", so the creation-time Instant gave a constant timestamp and no smoltcp timer (delayed ACK,
-                // retransmit, ARP retry/expiry, keep-alive) ever expired. (ARM netstack f8b68b70, old-tracker#29)
-                let timestamp = Instant::from(::std::time::Instant::now());
+                let timestamp = Instant::now();
                 if iter_limit == 0 {
                     break MIN_DURATION;
                 }

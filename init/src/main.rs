@@ -94,9 +94,7 @@ fn switch_root(
                                 );
                                 continue;
                             };
-                            config
-                                .envs
-                                .insert(key.to_owned().into(), value.to_owned().into());
+                            config.envs.insert(key.to_owned(), value.to_owned().into());
                         }
                     }
                     Err(err) => {

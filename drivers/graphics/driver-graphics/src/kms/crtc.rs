@@ -120,7 +120,7 @@ pub struct KmsCrtcState<T: GraphicsAdapter> {
 impl<T: GraphicsAdapter> Clone for KmsCrtcState<T> {
     fn clone(&self) -> Self {
         Self {
-            mode: self.mode.clone(),
+            mode: self.mode,
             gamma_lut: self.gamma_lut.clone(), // FIXME is cloning this correct?
             driver_data: self.driver_data.clone(),
         }

@@ -453,6 +453,7 @@ where
     }
 
     /// Issues a single `FUSE_READ` for at most `max_read_len()` bytes of `buf`.
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub async fn read(
         &self,
         nodeid: NodeId,
@@ -495,6 +496,7 @@ where
     }
 
     /// Issues a single `FUSE_WRITE` for at most `max_write_len()` bytes of `data`.
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub async fn write(
         &self,
         nodeid: NodeId,

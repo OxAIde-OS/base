@@ -531,7 +531,7 @@ impl Device {
                 Connector {
                     ddi_idx: ddi.index,
                     ddi_name: ddi.name,
-                    edid: None,
+                    caps: None,
                 },
                 (),
                 &[crtc_id],
@@ -665,7 +665,7 @@ impl Device {
         let ddi = &mut self.ddis[connector.driver_data.ddi_idx];
 
         //TODO: probing repeatedly is causing loss of EDID information
-        if connector.driver_data.edid.is_some() {
+        if connector.driver_data.caps.is_some() {
             return Ok(true);
         }
 
@@ -690,10 +690,16 @@ impl Device {
         }
 
         let tags = ExtensionLibrary::with_standard_handlers();
-        match piaf::parse_edid_owned(&edid_data, &tags) {
+        match piaf::parse_edid(&edid_data, &tags) {
             Ok(edid) => {
-                log::info!("DDI {} EDID from {}: {:?}", ddi.name, source, edid);
-                connector.driver_data.edid = Some(edid);
+                let caps = capabilities_from_edid(&edid, &tags);
+                log::info!(
+                    "DDI {} EDID from {}: {:?}",
+                    ddi.name,
+                    source,
+                    caps.display_name
+                );
+                connector.driver_data.caps = Some(caps);
                 drop(connector);
                 objects.set_connector_edid(connector_id, edid_data.to_vec());
                 Ok(true)
@@ -711,6 +717,33 @@ impl Device {
         }
     }
 
+    fn video_input_from_caps(caps: &piaf::DisplayCapabilities) -> Option<VideoInput> {
+        match caps.video_interface {
+            Some(
+                piaf::VideoInterface::Dvi
+                | piaf::VideoInterface::HdmiA
+                | piaf::VideoInterface::HdmiB,
+            ) => Some(VideoInput::Hdmi),
+            Some(piaf::VideoInterface::DisplayPort) => Some(VideoInput::Dp),
+            Some(other) => {
+                log::warn!("EDID video input {other:?} not supported");
+                None
+            }
+            None => {
+                // undefined interface bits: HDMI VSDB in CTA extension means HDMI
+                let sink_has_hdmi_vsdb = caps
+                    .get_extension_data::<piaf::Cea861Capabilities>(0x02)
+                    .is_some_and(|cea| cea.hdmi_vsdb.is_some());
+                if sink_has_hdmi_vsdb {
+                    log::info!("Fallback to HDMI detection via CEA VSDB");
+                    return Some(VideoInput::Hdmi);
+                }
+                log::warn!("EDID video input not detected");
+                None
+            }
+        }
+    }
+
     pub fn modeset_ddi(
         &mut self,
         objects: &KmsObjects<Self>,
@@ -721,20 +754,6 @@ impl Device {
             log::warn!("DDI {} not found", name);
             return Err(Error::new(EIO));
         };
-
-        let edid_video_input = objects
-            .get_connector(ddi.kms_id.unwrap())
-            .unwrap()
-            .lock()
-            .unwrap()
-            .driver_data
-            .edid
-            .as_ref()
-            .and_then(|parsed| {
-                let library = ExtensionLibrary::with_standard_handlers();
-                let caps = capabilities_from_edid(parsed, &library);
-                caps.video_interface
-            });
 
         // Enable DDI power well
         //TODO: turn off wells later if not used
@@ -947,23 +966,18 @@ impl Device {
 
         if ddi.buf_ctl.read().idle() {
             log::info!("DDI {} idle, will attempt mode setting", ddi.name);
-            //TODO: how to accurately discover input type?
-            //TODO: HDMI often shows up as undefined, do others?
+            let edid_video_input = objects
+                .get_connector(ddi.kms_id.unwrap())?
+                .lock()
+                .unwrap()
+                .driver_data
+                .caps
+                .as_ref()
+                .and_then(Self::video_input_from_caps);
+            //TODO: port type should come from VBT, as i915 does; EDID only tells HDMI from DVI
             let input = match edid_video_input {
-                Some(
-                    piaf::VideoInterface::Dvi
-                    | piaf::VideoInterface::HdmiA
-                    | piaf::VideoInterface::HdmiB,
-                ) => VideoInput::Hdmi,
-                Some(piaf::VideoInterface::DisplayPort) => VideoInput::Dp,
-                Some(other) => {
-                    log::warn!("EDID video input {other:?} not supported");
-                    return Err(Error::new(EIO));
-                }
-                None => {
-                    log::warn!("EDID video input not detected");
-                    return Err(Error::new(EIO));
-                }
+                Some(input) => input,
+                None => return Err(Error::new(EIO)),
             };
             //TODO: DisplayPort modeset not complete
             match modeset(ddi, input) {

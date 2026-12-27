@@ -106,12 +106,13 @@ drm-ffi = "0.9.1"
 drm-fourcc = "2.2.0"
 drm-sys = "0.8.1"
 env_logger = "0.11"
-piaf = "0.7.0"
+display-types = "0.7.1"
+piaf = "0.9.0"
 fdt = "0.2.0-alpha3"
 futures = { version = "0.3", features = ["executor"] }
 libc = "0.2.181"
 log = "0.4"
-libredox = "0.2.0"
+libredox = "0.2.3"
 orbclient = { git = "https://gitlab.redox-os.org/redox-os/orbclient.git" }
 psf-rs = "2.2.0"
 parking_lot = "0.12"
@@ -123,7 +124,7 @@ redox-log = { git = "https://gitlab.redox-os.org/redox-os/redox-log.git" }
 redox-path = "0.4.1"
 # redox-scheme = { version = "0.13.0", default-features = false }
 redox-scheme = { git = "https://gitlab.redox-os.org/redox-os/redox-scheme.git", default-features = false }
-redox_syscall = { version = "0.9.5",  features = ["std"] }
+redox_syscall = { version = "0.10.0", features = ["std"] }
 redox-rings = { git = "https://gitlab.redox-os.org/redox-os/redox-rings.git", features = ["userspace", "sync"] }
 redox_termios = "0.1.4"
 ron = "0.12"

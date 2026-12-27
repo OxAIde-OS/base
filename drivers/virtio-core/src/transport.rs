@@ -36,7 +36,6 @@ pub const fn queue_part_sizes(queue_size: usize) -> (usize, usize, usize) {
     const AVAILABLE_ALIGN: usize = 2;
     const USED_ALIGN: usize = 4;
 
-    let queue_size = queue_size as usize;
     let desc = size_of::<Descriptor>() * queue_size;
 
     // `avail_header`: Size of the available ring header and the footer.
@@ -233,7 +232,7 @@ impl Queue {
         self.available.set_head_idx(0);
 
         // Drain all of the available descriptors.
-        while let Some(_) = self.descriptor_stack.pop() {}
+        while self.descriptor_stack.pop().is_some() {}
 
         // Refill the descriptor stack.
         (0..self.descriptor.len() as u16).for_each(|i| self.descriptor_stack.push(i));
@@ -439,7 +438,7 @@ pub struct Available {
     queue_size: usize,
 }
 
-impl<'a> Available {
+impl Available {
     pub fn ring(&self) -> &AvailableRing {
         unsafe { &*self.mem.as_ptr().cast() }
     }
@@ -499,7 +498,7 @@ impl<'a> Available {
     }
 }
 
-impl<'a> Drop for Available {
+impl Drop for Available {
     fn drop(&mut self) {
         log::warn!(
             "virtio-core: dropping 'available' ring at {:#x}",

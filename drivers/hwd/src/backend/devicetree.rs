@@ -25,13 +25,13 @@ impl DeviceTreeBackend {
         }
         write!(line, "{}", node.name()).unwrap();
         if let Some(compatible) = node.property::<Compatible>() {
-            line.push_str(":");
+            line.push(':');
             for id in compatible.all() {
-                line.push_str(" ");
+                line.push(' ');
                 line.push_str(id);
             }
         }
-        log::debug!("{}", line);
+        log::debug!("{line}");
         for child in node.children() {
             Self::dump(child, level + 1);
         }
@@ -42,17 +42,16 @@ impl Backend for DeviceTreeBackend {
     fn new() -> Result<Self, Box<dyn Error>> {
         let dtb = fs::read("/scheme/kernel.dtb")?;
         // FIXME: cache this parsed result for probing?
-        let _dt =
-            Fdt::new_unaligned(&dtb).map_err(|err| format!("failed to parse dtb: {}", err))?;
+        let _dt = Fdt::new_unaligned(&dtb).map_err(|err| format!("failed to parse dtb: {err}"))?;
         Ok(Self { dtb })
     }
 
     fn probe(&mut self) -> Result<(), Box<dyn Error>> {
         let dt =
-            Fdt::new_unaligned(&self.dtb).map_err(|err| format!("failed to parse dtb: {}", err))?;
+            Fdt::new_unaligned(&self.dtb).map_err(|err| format!("failed to parse dtb: {err}"))?;
         let root = dt
             .find_node("/")
-            .ok_or_else(|| format!("failed to find root node"))?;
+            .ok_or_else(|| "failed to find root node".to_string())?;
         Self::dump(root, 0);
         Ok(())
     }

@@ -82,7 +82,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
                 let mut irq = [0; 8];
                 irq_file.read(&mut irq).unwrap();
                 if unsafe { scheme.adapter().irq() } {
-                    irq_file.write(&mut irq).unwrap();
+                    irq_file.write(&irq).unwrap();
 
                     scheme
                         .notify_readers()

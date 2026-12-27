@@ -82,7 +82,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 if !device.irq() {
                     continue;
                 }
-                irq_file.write(&mut irq).unwrap();
+                irq_file.write(&irq).unwrap();
 
                 readiness_based
                     .poll_all_requests(&mut device)

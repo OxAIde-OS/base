@@ -74,7 +74,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             .expect("fbbootlogd: failed to send log fd to log scheme.");
     }
 
-    let _ = daemon.ready();
+    daemon.ready();
 
     libredox::call::setns(0).expect("fbbootlogd: failed to enter null namespace");
 
@@ -126,8 +126,10 @@ struct Fbbootlog {
 
 impl Fbbootlog {
     fn new() -> Self {
-        let mut config = term::Config::default();
-        config.scrolling_history = 1000;
+        let config = term::Config {
+            scrolling_history: 1000,
+            ..Default::default()
+        };
 
         Self {
             display_map: None,

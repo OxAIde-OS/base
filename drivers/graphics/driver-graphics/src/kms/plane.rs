@@ -108,7 +108,7 @@ impl<T: GraphicsAdapter> Clone for KmsPlaneState<T> {
     fn clone(&self) -> Self {
         Self {
             fb: self.fb.clone(),
-            crtc_id: self.crtc_id.clone(),
+            crtc_id: self.crtc_id,
             src_rect: self.src_rect.clone(),
             crtc_rect: self.crtc_rect.clone(),
             hotspot: self.hotspot,

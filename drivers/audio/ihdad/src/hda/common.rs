@@ -123,7 +123,7 @@ pub struct ConfigurationDefault {
 
 impl ConfigurationDefault {
     pub fn from_u32(value: u32) -> ConfigurationDefault {
-        ConfigurationDefault { value: value }
+        ConfigurationDefault { value }
     }
 
     pub fn color(&self) -> Color {
