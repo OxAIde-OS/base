@@ -91,6 +91,24 @@ fn allocate_aligned_interrupt_vectors(
     alignment: NonZeroU8,
     count: u8,
 ) -> io::Result<Option<(u8, Vec<File>)>> {
+    // The scan below lists the free vectors and then creates them, so another driver starting at the
+    // same time can take one in between (EEXIST). Drop what we reserved and scan again.
+    let mut attempts = 0;
+    loop {
+        match try_allocate_aligned_interrupt_vectors(cpu_id, alignment, count) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn try_allocate_aligned_interrupt_vectors(
+    cpu_id: usize,
+    alignment: NonZeroU8,
+    count: u8,
+) -> io::Result<Option<(u8, Vec<File>)>> {
     let cpu_id = u8::try_from(cpu_id).expect("usize cpu ids not implemented yet");
     if count == 0 {
         return Ok(None);
