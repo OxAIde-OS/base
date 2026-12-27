@@ -3,7 +3,9 @@ use std::str;
 use libredox::flag;
 use scheme_utils::FpathWriter;
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
+use smoltcp::socket::tcp::{
+    Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as SmolTcpState,
+};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 use syscall::{
     self, Error as SyscallError, Result as SyscallResult, EACCES, EADDRINUSE, EINVAL, EISCONN,
@@ -72,25 +74,13 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         self.can_send()
     }
 
-    fn can_recv(&mut self, data: &Self::DataT) -> bool {
-        if let Some(endpoint) = *data {
-            // A listening handle whose smoltcp socket fell back to Closed (a connection aborted before it
-            // was accepted can leave it there) would refuse every new SYN: listen again.
-            relisten_if_closed(self, endpoint);
-        }
-        if data.is_some() {
-            // A listening handle: readable once a connection is waiting
-            // to be accepted. (Reporting it readable all the time made
-            // sshd spin poll/accept/EAGAIN with netstack at full CPU.)
-            return self.is_active();
-        }
+    fn can_recv(&mut self, _data: &Self::DataT) -> bool {
         smoltcp::socket::tcp::Socket::can_recv(self)
     }
 
     fn close_graceful(&mut self) -> bool {
-        use smoltcp::socket::tcp::State;
         match smoltcp::socket::tcp::Socket::state(self) {
-            State::Closed | State::TimeWait => false,
+            SmolTcpState::Closed | SmolTcpState::TimeWait => false,
             _ => {
                 // send our FIN so the peer sees EOF instead of waiting forever
                 smoltcp::socket::tcp::Socket::close(self);
@@ -100,10 +90,9 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
     }
 
     fn is_dead(&self) -> bool {
-        use smoltcp::socket::tcp::State;
         matches!(
             smoltcp::socket::tcp::Socket::state(self),
-            State::Closed | State::TimeWait
+            SmolTcpState::Closed | SmolTcpState::TimeWait
         )
     }
 
@@ -111,8 +100,8 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         self.may_recv()
     }
 
-    fn at_eof(&self, data: &Self::DataT) -> bool {
-        data.is_none() && !self.may_recv() && !handshaking(self)
+    fn at_eof(&self, _data: &Self::DataT) -> bool {
+        !self.may_recv() && !handshaking(self)
     }
 
     fn hop_limit(&self) -> u8 {
@@ -274,14 +263,17 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
                 events.set(
                     EventFlags::EVENT_READ,
                     self.can_recv(data) /* non-empty RX buffer and RX half of the full-duplex connection is open */
-                        || !self.may_recv(), /* FIN is passed to the application as an EOF from read */
+                        || (!self.may_recv() && !handshaking(self)), /* FIN is passed to the application as an EOF from read */
                 );
                 events.set(
                     EventFlags::EVENT_WRITE,
                     self.can_send(), /* non-full TX buffer and TX half of the full-duplex connection is open */
                 );
             }
-            TcpState::Listening { .. } => {
+            TcpState::Listening { local_endpoint } => {
+                // A listening handle whose smoltcp socket fell back to Closed (a connection aborted before it
+                // was accepted can leave it there) would refuse every new SYN: listen again.
+                relisten_if_closed(self, local_endpoint);
                 events.set(
                     EventFlags::EVENT_READ,
                     self.is_active(), /* ESTABLISHED */
@@ -404,7 +396,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
 
                     {
                         let mut socket = socket_set.get_mut::<TcpSocket>(socket_handle);
-                        relisten_if_closed(&mut *socket, listen_enpoint);
+                        relisten_if_closed(&mut *socket, local_endpoint);
                     }
                     if !is_active {
                         // Socket listening but no connection received
@@ -623,12 +615,15 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
 /// but is not at EOF: a read must wait for ESTABLISHED. accept() already hands out a SYN-RECEIVED socket
 /// (`is_active()`), and a read that follows at once (fast CPU/NIC) used to see `!may_recv()` and return 0.
 fn handshaking(socket: &TcpSocket) -> bool {
-    matches!(socket.state(), TcpState::SynReceived | TcpState::SynSent)
+    matches!(
+        socket.state(),
+        SmolTcpState::SynReceived | SmolTcpState::SynSent
+    )
 }
 
-/// Put a listener's socket back into LISTEN if it was closed under it (aborted connection), see `can_recv`.
+/// Put a listener's socket back into LISTEN if it was closed under it (aborted connection).
 fn relisten_if_closed(socket: &mut TcpSocket<'_>, endpoint: IpListenEndpoint) {
-    if socket.state() == TcpState::Closed {
+    if socket.state() == SmolTcpState::Closed {
         log::warn!("tcp: listener on {} was closed, listening again", endpoint);
         let _ = socket.listen(endpoint);
     }

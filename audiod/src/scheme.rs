@@ -266,6 +266,10 @@ impl SchemeSync for AudioScheme {
                 stat.st_mode = syscall::MODE_FILE | 0o666;
                 stat.st_size = format!("{}", inner.volume).len() as u64;
             }
+            Handle::Sink => {
+                stat.st_mode = syscall::MODE_FILE | 0o666;
+                stat.st_size = 0;
+            }
         }
         Ok(())
     }
