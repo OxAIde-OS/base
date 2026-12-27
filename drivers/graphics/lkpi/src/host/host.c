@@ -783,13 +783,21 @@ holder_map(void *dst, const void *hva, unsigned long size)
 	return 0;
 }
 
-/* munmap of a range that may hold borrowed (holder-backed) pages. */
+/*
+ * Give back a range that may hold borrowed (holder-backed) pages, together with its holder side.
+ * The local addresses stay reserved (PROT_NONE) until the holder range is gone: if the range were
+ * unmapped first, another thread's reserve could be handed the same addresses and holder_alloc its
+ * own range there, and our late holder_free would then eat that thread's pages (#58).
+ */
 static void
-local_unmap(void *va, unsigned long size)
+local_and_holder_free(void *va, unsigned long size, int free_holder)
 {
 	holder_lock();
-	munmap(va, size);
+	(void)mmap(va, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	pthread_mutex_unlock(&holder_mtx);
+	if (free_holder)
+		holder_free(va, size);
+	munmap(va, size);
 }
 
 void *
@@ -817,8 +825,7 @@ lkpi_host_dma_alloc(unsigned long size, unsigned long long *phys)
 		}
 	}
 	if (holder_map(va, va, size) != 0 || (*phys = lkpi_host_virt_to_phys(va)) == ~0ULL) {
-		local_unmap(va, size);
-		holder_free(va, size);
+		local_and_holder_free(va, size, 1);
 		return NULL;
 	}
 	return va;
@@ -830,8 +837,7 @@ lkpi_host_dma_free(void *va, unsigned long size)
 	if (va == NULL)
 		return;
 	size = (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
-	local_unmap(va, size);
-	holder_free(va, size);
+	local_and_holder_free(va, size, 1);
 }
 
 int
@@ -880,14 +886,12 @@ void
 lkpi_host_unreserve(void *va, unsigned long size)
 {
 	size = (size + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
-	local_unmap(va, size);
 	/*
 	 * A reservation can still have pages from lkpi_host_map_zeroed_fixed
 	 * (a shmem object freed whole): free their holder side too, or a later
 	 * allocation reusing these addresses fails in the holder.
 	 */
-	if (holder_ready())
-		holder_free(va, size);
+	local_and_holder_free(va, size, holder_ready());
 }
 
 void *
