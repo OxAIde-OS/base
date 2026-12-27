@@ -76,8 +76,6 @@ impl Router {
             if dev.is_remote() && !self.sweep && !self.pending.iter().any(|n| n == dev.name()) {
                 continue;
             }
-            // The event is the "driver has frames" signal: let recv() read it again.
-            dev.rearm();
 
             loop {
                 if self.rx_buffer.is_full() {
@@ -97,10 +95,6 @@ impl Router {
                     .expect("We checked if it was full")
                     .copy_from_slice(buf);
             }
-        }
-        // ARP replies and the like produced while reading.
-        for dev in self.devices.borrow_mut().iter_mut() {
-            dev.flush();
         }
         // Keep the request if the router RX buffer was full: the device still holds packets.
         if !self.rx_buffer.is_full() {

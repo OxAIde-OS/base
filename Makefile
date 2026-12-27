@@ -12,12 +12,12 @@ SYSROOT ?= $(shell pwd)/target/$(TARGET)/sysroot
 TARGET_DIR = $(BUILD_DIR)/$(TARGET)/$(BUILD_TYPE)
 BUILD_FLAGS +=  --target-dir $(BUILD_DIR)
 
-INITFS_BINS = ipcd init logd ramfs randd udsd zerod \
+INITFS_BINS = ipcd init libc-try logd ramfs randd udsd zerod \
 	acpid fbbootlogd hwd inputd lived \
 	pcid pcid-spawner rtcd vesad
 # xhcid + usbhubd + usbscsid: a USB disk (the SP3's SD card) can be the root.
 INITFS_DRIVERS_BINS = nvmed virtio-blkd virtio-gpud xhcid usbhubd usbscsid
-BASE_BINS = btctl fbcond getty inputd pcid pcid-spawner backlight battery netlogd redoxerd audiod dhcpd ptyd netstack nbdd netbench usbctl
+BASE_BINS = btctl tcowd pciprobe fbcond getty inputd pcid pcid-spawner backlight battery netlogd redoxerd audiod dhcpd ptyd netstack nbdd netbench usbctl
 DRIVERS_BINS = axged cdcecmd smscd lan75xxd btusbd mrvl8897d wilcd i2chidd e1000d ihdad ihdgd ixgbed rtl8139d rtl8168d \
 	usbhidd usbhubd usbscsid virtio-netd xhcid dwc2d
 SELFTEST_DIRS := $(patsubst selftests/%/Cargo.toml,%,$(wildcard selftests/*/Cargo.toml))

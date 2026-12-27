@@ -222,7 +222,6 @@ impl Smolnetd {
             self.last_sweep = ::std::time::Instant::now();
             self.router_device.get_mut().sweep = true;
         }
-        self.tcp_scheme.reap_lingering();
         self.poll()?;
         Ok(())
     }
@@ -233,9 +232,8 @@ impl Smolnetd {
     }
 
     /// Make sure a time event fires within `timeout`. Every poll calls this, whatever event caused it: smoltcp's
-    /// timers (delayed ACK, retransmit, zero-window probe) are armed by packet and scheme events, and the one-shot
-    /// time scheme timer used to be re-armed only from the time event itself, so a deadline created by another event
-    /// waited for the previously registered wake-up (up to MAX_CHECK_TIMEOUT).
+    /// timers (delayed ACK, retransmit, zero-window probe, ARP retries) are armed by packet and scheme events, and the
+    /// one-shot time scheme timer used to be re-armed only from the time event itself.
     fn arm_timer(&mut self, timeout: Duration) -> Result<()> {
         let mut time = TimeSpec::default();
         if self.time_file.read(&mut time)? < size_of::<TimeSpec>() {
@@ -266,10 +264,7 @@ impl Smolnetd {
             let mut socket_set = self.socket_set.borrow_mut();
 
             loop {
-                // NOT Instant::from(self.timer): smoltcp 0.14 converts a std Instant as "time since an arbitrary reference",
-                // so the creation-time Instant gave a constant timestamp and no smoltcp timer (delayed ACK, retransmit,
-                // zero-window probe, keep-alive) ever expired.
-                let timestamp = Instant::from(::std::time::Instant::now());
+                let timestamp = Instant::now();
                 if iter_limit == 0 {
                     break MIN_DURATION;
                 }
@@ -310,10 +305,7 @@ impl Smolnetd {
             ::std::cmp::max(Smolnetd::MIN_CHECK_TIMEOUT, timeout),
             Smolnetd::MAX_CHECK_TIMEOUT,
         );
-        {
-            let _p = crate::prof::span(crate::prof::S::Arm);
-            self.arm_timer(timeout)?;
-        }
+        self.arm_timer(timeout)?;
         Ok(timeout)
     }
 
@@ -557,6 +549,7 @@ where
 
     #[expect(clippy::useless_conversion, reason = "cur_time.tv_nsec is i32 on i586")]
     pub fn notify_sockets(&mut self) -> Result<()> {
+        self.scheme.reap_lingering();
         let cur_time = libredox::call::clock_gettime(flag::CLOCK_MONOTONIC)
             .map_err(|e| Error::from_syscall_error(e.into(), "Can't get time"))?;
 

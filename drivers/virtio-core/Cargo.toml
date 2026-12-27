@@ -16,6 +16,7 @@ futures.workspace = true
 crossbeam-queue = "0.3.8"
 
 redox_event.workspace = true
+plain.workspace = true
 
 common = { path = "../common" }
 pcid = { path = "../pcid" }

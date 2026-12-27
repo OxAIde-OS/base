@@ -99,9 +99,7 @@ impl GraphicsAdapter for FbAdapter {
         framebuffer.ptr.as_ptr().cast::<u8>()
     }
 
-    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {
-        ()
-    }
+    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {}
 
     fn set_crtc(
         &mut self,

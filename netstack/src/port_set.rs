@@ -4,7 +4,7 @@ pub struct PortSet {
     from: u16,
     range: u16,
     next: u16,
-    ports: BTreeMap<u16, usize>,
+    ports: BTreeMap<u16 /* port */, usize /* refcnt */>,
 }
 
 impl PortSet {

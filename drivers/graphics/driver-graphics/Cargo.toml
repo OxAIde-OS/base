@@ -7,6 +7,7 @@ edition = "2024"
 [dependencies]
 drm-fourcc.workspace = true
 drm-sys.workspace = true
+display-types.workspace = true
 piaf.workspace = true
 log.workspace = true
 redox-ioctl.workspace = true

@@ -155,11 +155,24 @@ fn serve(scheme_name: &str, unique: String) -> ! {
     log::info!("i915d: serving {scheme_name}");
     lid::spawn_watcher();
     scheme.tick().expect("i915d: scheme");
+    let mut eintr_streak: u64 = 0;
     loop {
         let event = match event_queue.next_event() {
-            Ok(e) => e,
+            Ok(e) => {
+                eintr_streak = 0;
+                e
+            }
             // A signal (e.g. a child or timer) interrupted the wait.
-            Err(e) if e.errno() == syscall::EINTR => continue,
+            Err(e) if e.errno() == syscall::EINTR => {
+                eintr_streak += 1;
+                if eintr_streak == 1000 || eintr_streak % 100_000 == 0 {
+                    log::warn!("i915d: display event queue returned EINTR {eintr_streak} times in a row (tight loop); backing off");
+                }
+                if eintr_streak > 100 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                continue;
+            }
             Err(e) => panic!("i915d: event queue: {e}"),
         };
         match event.user_data {

@@ -1,6 +1,5 @@
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
-use std::usize;
 
 use event::{user_data, EventQueue};
 use pcid_interface::PciFunctionHandle;
@@ -91,7 +90,7 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
                 if !device.irq() {
                     continue;
                 }
-                irq_file.write(&mut irq).unwrap();
+                irq_file.write(&irq).unwrap();
 
                 readiness_based
                     .poll_all_requests(&mut device)

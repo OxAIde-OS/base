@@ -8,9 +8,9 @@ use crate::kms::plane::KmsPlaneType;
 use crate::{DrmHandle, GraphicsAdapter, VtState};
 
 pub(super) fn get_plane_res<T: GraphicsAdapter>(
-    adapter: &mut T,
-    objects: &mut KmsObjects<T>,
-    handle: &mut DrmHandle<T>,
+    adapter: &T,
+    objects: &KmsObjects<T>,
+    handle: &DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmModeGetPlaneRes<'_>,
 ) -> Result<usize, Error> {
     let ids = objects
@@ -45,10 +45,10 @@ pub(super) fn get_plane_res<T: GraphicsAdapter>(
 
 pub(super) fn set_plane<T: GraphicsAdapter>(
     adapter: &mut T,
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeSetPlane<'_>,
 ) -> Result<usize, Error> {
     let plane_id = KmsObjectId(data.plane_id());
@@ -76,21 +76,21 @@ pub(super) fn set_plane<T: GraphicsAdapter>(
         height: data.src_h(),
     };
     new_state.crtc_rect = KmsRect {
-        x: data.crtc_x() as i32,
-        y: data.crtc_y() as i32,
+        x: data.crtc_x(),
+        y: data.crtc_y(),
         width: data.crtc_w(),
         height: data.crtc_h(),
     };
 
     if handle.vt == active_vt {
-        adapter.set_plane(&objects, plane, new_state.clone(), None)?;
+        adapter.set_plane(objects, plane, new_state.clone(), None)?;
     }
 
     Ok(0)
 }
 
 pub(super) fn get_plane<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     mut data: redox_ioctl::drm::DrmModeGetPlane<'_>,
 ) -> Result<usize, Error> {
     let plane = objects.get_plane(KmsObjectId(data.plane_id())).unwrap();

@@ -97,7 +97,6 @@ impl<'a> Transactional for GmbusPinPair<'a> {
                                         "timeout on GMBUS read 0x{:08x}",
                                         self.regs[2].read()
                                     );
-                                    ()
                                 })?;
                             }
                         }
@@ -121,7 +120,6 @@ impl<'a> Transactional for GmbusPinPair<'a> {
         while self.regs[2].readf(GMBUS2_ACTIVE) {
             timeout.run().map_err(|()| {
                 log::debug!("timeout on GMBUS active 0x{:08x}", self.regs[2].read());
-                ()
             })?;
         }
 

@@ -29,9 +29,9 @@ use crate::utils::VolatileCell;
 /// [4.1.4 Virtio Structure PCI Capabilities](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html#x1-1240004)
 #[derive(Debug, Copy, Clone)]
 #[repr(C, packed)]
-pub struct PciCapability {
+pub struct VirtioPciCap {
     /// Identifies the structure.
-    pub cfg_type: CfgType,
+    pub cfg_type: u8,
     /// Where to find it.
     pub bar: u8,
     /// Multiple capabilities of the same type.
@@ -44,9 +44,11 @@ pub struct PciCapability {
     pub length: u32,
 }
 
+unsafe impl plain::Plain for VirtioPciCap {}
+
 // The size of `PciCapability` is 13 bytes since the generic
 // PCI fields are *not* included.
-const_assert_eq!(size_of::<PciCapability>(), 13);
+const_assert_eq!(size_of::<VirtioPciCap>(), 13);
 
 #[derive(Debug, Copy, Clone)]
 #[repr(u8)]
@@ -68,6 +70,21 @@ pub enum CfgType {
 }
 
 const_assert_eq!(size_of::<CfgType>(), 1);
+
+impl CfgType {
+    pub fn try_from_raw(raw: u8) -> Option<Self> {
+        Some(match raw {
+            1 => Self::Common,
+            2 => Self::Notify,
+            3 => Self::Isr,
+            4 => Self::Device,
+            5 => Self::PciConfig,
+            8 => Self::SharedMemory,
+            9 => Self::Vendor,
+            _ => return None,
+        })
+    }
+}
 
 #[derive(Debug)]
 #[repr(C)]
@@ -159,19 +176,21 @@ const_assert_eq!(size_of::<CommonCfg>(), 64);
 
 #[derive(Debug, Copy, Clone)]
 #[repr(C, packed)]
-pub struct PciCapabilityNotify {
-    pub cap: PciCapability,
+pub struct VirtioPciNotifyCap {
+    pub cap: VirtioPciCap,
     /// Multiplier for queue_notify_off.
     notify_off_multiplier: u32,
 }
 
-impl PciCapabilityNotify {
+unsafe impl plain::Plain for VirtioPciNotifyCap {}
+
+impl VirtioPciNotifyCap {
     pub fn notify_off_multiplier(&self) -> u32 {
         self.notify_off_multiplier
     }
 }
 
-const_assert_eq!(size_of::<PciCapabilityNotify>(), 17);
+const_assert_eq!(size_of::<VirtioPciNotifyCap>(), 17);
 
 /// Vector value used to disable MSI for queue
 pub const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;

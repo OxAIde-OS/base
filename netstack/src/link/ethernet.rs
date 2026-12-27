@@ -45,17 +45,6 @@ pub struct EthernetLink {
     ip_address: Option<Ipv4Cidr>,
     /// Consecutive read/write errors other than "would block".
     errors: u32,
-    /// The driver offers the "batch" scheme path: reads return several frames ([u16 le len][frame]...) and writes
-    /// take the same framing, so the scheme round trip is paid per batch, not per frame.
-    batch: bool,
-    rx_batch: Vec<u8>,
-    rx_len: usize,
-    rx_pos: usize,
-    /// The last batch read left room in the buffer, so the driver had no more frames at that moment. Until an event
-    /// or a sweep re-arms the link (`rearm`), `recv()` does not read again: the driver posts a scheme event for
-    /// every frame that arrives after its read was served (its tick checks the queue after serving requests).
-    rx_drained: bool,
-    tx_batch: Vec<u8>,
 }
 
 impl EthernetLink {
@@ -94,73 +83,6 @@ impl EthernetLink {
             arp_state: Default::default(),
             neighbor_cache: Default::default(),
             errors: 0,
-            batch: false,
-            rx_batch: Vec::new(),
-            rx_len: 0,
-            rx_pos: 0,
-            rx_drained: false,
-            tx_batch: Vec::new(),
-        }
-    }
-
-    /// Switch to the driver's batch framing (the file must be the driver's "batch" path).
-    pub fn set_batch(&mut self) {
-        self.batch = true;
-        self.rx_batch = vec![0u8; Self::BATCH_BUF];
-        self.tx_batch = Vec::with_capacity(Self::BATCH_BUF);
-    }
-
-    const BATCH_BUF: usize = 64 * 1024;
-
-    /// Read one frame into `buf` (Err(WouldBlock) when the driver has none). Non-batch only.
-    fn read_frame(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        self.network_file.read(buf).map(|_| ())
-    }
-
-    /// The next frame of the driver's batch as a range of `rx_batch`, reading a new batch when the current one
-    /// is used up (Err(WouldBlock) when the driver has none). Frames are processed in place: no copy out of the
-    /// batch (the driver and the netstack share the [u16 le len][frame]... layout).
-    fn next_batch_frame(&mut self) -> std::io::Result<(usize, usize)> {
-        loop {
-            if self.rx_pos + 2 <= self.rx_len {
-                let len = u16::from_le_bytes([self.rx_batch[self.rx_pos], self.rx_batch[self.rx_pos + 1]]) as usize;
-                let start = self.rx_pos + 2;
-                if start + len > self.rx_len {
-                    // Truncated batch: drop the rest.
-                    self.rx_pos = self.rx_len;
-                    continue;
-                }
-                self.rx_pos = start + len;
-                crate::prof::add(crate::prof::S::XRxFrames, 1);
-                return Ok((start, len.min(Self::MTU)));
-            }
-            if self.rx_drained {
-                return Err(std::io::Error::from(ErrorKind::WouldBlock));
-            }
-            crate::prof::ev(crate::prof::E::NReadStart);
-            let res = {
-                let mut _p = crate::prof::span(crate::prof::S::ReadSys);
-                let r = self.network_file.read(&mut self.rx_batch);
-                if !matches!(r, Ok(n) if n > 0) {
-                    _p.retag(crate::prof::S::ReadEmpty);
-                }
-                r
-            };
-            crate::prof::ev(crate::prof::E::NReadEnd);
-            if matches!(&res, Err(e) if e.kind() == ErrorKind::WouldBlock) {
-                self.rx_drained = true;
-            }
-            let n = res?;
-            crate::prof::add(crate::prof::S::XRxBatches, 1);
-            crate::prof::add(crate::prof::S::XRxBytes, n as u64);
-            self.rx_len = n;
-            self.rx_pos = 0;
-            // The driver stops filling when fewer than a max frame (2 + 2048) bytes remain: more room than that
-            // means it ran out of frames.
-            self.rx_drained = n + 2 + 2048 <= Self::BATCH_BUF;
-            if n == 0 {
-                return Err(std::io::Error::from(ErrorKind::WouldBlock));
-            }
         }
     }
 
@@ -202,7 +124,6 @@ impl EthernetLink {
 
         f(frame.payload_mut());
 
-        crate::lat::frame("n_tx", &self.output_buffer);
         match self.network_file.write_all(&self.output_buffer) {
             Ok(()) => self.errors = 0,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -532,7 +453,6 @@ impl LinkDevice for EthernetLink {
                 return None;
             }
             self.errors = 0;
-            crate::lat::frame("n_rd", &input_buffer[..]);
             let packet = EthernetFrame::new_unchecked(&input_buffer[..]);
             let Ok(repr) = EthernetRepr::parse(&packet) else {
                 debug!("Dropped incomming frame on {} (Malformed)", self.name);
@@ -565,10 +485,6 @@ impl LinkDevice for EthernetLink {
 
     fn is_remote(&self) -> bool {
         true
-    }
-
-    fn rearm(&mut self) {
-        self.rx_drained = false;
     }
 
     fn can_recv(&self) -> bool {

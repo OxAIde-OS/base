@@ -94,8 +94,8 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
                 .unwrap();
             data.set_encoders_ptr(&[connector.encoder_id.0]);
             data.set_modes_ptr(&connector.modes);
-            data.set_connector_type(data.connector_type());
-            data.set_connector_type_id(data.connector_type_id());
+            data.set_connector_type(connector.connector_type);
+            data.set_connector_type_id(connector.connector_type_id);
             data.set_connection(connector.connection as u32);
             data.set_mm_width(connector.mm_width);
             data.set_mm_height(connector.mm_height);
@@ -139,7 +139,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
             handle
                 .buffers
                 .insert(handle.next_buffer_id, Arc::new(buffer));
-            data.set_handle(handle.next_buffer_id as u32);
+            data.set_handle(handle.next_buffer_id);
             Ok(0)
         }),
         ipc::MODE_MAP_DUMB => ipc::DrmModeMapDumb::with(payload, |mut data| {
@@ -199,7 +199,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
             Ok(0)
         }),
 
-        _ => return Err(Error::new(EINVAL)),
+        _ => Err(Error::new(EINVAL)),
     }
 }
 
@@ -226,6 +226,6 @@ pub(crate) fn call_ioctl_handles<T: GraphicsAdapter>(
             Ok(handle.next_buffer_id as usize)
         }
 
-        _ => return Err(Error::new(EINVAL)),
+        _ => Err(Error::new(EINVAL)),
     }
 }

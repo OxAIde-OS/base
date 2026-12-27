@@ -36,11 +36,8 @@ impl<'a> DriverHandler<'a> {
         #[forbid(non_exhaustive_omitted_patterns)]
         match request {
             PcidClientRequest::EnableDevice => {
-                self.func.legacy_interrupt_line = crate::enable_function(
-                    &self.pcie,
-                    &mut self.endpoint_header,
-                    &mut self.capabilities,
-                );
+                self.func.legacy_interrupt_line =
+                    crate::enable_function(self.pcie, self.endpoint_header, self.capabilities);
 
                 PcidClientResponse::EnabledDevice
             }
@@ -230,10 +227,7 @@ impl<'a> DriverHandler<'a> {
                             }
                             info.set_message_info(
                                 message_addr,
-                                message_addr_and_data
-                                    .data
-                                    .try_into()
-                                    .expect("pcid: MSI message data too big"),
+                                message_addr_and_data.data,
                                 self.pcie,
                             );
                         }
@@ -242,9 +236,9 @@ impl<'a> DriverHandler<'a> {
                         }
                         PcidClientResponse::SetFeatureInfo(PciFeature::Msi)
                     } else {
-                        return PcidClientResponse::Error(
-                            PcidServerResponseError::NonexistentFeature(PciFeature::Msi),
-                        );
+                        PcidClientResponse::Error(PcidServerResponseError::NonexistentFeature(
+                            PciFeature::Msi,
+                        ))
                     }
                 }
                 SetFeatureInfo::MsiX { function_mask } => {
@@ -261,22 +255,22 @@ impl<'a> DriverHandler<'a> {
                         }
                         PcidClientResponse::SetFeatureInfo(PciFeature::MsiX)
                     } else {
-                        return PcidClientResponse::Error(
-                            PcidServerResponseError::NonexistentFeature(PciFeature::MsiX),
-                        );
+                        PcidClientResponse::Error(PcidServerResponseError::NonexistentFeature(
+                            PciFeature::MsiX,
+                        ))
                     }
                 }
                 _ => unreachable!(),
             },
             PcidClientRequest::ReadConfig(offset) => {
                 let value = unsafe { self.pcie.read(self.func.addr, offset) };
-                return PcidClientResponse::ReadConfig(value);
+                PcidClientResponse::ReadConfig(value)
             }
             PcidClientRequest::WriteConfig(offset, value) => {
                 unsafe {
                     self.pcie.write(self.func.addr, offset, value);
                 }
-                return PcidClientResponse::WriteConfig;
+                PcidClientResponse::WriteConfig
             }
             _ => unreachable!(),
         }

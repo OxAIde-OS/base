@@ -6,4 +6,6 @@ requires_weak = ["40_drivers.target"]
 cmd = "redoxfs"
 args = ["--uuid" ,"$REDOXFS_UUID", "file", "$REDOXFS_BLOCK"]
 inherit_envs = ["REDOXFS_PASSWORD_ADDR", "REDOXFS_PASSWORD_SIZE"]
+# block cache size in MB (redoxfs default 16); the SP3 reads 20-35 MB binaries from an SD card
+envs = { REDOXFS_CACHE_MB = "256" }
 type = "oneshot"

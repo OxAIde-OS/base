@@ -10,7 +10,7 @@ use crate::kms::objects::{KmsObjectId, KmsObjects};
 use crate::{DrmHandle, GraphicsAdapter, VtState};
 
 pub(super) fn get_crtc<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     mut data: redox_ioctl::drm::DrmModeCrtc<'_>,
 ) -> Result<usize, Error> {
     let crtc = objects.get_crtc(KmsObjectId(data.crtc_id()))?;
@@ -37,10 +37,10 @@ pub(super) fn get_crtc<T: GraphicsAdapter>(
 
 pub(super) fn set_crtc<T: GraphicsAdapter>(
     adapter: &mut T,
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeCrtc<'_>,
 ) -> Result<usize, Error> {
     let crtc_id = KmsObjectId(data.crtc_id());
@@ -66,6 +66,19 @@ pub(super) fn set_crtc<T: GraphicsAdapter>(
         None
     };
 
+    // Per-frame under GPU compositing: only the first calls are worth logging.
+    static SETCRTC_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SETCRTC_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+    log::info!(
+        "driver-graphics: SETCRTC kms crtc {} fb {} mode {:?} connectors {:?} (handle vt {}, active vt {})",
+        crtc_id.0,
+        data.fb_id(),
+        mode.as_ref().map(|m| (m.hdisplay, m.vdisplay)),
+        connector_ids.iter().map(|c| c.0).collect::<Vec<_>>(),
+        handle.vt,
+        active_vt
+    );
+    }
     let plane = objects.get_plane(crtc.primary_plane)?;
     let vt_state = vts.get_mut(&handle.vt).unwrap();
     let new_crtc_state = &mut vt_state.crtc_state[crtc.crtc_index as usize];
@@ -85,8 +98,8 @@ pub(super) fn set_crtc<T: GraphicsAdapter>(
             connector.state = vt_state.connector_state[connector.connector_index].clone();
             // FIXME adapter.set_connector()?
         }
-        adapter.set_crtc(&objects, crtc, new_crtc_state.clone(), &connector_ids)?;
-        adapter.set_plane(&objects, plane, new_plane_state.clone(), None)?;
+        adapter.set_crtc(objects, crtc, new_crtc_state.clone(), &connector_ids)?;
+        adapter.set_plane(objects, plane, new_plane_state.clone(), None)?;
     }
 
     Ok(0)
@@ -96,7 +109,7 @@ pub(super) fn set_gamma<T: GraphicsAdapter>(
     adapter: &mut T,
     objects: &mut KmsObjects<T>,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeCrtcLut<'_>,
 ) -> Result<usize, Error> {
     let crtc = objects.get_crtc(KmsObjectId(data.crtc_id()))?;
@@ -140,7 +153,7 @@ pub(super) fn set_gamma<T: GraphicsAdapter>(
     let crtc = objects.get_crtc(crtc_id)?;
     let connectors = objects
         .connector_ids()
-        .into_iter()
+        .iter()
         .copied()
         .filter(|&connector_id| {
             objects

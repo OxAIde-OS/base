@@ -1,11 +1,12 @@
 //! The audio daemon for RedoxOS.
 use std::mem::MaybeUninit;
 use std::ptr::addr_of_mut;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::{process, thread};
 
 use anyhow::Context;
-use audiod::AudioChunk;
+use audiod::{AudioChunk, HW_BUFFER_SIZE, NUM_SUB_BUFFS};
 use daemon::SchemeDaemon;
 use ioslice::IoSlice;
 use libredox::error::Result;
@@ -13,7 +14,7 @@ use libredox::{flag, Fd};
 use redox_scheme::Socket;
 use scheme_utils::ReadinessBased;
 
-use self::scheme::{AudioScheme, AudioSchemeInner};
+use self::scheme::AudioScheme;
 
 mod scheme;
 
@@ -23,13 +24,10 @@ extern "C" fn sigusr_handler(_sig: usize) {}
     dead_code,
     reason = "temporarily unused until crackling fixed when using ring"
 )]
-fn uring_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, shm_fd: Fd) -> Result<()> {
+fn uring_thread(scheme: AudioScheme, pid: usize, shm_fd: Fd) -> Result<()> {
     let mut ring = redox_rings::user::Producer::<AudioChunk>::from_fd(shm_fd, false, None)?;
     loop {
-        let buffer = {
-            let mut inner = inner_mutex.lock().unwrap();
-            inner.buffer()
-        };
+        let buffer = { scheme.inner.lock().unwrap().buffer() };
         // Wake up the scheme thread
         libredox::call::kill(pid, libredox::flag::SIGUSR1 as u32)?;
 
@@ -46,24 +44,29 @@ fn uring_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, shm_fd: F
     }
 }
 
-fn scheme_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, hw_file: Fd) -> Result<()> {
+fn scheme_thread(scheme: AudioScheme, pid: usize, hw_file: Fd) -> Result<()> {
+    // samples left before silence
+    let mut trailing_silence: usize = 0;
     let silence = [0u8; std::mem::size_of::<AudioChunk>()];
     let mut hw_silenced = false;
+
     loop {
-        // With a sink reader (Bluetooth) the mix goes there, paced by the
-        // reader; the hardware ring is filled with silence once (it loops
-        // its last blocks when not fed).
-        let routed = inner_mutex.lock().unwrap().sink.is_some();
+        // With a sink reader (Bluetooth) the mix goes there, paced by the reader; the hardware ring
+        // is filled with silence once (it loops its last blocks when not fed).
+        let routed = scheme.inner.lock().unwrap().sink.is_some();
         if routed {
             if !hw_silenced {
-                for _ in 0..audiod::NUM_SUB_BUFFS + 1 {
+                for _ in 0..NUM_SUB_BUFFS + 1 {
                     hw_file.write(&silence)?;
                 }
                 hw_silenced = true;
             }
             let pushed = {
-                let mut inner = inner_mutex.lock().unwrap();
-                let full = inner.sink.as_ref().map_or(true, |s| s.1.len() >= scheme::SINK_QUEUE_CHUNKS);
+                let mut inner = scheme.inner.lock().unwrap();
+                let full = inner
+                    .sink
+                    .as_ref()
+                    .map_or(true, |s| s.1.len() >= scheme::SINK_QUEUE_CHUNKS);
                 if full {
                     false
                 } else {
@@ -84,12 +87,24 @@ fn scheme_thread(inner_mutex: Arc<Mutex<AudioSchemeInner>>, pid: usize, hw_file:
         }
         hw_silenced = false;
 
-        let buffer = {
-            let mut inner = inner_mutex.lock().unwrap();
-            inner.buffer()
+        let (buffer, drained) = {
+            let mut inner = scheme.inner.lock().unwrap();
+            while !inner.has_samples() && trailing_silence == 0 {
+                inner = scheme.cvar.wait(inner).unwrap();
+            }
+
+            if inner.has_samples() {
+                trailing_silence = NUM_SUB_BUFFS;
+                (inner.buffer(), true)
+            } else {
+                trailing_silence -= 1;
+                ([(0i16, 0i16); HW_BUFFER_SIZE], false)
+            }
         };
-        // Wake up the scheme thread
-        libredox::call::kill(pid, libredox::flag::SIGUSR1 as u32)?;
+
+        if drained && scheme.has_blocked_writers.load(Ordering::Acquire) {
+            libredox::call::kill(pid, libredox::flag::SIGUSR1 as u32)?;
+        }
 
         let buffer_u8 = unsafe {
             core::slice::from_raw_parts(buffer.as_ptr() as *const u8, size_of_val(&buffer))
@@ -131,15 +146,14 @@ fn daemon(daemon: SchemeDaemon) -> anyhow::Result<()> {
     libredox::call::setns(ns).context("failed to set namespace")?;
 
     // Spawn a thread to mix and send audio data
-    let inner_thread = scheme.inner.clone();
-
-    let _join_handle = thread::spawn(move || scheme_thread(inner_thread, pid, hw_file).unwrap());
+    let scheme_two = scheme.clone();
+    let _join_handle = thread::spawn(move || scheme_thread(scheme_two, pid, hw_file).unwrap());
     /*TODO: fix crackling when using ring
     let _join_handle = match hw_file.openat("audio_shm", 0, 0) {
-        Ok(shm_fd) => thread::spawn(move || uring_thread(inner_thread, pid, shm_fd).unwrap()),
+        Ok(shm_fd) => thread::spawn(move || uring_thread(scheme_two, pid, shm_fd).unwrap()),
         Err(_) => {
             println!("audiod: uring communication is not supported by the audio driver. falling back to standard IO");
-            thread::spawn(move || scheme_thread(inner_thread, pid, hw_file).unwrap())
+            thread::spawn(move || scheme_thread(scheme_two, pid, hw_file).unwrap())
         }
     };
     */
@@ -148,6 +162,7 @@ fn daemon(daemon: SchemeDaemon) -> anyhow::Result<()> {
 
     loop {
         readiness.read_and_process_requests(&mut scheme)?;
+        scheme.has_blocked_writers.store(false, Ordering::Release);
         readiness.poll_all_requests(&mut scheme)?;
         readiness.write_responses()?;
     }

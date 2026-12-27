@@ -157,20 +157,26 @@ impl Pty {
 
             if isig {
                 if is_cc(b, VINTR) && !is_vdisable(VINTR) {
-                    if let Some(fd) = &self.pgrp_handle {
-                        let _ = Pty::kill(
+                    let sent = self.pgrp_handle.as_ref().is_some_and(|fd| {
+                        Pty::kill(
                             fd,
                             ProcKillTarget::ThisGroup,
                             libredox::flag::SIGINT as usize,
-                        );
-                    } else if self.pgrp != 0 {
+                        )
+                        .inspect_err(|e| {
+                            eprintln!("pty {}: Pty::kill(ThisGroup) -> {:?}", self.id, e)
+                        })
+                        .is_ok()
+                    });
+                    if !sent && self.pgrp != 0 {
                         // TODO remove fallback after cap-based migration complete
-                        let _ = libredox::call::kill(
+                        if let Err(e) = libredox::call::kill(
                             -(self.pgrp as isize) as usize,
                             libredox::flag::SIGINT as _,
-                        );
+                        ) {
+                            eprintln!("pty {}: libredox::kill() -> {:?}", self.id, e);
+                        }
                     }
-
                     b = 0;
                 }
 

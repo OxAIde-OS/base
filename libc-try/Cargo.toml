@@ -1,0 +1,9 @@
+[package]
+name = "libc-try"
+description = "initfs: try-boot a new /usr/lib/libc.so (libc.so.try) for one boot, roll back if the boot was never marked good"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lints]
+workspace = true

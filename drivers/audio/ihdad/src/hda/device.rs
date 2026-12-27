@@ -143,9 +143,13 @@ pub struct IntelHDA {
     buffs: Vec<Vec<StreamBuffer>>,
 
     int_counter: usize,
+    /// Headphone jack automute: (headphone pin, speaker pin, headphones
+    /// present, last check).
+    jack: Option<(WidgetAddr, WidgetAddr, Option<bool>, std::time::Instant)>,
     handles: Mutex<HandleMap<Handle>>,
     consumer: Option<redox_rings::user::Consumer<AudioChunk>>,
 }
+
 
 impl IntelHDA {
     pub unsafe fn new(base: usize, vend_prod: u32) -> Result<Self> {
@@ -196,6 +200,7 @@ impl IntelHDA {
             buffs: Vec::<Vec<StreamBuffer>>::new(),
 
             int_counter: 0,
+            jack: None,
             handles: Mutex::new(HandleMap::new()),
             consumer: None,
         };
@@ -236,10 +241,7 @@ impl IntelHDA {
     pub fn init(&mut self) -> Result<()> {
         self.reset_controller()?;
 
-        let use_immediate_command_interface = match self.vend_prod {
-            0x8086_2668 => false,
-            _ => true,
-        };
+        let use_immediate_command_interface = !matches!(self.vend_prod, 0x8086_2668);
 
         self.cmd.init(use_immediate_command_interface)?;
         self.init_interrupts();
@@ -260,7 +262,178 @@ impl IntelHDA {
     pub fn irq(&mut self) -> bool {
         self.int_counter += 1;
         let active = self.handle_interrupts();
+        // The output stream runs all the time and interrupts every block
+        // (~86/s): check the headphone jack from here, at most every 300 ms.
+        if self.jack.is_some_and(|j| j.3.elapsed() >= Duration::from_millis(300)) {
+            if let Err(e) = self.update_jack() {
+                log::warn!("jack check: {e}");
+            }
+        }
         active
+    }
+
+    /// Headphones plugged in: headphone pin on, speaker off; unplugged: the
+    /// reverse (what Linux calls automute). Both pins are fed by the same
+    /// converter, so switching is just the two pin controls.
+    fn update_jack(&mut self) -> Result<()> {
+        let Some((hp, spk, was, _)) = self.jack else { return Ok(()) };
+        let sense = self.cmd.cmd12(hp, 0xF09, 0)?;
+        let present = sense & (1 << 31) != 0;
+        if was.is_none() {
+            log::info!("headphone jack {:X?}: pin sense {:#010x}", hp, sense);
+        }
+        if was != Some(present) {
+            // As Linux does: both pins stay enabled, the unused one is muted
+            // at its output amp (switching the speaker pin off kept the
+            // ALC288's headphone jack silent too).
+            self.cmd.cmd12(hp, 0x707, 0xC0)?;
+            self.cmd.cmd12(spk, 0x707, 0x40)?;
+            self.set_amplifier_gain_mute(hp, true, false, true, true, 0, !present, 0)?;
+            self.set_amplifier_gain_mute(spk, true, false, true, true, 0, present, 0)?;
+            log::info!("headphones {}: output on {}", if present { "plugged in" } else { "unplugged" }, if present { "headphone jack" } else { "speaker" });
+            if present && log::log_enabled!(log::Level::Debug) {
+                self.dump_codec_state(hp);
+            }
+        }
+        self.jack = Some((hp, spk, Some(present), std::time::Instant::now()));
+        Ok(())
+    }
+
+    /// Give the headphone pin its own path (as Linux does on the ALC288:
+    /// pin 0x21 -> mixer 0x0D -> DAC 0x03), with that DAC on the same
+    /// stream and format as the speaker's, so both carry the same audio;
+    /// power and unmute it, and start jack sensing.
+    fn setup_jack(&mut self, spk: WidgetAddr, hp: WidgetAddr, spk_path: &[WidgetAddr]) -> Result<()> {
+        // Headset mic pin of the combo jack: input with 80% mic bias, as
+        // Linux sets it (0x24) while a headset is in.
+        if let Some(mic) = self.input_pins.iter().copied().find(|p| {
+            let cd = self.widget_map.get(p).unwrap().configuration_default();
+            matches!(cd.default_device(), DefaultDevice::MicIn)
+                && !matches!(cd.port_connectivity(), PortConnectivity::FixedFunction | PortConnectivity::NoPhysicalConnection)
+        }) {
+            self.cmd.cmd12(mic, 0x707, 0x24)?;
+            log::info!("headset mic pin {:X?}: input, 80% bias", mic);
+        }
+        // Prefer a connection whose path ends at a DAC of its own (0x0D ->
+        // 0x03 here); the pin's power-on default (0x0C) shares the speaker's.
+        let conns = self.widget_map.get(&hp).unwrap().connections.clone();
+        let mut choice = None;
+        for (i, &c) in conns.iter().enumerate() {
+            if let Some(rest) = self.find_path_to_dac(c) {
+                let own_dac = rest.last() != spk_path.last();
+                if choice.is_none() || own_dac {
+                    choice = Some((i, rest));
+                }
+                if own_dac {
+                    break;
+                }
+            }
+        }
+        let (index, rest) = choice.ok_or_else(|| {
+            log::warn!("headphone pin {:X?}: no path to a DAC", hp);
+            Error::new(ENODEV)
+        })?;
+        self.cmd.cmd12(hp, 0x701, index as u8)?;
+        let mut path = vec![hp];
+        path.extend(rest);
+        let dac = *path.last().unwrap();
+        log::info!("headphone path {:X?} (speaker path {:X?})", path, spk_path);
+        for &addr in &path {
+            self.set_power_state(addr, 0)?;
+        }
+        if Some(&dac) != spk_path.last() {
+            self.set_stream_channel(dac, 1, 0)?;
+            self.set_converter_format(dac, &super::SR_44_1, BitsPerSample::Bits16, 2)?;
+        }
+        // Unmute every amp on the path at 0 dB (the caps' offset), as the
+        // speaker path is.
+        for &addr in &path {
+            let caps = self.cmd.cmd12(addr, 0xF00, 0x09)?;
+            if caps & (1 << 1) != 0 {
+                let g = (self.cmd.cmd12(addr, 0xF00, 0x0D)? & 0x7f) as u8;
+                self.set_amplifier_gain_mute(addr, false, true, true, true, 0, false, g)?;
+            }
+            if caps & (1 << 2) != 0 {
+                let g = (self.cmd.cmd12(addr, 0xF00, 0x12)? & 0x7f) as u8;
+                // The headphone converter at 0 dB is uncomfortably loud in
+                // headphones: start it ~23 dB down (0x60 of 0x7f on the
+                // ALC288); the system volume still applies on top.
+                let g = if addr == dac { g.min(0x60) } else { g };
+                self.set_amplifier_gain_mute(addr, true, false, true, true, 0, false, g)?;
+            }
+        }
+        self.jack = Some((hp, spk, None, std::time::Instant::now()));
+        self.update_jack()?;
+        Ok(())
+    }
+
+    /// Log what decides whether the headphones play, for comparison with a
+    /// Linux capture of the same codec: the jack path's widget state and
+    /// the Realtek vendor coefficients (processing widget 0x20).
+    fn dump_codec_state(&mut self, hp: WidgetAddr) {
+        let codec = hp.0;
+        // Every node, in a form comparable with Linux's codec listing:
+        // N nid pinctl P conn C pwr W eapd E unsol U out L/R in [L/R...]
+        for nid in 0x01u16..=0x22 {
+            let a = (codec, nid);
+            let caps = self.cmd.cmd12(a, 0xF00, 0x09).map(|v| v as u32).unwrap_or(0);
+            let ty = (caps >> 20) & 0xf;
+            let nconn = if caps & (1 << 8) != 0 {
+                (self.cmd.cmd12(a, 0xF00, 0x0E).map(|v| v as u32).unwrap_or(0) & 0x7f).min(16)
+            } else {
+                0
+            };
+            let amp = |s: &mut Self, payload: u16| s.cmd.cmd4(a, 0xB, payload).map(|v| v as u32 & 0xff).unwrap_or(0xee);
+            let out_amp = if caps & (1 << 2) != 0 {
+                format!("{:02x}/{:02x}", amp(self, 0xa000), amp(self, 0x8000))
+            } else {
+                "-".into()
+            };
+            let mut in_amp = String::new();
+            if caps & (1 << 1) != 0 {
+                for i in 0..nconn.max(1) as u16 {
+                    let _ = write!(in_amp, " {:02x}/{:02x}", amp(self, 0x2000 | i), amp(self, i));
+                }
+            }
+            let r = |s: &mut Self, verb: u32| s.cmd.cmd12(a, verb, 0).map(|v| v as u32).unwrap_or(0xeeee);
+            log::info!(
+                "N {:02x} type {:x} pinctl {:02x} conn {:02x} pwr {:02x} eapd {:02x} unsol {:02x} out {} in{}",
+                nid,
+                ty,
+                r(self, 0xF07),
+                r(self, 0xF01),
+                r(self, 0xF05) & 0xff,
+                r(self, 0xF0C),
+                r(self, 0xF08),
+                out_amp,
+                in_amp
+            );
+        }
+        let vendor = (codec, 0x20);
+        let mut coefs = String::new();
+        for idx in 0..0xc0u16 {
+            let v = self.cmd.cmd4(vendor, 0x5, idx).and_then(|_| self.cmd.cmd4(vendor, 0xC, 0));
+            match v {
+                Ok(v) => {
+                    let _ = write!(coefs, " {:02x}={:04x}", idx, v & 0xffff);
+                }
+                Err(_) => break,
+            }
+            if idx % 32 == 31 {
+                log::info!("coef{}", coefs);
+                coefs.clear();
+            }
+        }
+    }
+
+    /// The analog output pin of `device`, if the firmware wired one.
+    fn pin_of(&self, device: DefaultDevice) -> Option<WidgetAddr> {
+        self.output_pins.iter().copied().find(|out| {
+            let cd = self.widget_map.get(out).unwrap().configuration_default();
+            !matches!(cd.port_connectivity(), PortConnectivity::NoPhysicalConnection)
+                && cd.sequence() == 0
+                && cd.default_device() == device
+        })
     }
 
     pub fn int_count(&self) -> usize {
@@ -519,7 +692,15 @@ impl IntelHDA {
     }
 
     pub fn configure(&mut self) -> Result<()> {
-        let outpin = self.find_best_output_pin()?;
+        // With both a speaker and a headphone jack, drive the speaker's path
+        // and feed the jack from the same mixer, switching between them on
+        // jack sense (update_jack); otherwise the best single output.
+        let spk_pin = self.pin_of(DefaultDevice::Speaker);
+        let hp_pin = self.pin_of(DefaultDevice::HPOut);
+        let outpin = match (spk_pin, hp_pin) {
+            (Some(spk), Some(_)) => spk,
+            _ => self.find_best_output_pin()?,
+        };
 
         log::info!("output pin {:01X}:{:02X}", outpin.0, outpin.1);
 
@@ -624,6 +805,12 @@ impl IntelHDA {
 
         //TODO: implement hda-verb?
 
+        if let (Some(spk), Some(hp)) = (spk_pin, hp_pin) {
+            if let Err(e) = self.setup_jack(spk, hp, &path) {
+                log::warn!("headphone jack {:X?}: {e}; speaker only", hp);
+            }
+        }
+
         output.run();
         log::info!("output stream running");
         {
@@ -703,8 +890,8 @@ impl IntelHDA {
     pub fn dump_codec(&self, codec: u8) -> String {
         let mut string = String::new();
 
-        for (_, widget) in self.widget_map.iter() {
-            let _ = writeln!(string, "{}", widget);
+        for widget in self.widget_map.values() {
+            let _ = writeln!(string, "{widget}");
         }
 
         string
@@ -896,6 +1083,7 @@ impl IntelHDA {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     fn set_amplifier_gain_mute(
         &mut self,
         addr: WidgetAddr,
@@ -927,7 +1115,16 @@ impl IntelHDA {
         payload |= (u16::from(index) & 0x0F) << 8;
         payload |= u16::from(gain) & 0x7F;
 
-        self.cmd.cmd4(addr, 0x3, payload)?;
+        // One write per channel: the SP3's ALC288 ignored a combined
+        // left+right write on its headphone pin (0x21), whose output then
+        // stayed silent although it read back unmuted. Linux writes the
+        // channels separately; so do we.
+        if left && right {
+            self.cmd.cmd4(addr, 0x3, payload & !(1 << 12))?;
+            self.cmd.cmd4(addr, 0x3, payload & !(1 << 13))?;
+        } else {
+            self.cmd.cmd4(addr, 0x3, payload)?;
+        }
         Ok(())
     }
 
@@ -995,16 +1192,16 @@ impl IntelHDA {
     }
 
     fn validate_path(&mut self, path: &Vec<&str>) -> bool {
-        log::debug!("Path: {:?}", path);
+        log::debug!("Path: {path:?}");
         let mut it = path.iter();
         match it.next() {
             Some(card_str) if (*card_str).starts_with("card") => {
-                match usize::from_str_radix(&(*card_str)[4..], 10) {
+                match (*card_str)[4..].parse::<usize>() {
                     Ok(card_num) => {
-                        log::debug!("Card# {}", card_num);
+                        log::debug!("Card# {card_num}");
                         match it.next() {
                             Some(codec_str) if (*codec_str).starts_with("codec#") => {
-                                match usize::from_str_radix(&(*codec_str)[6..], 10) {
+                                match (*codec_str)[6..].parse::<usize>() {
                                     Ok(_codec_num) => {
                                         //let id = self.next_id.fetch_add(1, Ordering::SeqCst);
                                         //self.handles.lock().insert(id, Handle::Disk(disk.clone(), 0));
@@ -1014,18 +1211,18 @@ impl IntelHDA {
                                 }
                             }
                             Some(pcmout_str) if (*pcmout_str).starts_with("pcmout") => {
-                                match usize::from_str_radix(&(*pcmout_str)[6..], 10) {
+                                match (*pcmout_str)[6..].parse::<usize>() {
                                     Ok(pcmout_num) => {
-                                        log::debug!("pcmout {}", pcmout_num);
+                                        log::debug!("pcmout {pcmout_num}");
                                         true
                                     }
                                     _ => false,
                                 }
                             }
                             Some(pcmin_str) if (*pcmin_str).starts_with("pcmin") => {
-                                match usize::from_str_radix(&(*pcmin_str)[6..], 10) {
+                                match (*pcmin_str)[6..].parse::<usize>() {
                                     Ok(pcmin_num) => {
-                                        log::debug!("pcmin {}", pcmin_num);
+                                        log::debug!("pcmin {pcmin_num}");
                                         true
                                     }
                                     _ => false,
@@ -1049,10 +1246,7 @@ impl IntelHDA {
             }
         };
 
-        let chunk = match consumer.pop() {
-            Ok(chunk) => chunk,
-            Err(_) => [(0, 0); HW_BUFFER_SIZE],
-        };
+        let chunk = consumer.pop().unwrap_or([(0, 0); HW_BUFFER_SIZE]);
 
         let buf_ptr = chunk.as_ptr() as *const u8;
         let buf_len = size_of_val(&chunk);
@@ -1146,9 +1340,8 @@ impl SchemeSync for IntelHDA {
                         | libredox::flag::O_EXCL,
                     0,
                 )
-                .map_err(|e| {
+                .inspect_err(|&e| {
                     log::error!("ihdad: failed to open 'audio_shm': {:?}", e);
-                    e
                 })?;
 
                 let fd = shm_fd.raw();

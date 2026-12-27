@@ -12,8 +12,9 @@ use syscall::{EINVAL, EOPNOTSUPP, Error};
 
 use crate::{DrmHandle, GraphicsAdapter};
 
+#[expect(clippy::missing_transmute_annotations, reason = "different per arch")]
 pub(super) fn version<T: GraphicsAdapter>(
-    adapter: &mut T,
+    adapter: &T,
     mut data: redox_ioctl::drm::DrmVersion<'_>,
 ) -> Result<usize, Error> {
     data.set_version_major(1);
@@ -40,7 +41,7 @@ pub(super) fn get_unique<T: GraphicsAdapter>(
 }
 
 pub(super) fn set_version<T: GraphicsAdapter>(
-    adapter: &mut T,
+    adapter: &T,
     handle: &mut DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmSetVersion<'_>,
 ) -> Result<usize, Error> {
@@ -62,7 +63,7 @@ pub(super) fn set_version<T: GraphicsAdapter>(
 }
 
 pub(super) fn get_cap<T: GraphicsAdapter>(
-    adapter: &mut T,
+    adapter: &T,
     mut data: redox_ioctl::drm::DrmGetCap<'_>,
 ) -> Result<usize, Error> {
     let cap: u32 = data
@@ -77,7 +78,7 @@ pub(super) fn get_cap<T: GraphicsAdapter>(
         DRM_CAP_DUMB_PREFER_SHADOW => u64::from(
             adapter
                 .dumb_buffer_config()
-                .map_or(false, |config| config.prefer_shadow),
+                .is_some_and(|config| config.prefer_shadow),
         ),
         DRM_CAP_PRIME => u64::from(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT),
         DRM_CAP_TIMESTAMP_MONOTONIC => 1,
@@ -102,7 +103,7 @@ pub(super) fn get_cap<T: GraphicsAdapter>(
 }
 
 pub(super) fn set_client_cap<T: GraphicsAdapter>(
-    adapter: &mut T,
+    adapter: &T,
     handle: &mut DrmHandle<T>,
     data: redox_ioctl::drm::DrmSetClientCap<'_>,
 ) -> Result<usize, Error> {

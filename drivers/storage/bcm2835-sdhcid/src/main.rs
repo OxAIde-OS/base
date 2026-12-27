@@ -29,7 +29,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     common::init();
     let dtb_data = get_dtb();
     println!("read from OS, len = {}", dtb_data.len());
-    if dtb_data.len() == 0 {
+    if dtb_data.is_empty() {
         process::exit(0);
     }
 

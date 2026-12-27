@@ -142,6 +142,9 @@ extern "C" fn host_msi_release(_h: *mut LkpiHostPci) {
     // The vector stays allocated; the backend stops dispatching to it.
 }
 
+/// Interrupts delivered to the driver (diagnostics).
+pub static IRQ_FIRES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct SendPtr(*mut c_void);
 unsafe impl Send for SendPtr {}
 
@@ -197,6 +200,7 @@ extern "C" fn host_irq_start(
                         return;
                     }
                 }
+                IRQ_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 fire(arg.0);
                 // MSI is edge triggered: ack after the handler ran.
                 if let Err(err) = irq.write(&buf) {

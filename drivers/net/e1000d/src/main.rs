@@ -82,9 +82,11 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
                 let mut irq = [0; 8];
                 irq_file.read(&mut irq).unwrap();
                 if unsafe { scheme.adapter().irq() } {
-                    irq_file.write(&mut irq).unwrap();
+                    irq_file.write(&irq).unwrap();
 
-                    scheme.tick().expect("e1000d: failed to handle IRQ")
+                    scheme
+                        .notify_readers()
+                        .expect("e1000d: failed to handle IRQ")
                 }
             }
             Source::Scheme => scheme.tick().expect("e1000d: failed to handle scheme op"),

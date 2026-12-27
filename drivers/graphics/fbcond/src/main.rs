@@ -25,7 +25,7 @@ fn main() {
     daemon::SchemeDaemon::new(daemon);
 }
 fn daemon(daemon: daemon::SchemeDaemon) -> ! {
-    let vt_id = env::args().skip(1).next().unwrap();
+    let vt_id = env::args().nth(1).unwrap();
 
     common::setup_logging(
         "graphics",

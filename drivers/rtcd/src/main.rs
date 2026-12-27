@@ -16,7 +16,7 @@ fn main() -> Result<()> {
         let time_s = self::x86::get_time();
         let time_ns = u128::from(time_s) * 1_000_000_000;
 
-        std::fs::write("/scheme/sys/update_time_offset", &time_ns.to_ne_bytes())
+        std::fs::write("/scheme/sys/update_time_offset", time_ns.to_ne_bytes())
             .context("failed to write to time offset")?;
     }
     // TODO: aarch64 is currently handled in the kernel

@@ -23,8 +23,8 @@ pub(crate) fn open(scheme: String, port: PortId) -> Result<(XhciClientHandle, De
 
     log::info!(
         "USB HID driver: {:?} serial {:?}",
-        desc.product_str.as_ref().map(|s| s.as_str()).unwrap_or(""),
-        desc.serial_str.as_ref().map(|s| s.as_str()).unwrap_or(""),
+        desc.product_str.as_deref().unwrap_or(""),
+        desc.serial_str.as_deref().unwrap_or(""),
     );
 
     log::debug!("{:X?}", desc);
@@ -53,7 +53,7 @@ pub(crate) fn select(desc: &DevDesc, interface_num: u8) -> Result<(ConfDesc, Sel
                                     endp_desc.ty(),
                                     endp_desc.direction()
                                 );
-                                endp_int_in_opt = Some((endp_count, endp_desc.clone()));
+                                endp_int_in_opt = Some((endp_count, *endp_desc));
                             }
                             (EndpointTy::Interrupt, EndpDirection::Out)
                                 if endp_int_out_opt.is_none() =>
@@ -64,7 +64,7 @@ pub(crate) fn select(desc: &DevDesc, interface_num: u8) -> Result<(ConfDesc, Sel
                                     endp_desc.ty(),
                                     endp_desc.direction()
                                 );
-                                endp_int_out_opt = Some((endp_count, endp_desc.clone()));
+                                endp_int_out_opt = Some((endp_count, *endp_desc));
                             }
                             _ => {
                                 log::warn!(
@@ -116,9 +116,11 @@ pub(crate) fn configure(
     // Only set idle on actual HID devices (this driver also supports mapping some non-HID devices)
     if if_desc.class == 3 {
         //TODO: dynamically create good values, fix xhcid so it does not block on each request
-        // This sets all reports to a duration of 4ms
-        if let Err(err) = requests::set_idle(handle, 1, 0, u16::from(interface_num)) {
-            log::warn!("failed to set idle: {}", err);
+        // Idle duration 0 = report only when something changes (as Linux does). The old value 1 (= 4 ms) made a
+        // keyboard that supports SET_IDLE resend its unchanged report every 4 ms (~250 interrupts/s, found on
+        // the Jetson with the keyboard idle); the report decoding here works on state changes, not on repeats.
+        if let Err(err) = requests::set_idle(handle, 0, 0, u16::from(interface_num)) {
+            log::debug!("SET_IDLE not supported (STALL is normal for many keyboards): {}", err);
         }
     }
 

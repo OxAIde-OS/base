@@ -54,7 +54,7 @@ pub(crate) fn disable_planes_with_fb<T: GraphicsAdapter>(
             }
             let plane = objects.planes().nth(plane_idx).unwrap();
             adapter
-                .set_plane(&objects, plane, plane_state.clone(), None)
+                .set_plane(objects, plane, plane_state.clone(), None)
                 .unwrap();
         }
     }

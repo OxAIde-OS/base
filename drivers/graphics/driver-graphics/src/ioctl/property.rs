@@ -10,7 +10,7 @@ use crate::kms::objects::{KmsObjectId, KmsObjects};
 use crate::kms::properties::KmsPropertyKind;
 
 pub(super) fn mode_get_property<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     mut data: redox_ioctl::drm::DrmModeGetProperty<'_>,
 ) -> Result<usize, Error> {
     let property = objects.get_property(KmsObjectId(data.prop_id()))?;
@@ -79,7 +79,7 @@ pub(super) fn mode_get_property<T: GraphicsAdapter>(
 }
 
 pub(super) fn mode_get_prop_blob<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     mut data: redox_ioctl::drm::DrmModeGetBlob<'_>,
 ) -> Result<usize, Error> {
     let blob = objects.get_blob(KmsObjectId(data.blob_id()))?;
@@ -88,7 +88,7 @@ pub(super) fn mode_get_prop_blob<T: GraphicsAdapter>(
 }
 
 pub(super) fn mode_obj_get_properties<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     mut data: redox_ioctl::drm::DrmModeObjGetProperties<'_>,
 ) -> Result<usize, Error> {
     let (props, prop_vals) = objects.get_object_properties_data(KmsObjectId(data.obj_id()))?;

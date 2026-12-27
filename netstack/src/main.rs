@@ -134,17 +134,9 @@ fn run(daemon: daemon::Daemon) -> Result<()> {
     });
     for event_res in all
         .into_iter()
-        .chain(live.map(|r| r.map(|e| (e.user_data, Some(e.fd)))))
+        .chain(event_queue.iter().map(|r| r.map(|e| (e.user_data, Some(e.fd)))))
     {
         let (ev, fd) = event_res.map_err(|e| anyhow!("event result is error: {:?}", e))?;
-        lat::mark("n_ev");
-        let _pe = prof::span(prof::S::Event);
-        let _pk = prof::span(match ev {
-            EventSource::Network => prof::S::EvNet,
-            EventSource::Time => prof::S::EvTime,
-            EventSource::TcpScheme => prof::S::EvTcp,
-            _ => prof::S::EvOther,
-        });
         let _ = match ev {
             EventSource::Network => smolnetd.on_network_scheme_event(fd),
             EventSource::Time => smolnetd.on_time_event(),
