@@ -231,6 +231,10 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let mut last_link = Instant::now();
     let mut last_stats = Instant::now();
     let mut drain = [0u8; 64];
+    // The tick pipe must be NON-blocking: tick events can be stale (their byte was already drained by an earlier
+    // read, and one read takes up to 64 bytes), and a blocking read then parks the main thread until the next tick
+    // byte while interrupt events wait behind it (OxAIde-OS/base#59, same fault as cpswd, base#24).
+    let _ = syscall::fcntl(tick_rx.as_raw_fd() as usize, syscall::F_SETFL, syscall::O_NONBLOCK);
 
     let mut event_queue = event_queue;
     loop {
@@ -264,7 +268,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 }
             }
             Source::Tick => {
-                let _ = tick_rx.read(&mut drain);
+                // drain until the pipe is empty (EAGAIN): a stale event finds nothing and does not block
+                while matches!(tick_rx.read(&mut drain), Ok(n) if n > 0) {}
                 // An interrupt whose event never arrived stays masked in the
                 // kernel until it is acknowledged: the network then runs only
                 // from this tick (seen on the Pi 4 with 4 CPUs). Reading the
