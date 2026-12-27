@@ -826,6 +826,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
     }
 
+    // Non-blocking: an Rx event can arrive after its byte was already drained (two writers plus the
+    // trigger at registration), and a blocking read then stalls the whole loop, scheme.tick() included,
+    // until the next packet (OxAIde-OS/base#60, #55, #59).
+    syscall::fcntl(wake_rx.as_raw_fd() as usize, syscall::F_SETFL, syscall::O_NONBLOCK)
+        .expect("axged: failed to make the wake pipe non-blocking");
+
     let event_queue = EventQueue::<Source>::new().expect("axged: failed to create event queue");
     event_queue
         .subscribe(
@@ -852,7 +858,11 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             // Clear the flag before consuming the byte: if rx sets it again in
             // between, its new byte keeps the pipe readable for the next event.
             wake_pending.store(false, Ordering::Release);
-            let _ = wake_rx.read(&mut drain);
+            while let Ok(n) = wake_rx.read(&mut drain) {
+                if n == 0 {
+                    break;
+                }
+            }
         }
         scheme.tick().expect("axged: scheme tick failed");
     }
