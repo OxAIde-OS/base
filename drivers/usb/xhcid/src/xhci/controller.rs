@@ -156,16 +156,18 @@ impl<const N: usize> Xhci<N> {
                         Error::new(EIO)
                     })?;
                 }
-                // Only USBSTS may be touched until Controller Not Ready clears
-                // (on the Cadence controller other registers can hang the bus).
-                let timeout = Timeout::from_secs(1);
-                while op.usb_sts.readf(USB_STS_CNR) {
-                    timeout.run().map_err(|()| {
-                        log::error!("timeout on USB_STS_CNR after HCRST");
-                        Error::new(EIO)
-                    })?;
+                if cadence_quirks() {
+                    // Only USBSTS may be touched until Controller Not Ready clears
+                    // (on the Cadence controller other registers can hang the bus).
+                    let timeout = Timeout::from_secs(1);
+                    while op.usb_sts.readf(USB_STS_CNR) {
+                        timeout.run().map_err(|()| {
+                            log::error!("timeout on USB_STS_CNR after HCRST");
+                            Error::new(EIO)
+                        })?;
+                    }
+                    log::info!("xhcid: xHC reset done, USBSTS {:#x}", op.usb_sts.read());
                 }
-                log::info!("xhcid: xHC reset done, USBSTS {:#x}", op.usb_sts.read());
             }
 
             debug!("Reading max slots.");
@@ -257,16 +259,31 @@ impl<const N: usize> Xhci<N> {
         debug!("Stopping xHC.");
         self.op.get_mut().unwrap().usb_cmd.writef(USB_CMD_RS, false);
 
-        // `new()` has just reset the controller and waited for CNR to clear; a second HCRST
-        // here never completes on the Cadence xHCI (HCRST stays set for over a second), so it
-        // is skipped. Show the state instead.
+        // Warm reset. On the Cadence xHCI a second HCRST right after `new()` never completes
+        // (HCRST stays set for over a second), so it is skipped there; other controllers keep it.
         {
-            let op = self.op.get_mut().unwrap();
-            info!(
-                "xhcid: init: USBCMD {:#x} USBSTS {:#x} (no second reset)",
-                op.usb_cmd.read(),
-                op.usb_sts.read()
-            );
+            if cadence_quirks() {
+                let op = self.op.get_mut().unwrap();
+                info!(
+                    "xhcid: init: USBCMD {:#x} USBSTS {:#x} (no second reset)",
+                    op.usb_cmd.read(),
+                    op.usb_sts.read()
+                );
+            } else {
+                debug!("Reset xHC");
+                let timeout = Timeout::from_secs(1);
+                self.op
+                    .get_mut()
+                    .unwrap()
+                    .usb_cmd
+                    .writef(USB_CMD_HCRST, true);
+                while self.op.get_mut().unwrap().usb_cmd.readf(USB_CMD_HCRST) {
+                    timeout.run().map_err(|()| {
+                        log::error!("timeout on USB_CMD_HCRST");
+                        Error::new(EIO)
+                    })?;
+                }
+            }
         }
 
         // Set enabled slots
@@ -283,7 +300,7 @@ impl<const N: usize> Xhci<N> {
 
         // Set device context address array pointer
         let dcbaap = self.dev_ctx.dcbaap();
-        log::info!("xhcid: Writing DCBAAP: {:X}", dcbaap);
+        debug!("Writing DCBAAP: {:X}", dcbaap);
         self.op.get_mut().unwrap().dcbaap_low.write(dcbaap as u32);
         self.op
             .get_mut()
@@ -294,7 +311,7 @@ impl<const N: usize> Xhci<N> {
         // Set command ring control register
         let crcr = self.cmd.get_mut().unwrap().register();
         assert_eq!(crcr & 0xFFFF_FFFF_FFFF_FFC1, crcr, "unaligned CRCR");
-        log::info!("xhcid: Writing CRCR: {:X}", crcr);
+        debug!("Writing CRCR: {:X}", crcr);
         self.op.get_mut().unwrap().crcr_low.write(crcr as u32);
         self.op
             .get_mut()
@@ -315,12 +332,12 @@ impl<const N: usize> Xhci<N> {
             int.erstsz.write(erstz);
 
             let erdp = self.primary_event_ring.get_mut().unwrap().erdp();
-            log::info!("xhcid: Writing ERDP: {:X}", erdp);
+            debug!("Writing ERDP: {:X}", erdp);
             int.erdp_low.write(erdp as u32 | (1 << 3));
             int.erdp_high.write((erdp as u64 >> 32) as u32);
 
             let erstba = self.primary_event_ring.get_mut().unwrap().erstba();
-            log::info!("xhcid: Writing ERSTBA: {:X}", erstba);
+            debug!("Writing ERSTBA: {:X}", erstba);
             int.erstba_low.write(erstba as u32);
             int.erstba_high.write((erstba as u64 >> 32) as u32);
 
@@ -522,4 +539,15 @@ impl<const N: usize> Xhci<N> {
             };
         }
     }
+}
+
+static CADENCE_QUIRKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enable the Cadence (`cdns,usb3`) bring-up quirks: wait for CNR after the reset and skip the second HCRST.
+pub fn set_cadence_quirks(on: bool) {
+    CADENCE_QUIRKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn cadence_quirks() -> bool {
+    CADENCE_QUIRKS.load(std::sync::atomic::Ordering::Relaxed)
 }

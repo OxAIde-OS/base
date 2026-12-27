@@ -76,8 +76,12 @@ impl Mii<'_> {
         self.dump("CONTROL.ENABLE set");
     }
 
-    /// Bring-up trail: the MDIO registers, printed on stderr (and the log).
+    /// Bring-up trail: the MDIO registers, printed on stderr (and the log). Diagnostic: only with the marker
+    /// file /etc/cpswd-diag.
     pub fn dump(&self, what: &str) {
+        if !std::path::Path::new("/etc/cpswd-diag").exists() {
+            return;
+        }
         let r = |o: u64| self.regs.rd(MDIO + o);
         let s = format!(
             "cpswd: MDIO {what}: version {:#x} control {:#x} alive {:#x} link {:#x} useraccess0 {:#x} physel0 {:#x} poll {:#x} poll_en {:#x} useraccess1 {:#x}",

@@ -27,6 +27,7 @@ use crate::usb;
 
 mod barrier;
 mod controller;
+pub use controller::set_cadence_quirks;
 mod device;
 pub mod scheme;
 mod transfer;

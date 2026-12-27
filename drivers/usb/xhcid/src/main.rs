@@ -219,6 +219,7 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     // The Cadence controller has been seen to lose or ignore a doorbell for a bulk OUT TD, a control TD or a command (see doorbell_watchdog).
     if is_cdns {
         xhci::irq_reactor::set_doorbell_watchdog(true);
+        xhci::set_cadence_quirks(true);
     }
     if is_cdns {
         let mode = dt_interface::read_dtb()
@@ -333,7 +334,8 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     };
     log::info!("XHCI {} at {:#x}", device.path, phys);
 
-    if is_cdns {
+    // Diagnostic only: off unless the marker file /etc/xhcid-irqwatch exists.
+    if is_cdns && std::path::Path::new("/etc/xhcid-irqwatch").exists() {
         // IRQ bring-up: sample the controller's interrupt state every 5 s for a minute, together
         // with the GICv3 distributor's view of the xHCI SPI (INTID 32 + first DT interrupt).
         let gicd: Option<(usize, usize)> = (|| {
