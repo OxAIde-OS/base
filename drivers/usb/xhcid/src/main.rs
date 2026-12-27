@@ -212,6 +212,11 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     let name = format!("platform-{phys:x}_xhci");
     common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
 
+    // The Cadence controller has been seen to lose or ignore a doorbell for a bulk OUT TD (see doorbell_watchdog).
+    if device.compatible.iter().any(|c| c == "cdns,usb3") {
+        xhci::irq_reactor::set_doorbell_watchdog(true);
+    }
+
     let address = unsafe { device.map_reg(0) }.expect("xhcid: map registers") as usize;
     let is_fsl_dwc3 = device
         .compatible
