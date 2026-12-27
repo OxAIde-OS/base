@@ -588,6 +588,12 @@ impl<const N: usize> IrqReactor<N> {
     }
     /// Diagnostics: remember a transfer event and what became of it.
     fn note_event(&mut self, trb: &Trb, fate: &'static str) {
+        crate::workers::record_ring_event(
+            trb.event_slot(),
+            trb.endpoint_id(),
+            trb.transfer_event_trb_pointer().unwrap_or(0),
+            trb.completion_code(),
+        );
         self.recent[self.recent_next] = Some(EventRec {
             ms: crate::stats::now_ns() / 1_000_000,
             slot: trb.event_slot(),

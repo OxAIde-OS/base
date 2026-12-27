@@ -25,7 +25,7 @@
 use std::collections::VecDeque;
 use std::io::{PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{env, process, thread};
@@ -76,11 +76,41 @@ const TX_MAX_RECOVERIES: u32 = 10;
 /// autonegotiation) and then re-applies the link.
 static REINIT_REQ: AtomicBool = AtomicBool::new(false);
 static TX_STALLS: AtomicU64 = AtomicU64::new(0);
+static TX_DROPPED_NO_LINK: AtomicU64 = AtomicU64::new(0);
+static TX_DROPPED_FULL: AtomicU64 = AtomicU64::new(0);
+static TX_LAST_DROP_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static TX_QDEPTH: AtomicUsize = AtomicUsize::new(0);
 /// Milliseconds since start when the current bulk-out write began; 0 = idle.
 static TX_BUSY_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 /// Generation of the live tx thread; an abandoned thread exits when its
 /// stuck write finally returns.
 static TX_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn note_tx_drop(reason: &str) {
+    let total = TX_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    match reason {
+        "no_link" => {
+            TX_DROPPED_NO_LINK.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {
+            TX_DROPPED_FULL.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let now = now_ms();
+    let last = TX_LAST_DROP_LOG_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 2000
+        && TX_LAST_DROP_LOG_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let qd = TX_QDEPTH.load(Ordering::Relaxed);
+        let nl = TX_DROPPED_NO_LINK.load(Ordering::Relaxed);
+        let fl = TX_DROPPED_FULL.load(Ordering::Relaxed);
+        log::warn!(
+            "axged: tx drop reason={reason} qdepth={qd}/{TX_QUEUE_MAX} total_dropped={total} (no_link={nl} full={fl})"
+        );
+    }
+}
 
 fn now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -127,16 +157,19 @@ impl NetworkAdapter for UsbEthernet {
     fn write_packet(&mut self, buf: &[u8]) -> Result<usize> {
         TX_CALLS.fetch_add(1, Ordering::Relaxed);
         if !self.link_up.load(Ordering::Relaxed) {
-            TX_DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_tx_drop("no_link");
             // No carrier: drop like a real NIC would.
             return Ok(buf.len());
         }
         let mut frame = Vec::with_capacity(buf.len() + 8);
         framing::build_tx(buf, self.out_max_packet, &mut frame);
         match self.tx.lock().unwrap().try_send(frame) {
-            Ok(()) => Ok(buf.len()),
+            Ok(()) => {
+                TX_QDEPTH.fetch_add(1, Ordering::Relaxed);
+                Ok(buf.len())
+            }
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                TX_DROPPED.fetch_add(1, Ordering::Relaxed);
+                note_tx_drop("queue_full");
                 Ok(buf.len())
             }
             // The tx thread is gone: the device is.
@@ -188,6 +221,7 @@ fn tx_thread(
     alive: Arc<AtomicBool>,
 ) {
     for frame in frames {
+        TX_QDEPTH.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1))).ok();
         if TX_GEN.load(Ordering::Acquire) != generation {
             return; // abandoned by the watchdog
         }
@@ -300,6 +334,7 @@ fn tx_watchdog(
         TX_BUSY_SINCE_MS.store(0, Ordering::Release);
         alive.store(false, Ordering::Release);
         let (new_tx, new_rx) = std::sync::mpsc::sync_channel(TX_QUEUE_MAX);
+        TX_QDEPTH.store(0, Ordering::Relaxed);
         let alive2 = alive.clone();
         thread::Builder::new()
             .name(format!("axged-tx{generation}"))
