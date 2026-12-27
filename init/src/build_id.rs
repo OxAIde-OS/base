@@ -48,7 +48,14 @@ pub fn report() {
     // What the image build recorded about the parts it was assembled from.
     let rec_kernel = field(&info, "kernel-id", ' ');
     let rec_initfs = field(&info, "initfs-id", ' ');
-    let rec_bl = field(&info, "bootloader-id", ' ');
+    let mut rec_bl = field(&info, "bootloader-id", ' ');
+    // The bootloader recipe builds several files (bootloader.efi, bootloader-live.efi and on x86 also the two BIOS
+    // ones), each with its own build id: a live-ISO or BIOS boot runs one of the others.
+    for key in ["bootloader-live-id", "bootloader-bios-id", "bootloader-live-bios-id"] {
+        if boot_bl.is_some() && boot_bl == field(&info, key, ' ') {
+            rec_bl = boot_bl.clone();
+        }
+    }
     let rec_image = field(&info, "image", ' ');
 
     let mut diffs: Vec<String> = Vec::new();
