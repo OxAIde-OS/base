@@ -69,6 +69,7 @@ members = [
     "drivers/net/e1000d",
     "drivers/net/genetd",
     "drivers/tegra/bpmpd",
+    "drivers/tegra/cpugov",
     "drivers/tegra/fand",
     "drivers/tegra/seprobe",
     "drivers/tegra/rtcprobe",

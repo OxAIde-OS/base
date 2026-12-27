@@ -1,0 +1,16 @@
+[package]
+name = "cpugov"
+description = "Tegra194 CPU frequency cap: keeps the BPMP CPU cluster clocks at or below the envelope of the online core count, and at the minimum when hot"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+
+[lints]
+workspace = true

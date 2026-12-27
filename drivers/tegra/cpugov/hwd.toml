@@ -1,0 +1,5 @@
+# CPU frequency cap for the Tegra194 CPU cores (kernel NDIV nodes; needs bpmpd for the limits and temperatures). The booted devicetree has no cpufreq node, so this matches the BPMP node; bpmpd itself comes from the initfs pass. Rootfs pass (hwd --spawn).
+[[drivers]]
+name = "NVIDIA Tegra CPU frequency cap"
+compatible = ["nvidia,tegra186-bpmp", "nvidia,tegra194-bpmp"]
+command = ["cpugov"]
