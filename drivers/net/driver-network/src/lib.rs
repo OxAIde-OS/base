@@ -1,3 +1,9 @@
+// Opt-in ICMP latency trace, shared with netstack (see netstack/src/lat.rs).
+#[path = "../../../../netstack/src/lat.rs"]
+pub mod lat;
+#[path = "../../../../netstack/src/prof.rs"]
+pub mod prof;
+
 use std::marker::PhantomData;
 use std::{cmp, io};
 
