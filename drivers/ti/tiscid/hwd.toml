@@ -1,0 +1,6 @@
+# TI K3 System Firmware client (J721E/AM65x/J7200). Starts first: other drivers need its scheme.
+[[drivers]]
+name = "TI K3 TI-SCI"
+compatible = ["ti,k2g-sci"]
+command = ["tiscid"]
+order = -10

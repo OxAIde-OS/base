@@ -22,6 +22,12 @@ pub struct DriverEntry {
     pub name: String,
     pub compatible: Vec<String>,
     pub command: Vec<String>,
+    /// Drivers are started in ascending `order` (default 0); equal orders keep
+    /// devicetree order. A driver that other drivers depend on (bpmpd for
+    /// clocks and resets) sets a negative value: hwd waits for each driver to
+    /// signal readiness, so a dependent driver started first would block it.
+    #[serde(default)]
+    pub order: i32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -59,6 +65,7 @@ impl DeviceTreeBackend {
         let driver_dir = if initfs { "/scheme/initfs/lib/drivers/" } else { "/usr/lib/drivers/" };
 
         let tree = Tree::parse(dtb)?;
+        let mut matches = Vec::new();
         for node in 0..tree.nodes.len() {
             if !tree.is_enabled(node) {
                 continue;
@@ -70,6 +77,11 @@ impl DeviceTreeBackend {
             }) else {
                 continue;
             };
+            matches.push((node, driver));
+        }
+        matches.sort_by_key(|(_, driver)| driver.order);
+        for (node, driver) in matches {
+            let compatible = tree.strings(node, "compatible");
             let Some(program) = driver.command.first() else {
                 log::error!("hwd: driver {:?} has no command", driver.name);
                 continue;

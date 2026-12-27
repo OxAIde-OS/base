@@ -114,7 +114,7 @@ impl<const N: usize> Xhci<N> {
         //let page_size = ...
 
         //The operational registers appear immediately after the capability registers.
-        let op_base = address + cap.len.read() as usize;
+        let op_base = address + cap.len() as usize;
         let op = unsafe { &mut *(op_base as *mut OperationalRegs) };
         debug!("OP REGS BASE {:X}", op_base);
 
@@ -155,6 +155,18 @@ impl<const N: usize> Xhci<N> {
                         log::error!("timeout on USB_CMD_HCRST");
                         Error::new(EIO)
                     })?;
+                }
+                if cadence_quirks() {
+                    // Only USBSTS may be touched until Controller Not Ready clears
+                    // (on the Cadence controller other registers can hang the bus).
+                    let timeout = Timeout::from_secs(1);
+                    while op.usb_sts.readf(USB_STS_CNR) {
+                        timeout.run().map_err(|()| {
+                            log::error!("timeout on USB_STS_CNR after HCRST");
+                            Error::new(EIO)
+                        })?;
+                    }
+                    log::info!("xhcid: xHC reset done, USBSTS {:#x}", op.usb_sts.read());
                 }
             }
 
@@ -247,20 +259,30 @@ impl<const N: usize> Xhci<N> {
         debug!("Stopping xHC.");
         self.op.get_mut().unwrap().usb_cmd.writef(USB_CMD_RS, false);
 
-        // Warm reset
+        // Warm reset. On the Cadence xHCI a second HCRST right after `new()` never completes
+        // (HCRST stays set for over a second), so it is skipped there; other controllers keep it.
         {
-            debug!("Reset xHC");
-            let timeout = Timeout::from_secs(1);
-            self.op
-                .get_mut()
-                .unwrap()
-                .usb_cmd
-                .writef(USB_CMD_HCRST, true);
-            while self.op.get_mut().unwrap().usb_cmd.readf(USB_CMD_HCRST) {
-                timeout.run().map_err(|()| {
-                    log::error!("timeout on USB_CMD_HCRST");
-                    Error::new(EIO)
-                })?;
+            if cadence_quirks() {
+                let op = self.op.get_mut().unwrap();
+                info!(
+                    "xhcid: init: USBCMD {:#x} USBSTS {:#x} (no second reset)",
+                    op.usb_cmd.read(),
+                    op.usb_sts.read()
+                );
+            } else {
+                debug!("Reset xHC");
+                let timeout = Timeout::from_secs(1);
+                self.op
+                    .get_mut()
+                    .unwrap()
+                    .usb_cmd
+                    .writef(USB_CMD_HCRST, true);
+                while self.op.get_mut().unwrap().usb_cmd.readf(USB_CMD_HCRST) {
+                    timeout.run().map_err(|()| {
+                        log::error!("timeout on USB_CMD_HCRST");
+                        Error::new(EIO)
+                    })?;
+                }
             }
         }
 
@@ -517,4 +539,15 @@ impl<const N: usize> Xhci<N> {
             };
         }
     }
+}
+
+static CADENCE_QUIRKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enable the Cadence (`cdns,usb3`) bring-up quirks: wait for CNR after the reset and skip the second HCRST.
+pub fn set_cadence_quirks(on: bool) {
+    CADENCE_QUIRKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn cadence_quirks() -> bool {
+    CADENCE_QUIRKS.load(std::sync::atomic::Ordering::Relaxed)
 }
