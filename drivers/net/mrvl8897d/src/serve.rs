@@ -110,16 +110,21 @@ pub fn run(
                 let _ = irq.irq_handle().read(&mut b);
                 mlan::poll();
                 let _ = irq.irq_handle().write(&b);
+                // RX may have been queued: post EVENT_READ (driver-network split, #63).
+                scheme.notify_readers().expect("mrvl8897d: notify readers");
             }
             Source::Tick => {
                 let mut b = [0u8; core::mem::size_of::<syscall::TimeSpec>()];
                 let _ = time.read(&mut b);
                 mlan::poll();
                 arm_tick(&mut time);
+                scheme.notify_readers().expect("mrvl8897d: notify readers");
             }
-            Source::Scheme => mlan::poll(),
+            Source::Scheme => {
+                mlan::poll();
+                scheme.tick().expect("mrvl8897d: scheme tick");
+            }
         }
-        scheme.tick().expect("mrvl8897d: scheme tick");
     }
     unreachable!()
 }

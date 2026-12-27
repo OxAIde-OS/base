@@ -863,8 +863,13 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                     break;
                 }
             }
+            // A packet arrived: post EVENT_READ to the readers (driver-network split, #63).
+            scheme
+                .notify_readers()
+                .expect("axged: failed to notify readers");
+        } else {
+            scheme.tick().expect("axged: scheme tick failed");
         }
-        scheme.tick().expect("axged: scheme tick failed");
     }
     unreachable!()
 }
