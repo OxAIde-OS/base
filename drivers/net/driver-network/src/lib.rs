@@ -168,9 +168,9 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
     /// This needs to be called each time there is a new event on the scheme file.
     pub fn tick(&mut self) -> io::Result<()> {
         self.handler.read_and_process_requests(&mut self.scheme)?;
-        self.handler.poll_all_requests(&mut self.scheme)?;
-        self.handler.write_responses()?;
-        Ok(())
+        // The arm64 network drivers call tick() on every scheme event, RX interrupt and poll round and rely on it to
+        // wake the readers; the event-driven netstack needs notify_readers() for that, so tick() does both.
+        self.notify_readers()
     }
 }
 
