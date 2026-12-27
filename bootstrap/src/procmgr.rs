@@ -2129,7 +2129,9 @@ impl<'a> ProcScheme<'a> {
                                 .chain(Some((pgid, self.pgrp_is_orphaned(pgid))))
                                 .collect::<HashMap<ProcessId, Option<bool>>>();
 
-                            // Transfer children to init
+                            // Transfer children to init. Terminate any child that is still
+                            // NotYetStarted (e.g. a failed/stuck fork holding a self-reference to
+                            // its own Proc handle, which prevents on_close from firing).
                             for child_rc in children_iter() {
                                 let mut child = child_rc.borrow_mut();
                                 log::trace!(
@@ -2139,6 +2141,21 @@ impl<'a> ProcScheme<'a> {
                                     INIT_PID
                                 );
                                 child.ppid = INIT_PID;
+                                if matches!(child.status, ProcessStatus::PossiblyRunnable)
+                                    && child.threads.len() == 1
+                                {
+                                    let thr = child.threads[0].borrow();
+                                    let mut sts_buf = CtxtStsBuf::default();
+                                    if thr.status_hndl.read(&mut sts_buf).is_ok()
+                                        && sts_buf.status == ContextStatus::NotYetStarted as usize
+                                    {
+                                        log::warn!(
+                                            "PROCMGR parent exit ({current_pid:?}): child {:?} still NotYetStarted; terminating",
+                                            child.pid
+                                        );
+                                        let _ = thr.status_hndl.write(&usize::MAX.to_ne_bytes());
+                                    }
+                                }
                                 drop(child);
                             }
                             init_rc.borrow_mut().waitpid.extend(orphan_records);
