@@ -191,6 +191,12 @@ install-base: base $(SYSROOT)/bin/redoxfs
 		driver=$$(basename "$$(dirname "$$conf")"); \
 		case " $(INITFS_DRIVERS_BINS) " in *" $$driver "*) cp -v "$$conf" "$(BUILD_DIR)/initfs/lib/hwd.d/$$driver.toml";; esac; \
 	done
+# Per-build ID of this initfs (OxAIde-OS/base#44): new on every initfs build, read by init for the boot summary
+	@mkdir -p "$(BUILD_DIR)/initfs/etc"
+	@id="$$(git -C "$(SRC_DIR)" rev-parse --short=8 HEAD 2>/dev/null || echo nogit)-$$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)" && \
+	printf '%s\n' "$$id" > "$(BUILD_DIR)/initfs/etc/build-id" && \
+	date -u +%Y-%m-%dT%H:%M:%SZ > "$(BUILD_DIR)/initfs/etc/build-date" && \
+	echo "initfs build id $$id"
 # Build initfs
 	$(CARGO_HOST) run --manifest-path "$(SRC_DIR)/initfs/tools/Cargo.toml" --bin redox-initfs-ar -- \
 		"$(BUILD_DIR)/initfs" "$(TARGET_DIR)/bootstrap" -o "$(BUILD_DIR)/initfs.img"

@@ -655,6 +655,20 @@ impl FmanController {
         (rx_frames, tx_frames)
     }
 
+    /// Diagnostic only (stall dump): RX port and global FMan status registers.
+    pub unsafe fn dump(&self) -> String {
+        let rx = self.base + self.ids.rx_port_off;
+        format!(
+            "fman: rx_rcfg={:#x} rx_rst={:#x} bmi_ievr={:#x} qmi_gs={:#x} qmi_eie={:#x} fpm_ee={:#x}",
+            rd_be32(rx, RX_BMI_RCFG),
+            rd_be32(rx, RX_BMI_RST),
+            rd_be32(self.base + FM_BMI_OFF, FM_BMI_IEVR),
+            rd_be32(self.base + FM_QMI_OFF, FM_QMI_GS),
+            rd_be32(self.base + FM_QMI_OFF, FM_QMI_EIE),
+            rd_be32(self.base + FM_FPM_OFF, FM_FPM_EE),
+        )
+    }
+
     pub fn rev(&self) -> (u8, u8) {
         (self.major, self.minor)
     }

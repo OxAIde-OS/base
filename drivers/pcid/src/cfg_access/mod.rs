@@ -285,7 +285,12 @@ impl Pcie {
                         BYTES_PER_BUS
                             * (usize::from(desc.end_bus) - usize::from(desc.start_bus) + 1),
                         Prot::RW,
-                        MemoryType::Uncacheable,
+                        // aarch64: "uc" is Normal-NC; config space is device registers.
+                        if cfg!(target_arch = "aarch64") {
+                            MemoryType::DeviceMemory
+                        } else {
+                            MemoryType::Uncacheable
+                        },
                     )
                     .inspect_err(|err| {
                         log::error!(

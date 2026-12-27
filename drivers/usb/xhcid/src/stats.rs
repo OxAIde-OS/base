@@ -95,6 +95,8 @@ pub fn now_ns() -> u64 {
 #[derive(Debug)]
 pub struct Timing {
     pub rung: AtomicU64,
+    /// The doorbell rung for this waiter, recorded at the moment it is rung: (1 << 63) | slot << 32 | value (0: none).
+    pub db: AtomicU64,
     pub woken: AtomicU64,
     pub dir: usize,
 }
@@ -103,6 +105,7 @@ impl Timing {
     pub fn new(dir: usize) -> Self {
         Self {
             rung: AtomicU64::new(0),
+            db: AtomicU64::new(0),
             woken: AtomicU64::new(0),
             dir,
         }

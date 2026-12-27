@@ -220,6 +220,14 @@ impl CcsrResources {
         Ok(())
     }
 
+    /// Diagnostic only: latched BMan/QMan CCSR error status (write-1-to-clear registers, read here only).
+    pub unsafe fn err_status(&self) -> (u32, u32) {
+        (
+            rd_be32(self.bman_ccsr, BM_CCSR_ERR_ISR),
+            rd_be32(self.qman_ccsr, QM_CCSR_ERR_ISR),
+        )
+    }
+
     pub fn rx_buf_vaddr(&self, phys: u64) -> Option<*mut u8> {
         let base = self.rx_slab.physical() as u64;
         let end = base + self.rx_slab.len() as u64;

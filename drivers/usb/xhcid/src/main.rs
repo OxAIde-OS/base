@@ -216,6 +216,10 @@ fn platform_daemon(daemon: daemon::Daemon) -> ! {
     let name = format!("platform-{phys:x}_xhci");
     common::setup_logging("usb", "host", &name, common::output_level(), common::file_level());
 
+    // The Cadence controller has been seen to lose or ignore a doorbell for a bulk OUT TD, a control TD or a command (see doorbell_watchdog).
+    if is_cdns {
+        xhci::irq_reactor::set_doorbell_watchdog(true);
+    }
     if is_cdns {
         let mode = dt_interface::read_dtb()
             .ok()

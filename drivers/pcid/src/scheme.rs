@@ -332,8 +332,17 @@ impl SchemeSync for PciScheme {
             0b00 => MemoryType::Writeback,
             0b01 => MemoryType::Uncacheable,
             0b10 => MemoryType::WriteCombining,
-            0b11 => MemoryType::Writeback,
+            0b11 => MemoryType::DeviceMemory,
             _ => unreachable!(),
+        };
+        // On aarch64 the "uc" mapping is Normal non-cacheable (needed for DMA buffers), which
+        // allows write merging, reordering and speculative reads. Device registers in a BAR
+        // must be mapped as Device memory instead.
+        let memory_type = if cfg!(target_arch = "aarch64") && memory_type == MemoryType::Uncacheable
+        {
+            MemoryType::DeviceMemory
+        } else {
+            memory_type
         };
 
         let (bar, bar_size) = {

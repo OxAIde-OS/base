@@ -283,6 +283,7 @@ void *vga_pci_map_bios(device_t dev, size_t *size);
 void vga_pci_unmap_bios(device_t dev, void *bios);
 
 /* ---- x86 port I/O (VGA registers); needs iopl in the driver ---- */
+#if defined(__x86_64__)
 static inline uint8_t inb(u_int port)
 {
 	uint8_t v;
@@ -293,5 +294,6 @@ static inline void outb(u_int port, uint8_t v)
 {
 	__asm__ volatile("outb %0, %w1" : : "a"(v), "Nd"(port));
 }
+#endif
 
 #endif

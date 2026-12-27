@@ -986,7 +986,6 @@ mod schemert {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let _ = &f;
             t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
             f = 1_000_000_000;
         }

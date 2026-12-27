@@ -310,6 +310,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                 if last_stats.elapsed() >= STATS_INTERVAL {
                     last_stats = Instant::now();
                     log_stats(scheme.adapter_mut());
+                    scheme.adapter_mut().stall_check();
                 }
             }
             Source::Scheme => {}

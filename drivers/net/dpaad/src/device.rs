@@ -1,6 +1,7 @@
 //! `DpaaNet` implements `driver_network::NetworkAdapter` over BMan/QMan/FMan.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use driver_network::NetworkAdapter;
 use syscall::Result;
@@ -34,6 +35,16 @@ pub struct Stats {
     pub irq_recovered: u64,
 }
 
+/// Stall detector state: rx stops while the drop counter grows (the rx queue is full because nothing reads it, or
+/// the hardware stopped delivering). Dumps once per boot.
+#[derive(Default)]
+struct StallWatch {
+    last_rx: u64,
+    last_drops: u64,
+    last_irqs: u64,
+    dumped: bool,
+}
+
 pub struct DpaaNet {
     mac: [u8; 6],
     ccsr: CcsrResources,
@@ -44,6 +55,8 @@ pub struct DpaaNet {
     free_rx_bufs: VecDeque<Vec<u8>>,
     tx_free_addrs: Vec<u64>,
     pub stats: Stats,
+    last_read: Option<Instant>,
+    stall: StallWatch,
 }
 
 impl DpaaNet {
@@ -145,6 +158,8 @@ impl DpaaNet {
             free_rx_bufs: VecDeque::with_capacity(64),
             tx_free_addrs: Vec::with_capacity(8),
             stats: Stats::default(),
+            last_read: None,
+            stall: StallWatch::default(),
         })
     }
 
@@ -215,6 +230,58 @@ impl DpaaNet {
         }
     }
 
+    /// Called once per stats interval. When no frame was accepted since the last call but the drop counter grew, logs a
+    /// one-shot dump of the queue, portal, pool, frame queue and FMan state (read-only apart from the MC queries).
+    pub fn stall_check(&mut self) {
+        let s = &self.stats;
+        let stalled = s.rx_frames == self.stall.last_rx && s.rx_drops > self.stall.last_drops;
+        let (rx, drops, irqs) = (s.rx_frames, s.rx_drops, s.irqs);
+        let irqs_delta = irqs - self.stall.last_irqs;
+        self.stall.last_rx = rx;
+        self.stall.last_drops = drops;
+        self.stall.last_irqs = irqs;
+        if !stalled || self.stall.dumped {
+            return;
+        }
+        self.stall.dumped = true;
+        let idle = self
+            .last_read
+            .map_or("never".to_string(), |t| format!("{} ms ago", t.elapsed().as_millis()));
+        log::error!(
+            "dpaad: STALL: rx stuck at {rx} while drops grew to {drops} (irqs +{irqs_delta} in the last interval); rx_queue={}/{} free_rx_bufs={} tx_free={} last read_packet {idle}",
+            self.rx_queue.len(),
+            RX_QUEUE_MAX,
+            self.free_rx_bufs.len(),
+            self.tx_free_addrs.len(),
+        );
+        unsafe {
+            log::error!("dpaad: STALL: {}", self.qman.dump());
+            log::error!("dpaad: STALL: {}", self.bman.dump());
+            let (be, qe) = self.ccsr.err_status();
+            log::error!("dpaad: STALL: ccsr err bman={be:#x} qman={qe:#x}");
+            for (name, fqid) in [("rx", RX_FQID), ("rx_err", RX_ERR_FQID), ("tx", TX_FQID), ("tx_err", TX_ERR_FQID)] {
+                match self.qman.query_fq_np(fqid) {
+                    Ok((state, link, bytes, frames)) => log::error!(
+                        "dpaad: STALL: fq {name} (fqid {fqid}) state={state:#x} fqd_link={link:#x} frames={frames} bytes={bytes}"
+                    ),
+                    Err(e) => log::error!("dpaad: STALL: fq {name}: {e}"),
+                }
+            }
+            match self.bman.query_pools_raw() {
+                Some(b) => {
+                    let hex = |s: &[u8]| s.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                    log::error!(
+                        "dpaad: STALL: bman query pool availability={} depletion={} (bpid rx={RX_BPID} tx={TX_BPID})",
+                        hex(&b[..16]),
+                        hex(&b[16..])
+                    );
+                }
+                None => log::error!("dpaad: STALL: bman QUERY timed out"),
+            }
+            log::error!("dpaad: STALL: {}", self.fman.dump());
+        }
+    }
+
     pub fn update_link(&mut self) -> bool {
         unsafe { self.fman.update_link() }
     }
@@ -251,6 +318,7 @@ impl NetworkAdapter for DpaaNet {
         let Some(mut pkt) = self.rx_queue.pop_front() else {
             return Ok(None);
         };
+        self.last_read = Some(Instant::now());
         let n = pkt.len().min(buf.len());
         buf[..n].copy_from_slice(&pkt[..n]);
         pkt.clear();

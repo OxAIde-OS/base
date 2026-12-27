@@ -186,6 +186,50 @@ impl BmanPortal {
         0
     }
 
+    /// Diagnostic only (stall dump): issues the BMan QUERY management command and returns the raw
+    /// result bytes 32..64 (pool availability state followed by depletion state).
+    pub unsafe fn query_pools_raw(&mut self) -> Option<[u8; 32]> {
+        let cr = self.ce + BM_CL_CR;
+        let rr = self.ce + BM_CL_RR0 + self.mc_rridx * 64;
+        zero_cl(cr);
+        dsb_sy();
+        write_volatile(cr as *mut u8, BM_MCC_VERB_CMD_QUERY | self.mc_vbit);
+        dsb_sy();
+        dc_cvac(cr);
+        dc_civac(rr);
+        dsb_sy();
+        let mut out = None;
+        for _ in 0..100_000 {
+            dc_civac(rr);
+            dsb_sy();
+            if read_volatile(rr as *const u8) != 0 {
+                let mut b = [0u8; 32];
+                for (i, v) in b.iter_mut().enumerate() {
+                    *v = read_volatile((rr + 32 + i) as *const u8);
+                }
+                out = Some(b);
+                break;
+            }
+        }
+        self.mc_rridx ^= 1;
+        self.mc_vbit ^= BM_MCC_VERB_VBIT;
+        out
+    }
+
+    /// Diagnostic only: BMan portal ring state.
+    pub unsafe fn dump(&self) -> String {
+        format!(
+            "bman portal: rcr_pi={:#x} rcr_ci={:#x} sw_idx={} sw_ci={} avail={} isr={:#x} ier={:#x}",
+            rd_be32(self.ci, BM_REG_RCR_PI_CINH),
+            rd_be32(self.ci, BM_REG_RCR_CI_CINH),
+            self.rcr_idx,
+            self.rcr_ci,
+            self.rcr_avail,
+            rd_be32(self.ci, BM_REG_ISR),
+            rd_be32(self.ci, BM_REG_IER),
+        )
+    }
+
     pub unsafe fn acquire(&mut self, bpid: u8, count: u8) -> Vec<u64> {
         let mut buf = [0u64; 8];
         let got = self.acquire_into(bpid, count, &mut buf);
@@ -434,6 +478,63 @@ impl QmanPortal {
         wr_be32(self.ci, QM_REG_DQRR_DCAP, idx as u32);
         dsb_sy();
         Some((fqid, stat, fd))
+    }
+
+    /// Diagnostic only (stall dump): QMan QUERYFQ_NP for `fqid`. Returns
+    /// `(state, fqd_link, byte_cnt, frm_cnt)`.
+    pub unsafe fn query_fq_np(&mut self, fqid: u32) -> Result<(u8, u32, u32, u32), String> {
+        let cr = self.ce + QM_CL_CR;
+        let rr = self.ce + QM_CL_RR0 + self.mc_rridx * 64;
+        zero_cl(cr);
+        write_volatile((cr + 4) as *mut u32, (fqid & 0x00ff_ffff).to_be());
+        dsb_sy();
+        write_volatile(cr as *mut u8, QM_MCC_VERB_QUERYFQ_NP | self.mc_vbit);
+        dsb_sy();
+        dc_cvac(cr);
+        dc_civac(rr);
+        dsb_sy();
+        let mut res = Err(format!("QUERYFQ_NP fqid={fqid} timed out"));
+        for _ in 0..100_000 {
+            dc_civac(rr);
+            dsb_sy();
+            if read_volatile(rr as *const u8) != 0 {
+                let rd32 = |o: usize| u32::from_be(read_volatile((rr + o) as *const u32));
+                let result = read_volatile((rr + 1) as *const u8);
+                res = if result == QM_MCR_RESULT_OK {
+                    Ok((read_volatile((rr + 3) as *const u8), rd32(4), rd32(40), rd32(44)))
+                } else {
+                    Err(format!("QUERYFQ_NP fqid={fqid} result={result:#x}"))
+                };
+                break;
+            }
+        }
+        self.mc_rridx ^= 1;
+        self.mc_vbit ^= QM_MCC_VERB_VBIT;
+        res
+    }
+
+    /// Diagnostic only: QMan portal ring state (hardware indices vs the driver's cursor).
+    pub unsafe fn dump(&self) -> String {
+        let entry = self.ce + QM_CL_DQRR + (self.dqrr_pi << 6);
+        dc_civac(entry);
+        dsb_sy();
+        let verb = read_volatile(entry as *const u8);
+        format!(
+            "qman portal: eqcr_pi={:#x} eqcr_ci={:#x} sw_eq_idx={} avail={} dqrr_pi={:#x} dqrr_ci={:#x} sw_dq_pi={} sw_vbit={:#x} entry_verb={verb:#x} mr_pi={:#x} mr_ci={:#x} isr={:#x} ier={:#x} isdr={:#x}",
+            rd_be32(self.ci, QM_REG_EQCR_PI_CINH),
+            rd_be32(self.ci, QM_REG_EQCR_CI_CINH),
+            self.eqcr_idx,
+            self.eqcr_avail,
+            rd_be32(self.ci, QM_REG_DQRR_PI_CINH),
+            rd_be32(self.ci, QM_REG_DQRR_CI_CINH),
+            self.dqrr_pi,
+            self.dqrr_vbit,
+            rd_be32(self.ci, QM_REG_MR_PI_CINH),
+            rd_be32(self.ci, QM_REG_MR_CI_CINH),
+            rd_be32(self.ci, QM_REG_ISR),
+            rd_be32(self.ci, QM_REG_IER),
+            rd_be32(self.ci, QM_REG_ISDR),
+        )
     }
 
     /// Enable the portal's DQRR non-empty interrupt (`QM_PIRQ_DQRI`) and uninhibit delivery.
