@@ -82,7 +82,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     // TODO: Let all of the USB drivers fork or be managed externally, and xhcid won't have to keep
     // track of all the drivers.
-    let mut scsi = Scsi::new(&mut *protocol).expect("usbscsid: failed to setup SCSI");
+    let mut scsi = match Scsi::new(&mut *protocol) {
+        Ok(scsi) => scsi,
+        Err(err) => {
+            // No usable device: say so and exit (no panic, no backtrace).
+            eprintln!("usbscsid: failed to set up SCSI: {err}; exiting, no disk is registered");
+            std::process::exit(1);
+        }
+    };
     println!("SCSI initialized");
     println!(
         "usbscsid: {} blocks of {} bytes ({} MiB)",
