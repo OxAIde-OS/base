@@ -679,7 +679,11 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         };
         match ev.user_data {
             Source::Rx => {
-                let _ = rx_wake_r.read(&mut drain);
+                // Drain until empty (the pipe is non-blocking), then post EVENT_READ to the
+                // readers: driver-network only does that from notify_readers() (base#63).
+                while matches!(rx_wake_r.read(&mut drain), Ok(n) if n > 0) {}
+                scheme.notify_readers().expect("cdcecmd: failed to notify readers");
+                continue;
             }
             Source::Tick => {
                 let _ = tick_r.read(&mut drain);
