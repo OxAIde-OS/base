@@ -442,3 +442,79 @@ impl Bpmp {
         Ok(r[4..4 + len].to_vec())
     }
 }
+
+/// The one PMIC write that exists: the RTC read-buffer update strobe. MAX77620-family RTC UPDATE0 (register 0x04):
+/// bit 4 = read buffer update (RBUDR), bit 0 = write buffer update (UDR). The value written is always
+/// `(old & !UDR) | RBUDR`: the strobe that copies the running counter into the read registers, and never the strobe
+/// that would copy the write registers (the time) into the counter. The RTC time itself is never written.
+pub const PMIC_RTC_UPDATE0: u8 = 0x04;
+const RTC_UPDATE0_UDR: u8 = 0x01;
+const RTC_UPDATE0_RBUDR: u8 = 0x10;
+
+impl Bpmp {
+    /// Latch the running RTC counter into the read registers (UPDATE0 read, then write `(old & !0x01) | 0x10`),
+    /// then wait 16 ms for the buffer to update.
+    pub fn pmic_rtc_latch(&mut self) -> Result<(), Error> {
+        let old = self.pmic_rtc_read(PMIC_RTC_UPDATE0, 1)?[0];
+        let new = (old & !RTC_UPDATE0_UDR) | RTC_UPDATE0_RBUDR;
+        let mut msgs: Vec<u8> = Vec::new();
+        msgs.extend_from_slice(&PMIC_RTC_ADDR.to_le_bytes());
+        msgs.extend_from_slice(&0u16.to_le_bytes()); // write
+        msgs.extend_from_slice(&2u16.to_le_bytes());
+        msgs.push(PMIC_RTC_UPDATE0);
+        msgs.push(new);
+        let mut req = 1u32.to_le_bytes().to_vec(); // CMD_I2C_XFER
+        req.extend_from_slice(&PMIC_I2C_BUS.to_le_bytes());
+        req.extend_from_slice(&(msgs.len() as u32).to_le_bytes());
+        req.extend_from_slice(&msgs);
+        let r = self.call(MRQ_I2C, &req, 4)?;
+        let n = u32::from_le_bytes(r[..4].try_into().unwrap());
+        if n != 0 {
+            return Err(Error::Bpmp(-1000 - n as i32));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        Ok(())
+    }
+}
+
+/// Seconds since 1970 from the PMIC RTC registers 0x02..0x0D (as read after a latch), or None when the registers are
+/// not a plausible time (12 hour mode, a field out of range, or a year before 2025: an RTC that was never set).
+pub fn pmic_rtc_epoch(r: &[u8]) -> Option<u64> {
+    if r.len() < 12 {
+        return None;
+    }
+    let control = r[1];
+    let (bcd, h24) = (control & 1 != 0, control & 2 != 0);
+    if !h24 {
+        return None;
+    }
+    let dec = |v: u8, mask: u8| -> u64 {
+        let v = v & mask;
+        if bcd { u64::from(v >> 4) * 10 + u64::from(v & 0xf) } else { u64::from(v) }
+    };
+    let (sec, min, hour) = (dec(r[5], 0x7f), dec(r[6], 0x7f), dec(r[7], 0x3f));
+    let (month, year, day) = (dec(r[9], 0x1f), 2000 + dec(r[10], 0x7f), dec(r[11], 0x3f));
+    if sec > 59 || min > 59 || hour > 23 || !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 2025 {
+        return None;
+    }
+    // days from civil (Howard Hinnant)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+#[cfg(test)]
+mod rtc_tests {
+    #[test]
+    fn epoch_known() {
+        // 2026-12-26 12:54:56, BCD, 24 h, regs 0x02..0x0D
+        let r = [0, 0x03, 0, 0, 0, 0x56, 0x54, 0x12, 0x06, 0x12, 0x26, 0x26];
+        assert_eq!(super::pmic_rtc_epoch(&r), Some(1_798_289_696));
+        assert_eq!(super::pmic_rtc_epoch(&[0; 12]), None);
+    }
+}

@@ -15,6 +15,10 @@
 //! | `thermal/<z>` | `temp_mc=<millicelsius> thermtrip_mc=<m>` | - (MRQ_THERMAL, read only)                  |
 //!
 //! | `pmic-rtc`   | PMIC RTC regs 0x02..0x0D, unlatched, decoded (MRQ_I2C, bus 5, addr 0x68, read only) | - (never) |
+//! | `pmic-rtc-latched` | the same after the RTC read-buffer latch (the one PMIC write: UPDATE0 0x04 = (old & !0x01) | 0x10, then 16 ms), with `epoch=` | - (never) |
+//!
+//! At start bpmpd latches and reads the PMIC RTC once and, if the time is plausible, sets the system wall clock from it
+//! (`/scheme/sys/update_time_offset`); a later NTP client can correct it.
 //!
 //! Read-only inspection nodes (no setter is reachable through them):
 //!
@@ -51,6 +55,8 @@ enum Kind {
     Thermal,
     /// Read-only PMIC RTC registers over MRQ_I2C (unlatched).
     PmicRtc,
+    /// The same registers after the read-buffer latch (the only PMIC write).
+    PmicRtcLatched,
     ClkInfo,
     /// ROUND_RATE with the requested rate.
     ClkRound(i64),
@@ -105,6 +111,37 @@ fn render_pmic_rtc(b: &mut Bpmp) -> String {
     }
 }
 
+/// Latch, then read the PMIC RTC registers 0x02..0x0D. Returns the registers and the plausible epoch, if any.
+fn pmic_rtc_latched_read(b: &mut Bpmp) -> Result<(Vec<u8>, Option<u64>), String> {
+    b.pmic_rtc_latch().map_err(|e| format!("latch: {e}"))?;
+    let n = usize::from(ipc::PMIC_RTC_REG_LAST - ipc::PMIC_RTC_REG_FIRST) + 1;
+    let r = b.pmic_rtc_read(ipc::PMIC_RTC_REG_FIRST, n).map_err(|e| format!("read: {e}"))?;
+    let epoch = ipc::pmic_rtc_epoch(&r);
+    Ok((r, epoch))
+}
+
+fn render_pmic_rtc_latched(b: &mut Bpmp) -> String {
+    match pmic_rtc_latched_read(b) {
+        Err(e) => format!("error: {e}\n"),
+        Ok((r, epoch)) => {
+            let hex: Vec<String> = r.iter().map(|v| format!("{v:02x}")).collect();
+            format!("addr={:#x} regs 02..0d (latched): {}\nepoch={}\n", ipc::PMIC_RTC_ADDR, hex.join(" "), epoch.map_or("none".to_string(), |e| e.to_string()))
+        }
+    }
+}
+
+/// Set the system wall clock to `epoch` (seconds, UTC): the kernel keeps `start = wall - monotonic`.
+fn set_wall_clock(epoch: u64) -> Result<(), String> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return Err("clock_gettime(CLOCK_MONOTONIC) failed".into());
+    }
+    let mono_ns = ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128;
+    let wall_ns = u128::from(epoch) * 1_000_000_000;
+    let start = wall_ns.checked_sub(mono_ns).ok_or("monotonic clock is ahead of the RTC time")?;
+    std::fs::write("/scheme/sys/update_time_offset", start.to_ne_bytes()).map_err(|e| format!("update_time_offset: {e}"))
+}
+
 fn parse_id(s: &str) -> Option<u32> {
     match s.strip_prefix("0x") {
         Some(h) => u32::from_str_radix(h, 16).ok(),
@@ -150,6 +187,7 @@ impl BpmpScheme {
                 Ok(format!("temp_mc={t} thermtrip_mc={trip}\n"))
             }
             Kind::PmicRtc => Ok(render_pmic_rtc(b)),
+            Kind::PmicRtcLatched => Ok(render_pmic_rtc_latched(b)),
             Kind::Reset | Kind::Uphy => Ok(String::new()),
             Kind::ClkInfo => {
                 let i = b.clk_get_all_info(id).map_err(map_err)?;
@@ -193,7 +231,7 @@ impl BpmpScheme {
             Kind::Pg => "pg",
             Kind::Uphy => "uphy",
             Kind::Thermal => "thermal",
-            Kind::PmicRtc => return Err(Error::new(EACCES)), // read only
+            Kind::PmicRtc | Kind::PmicRtcLatched => return Err(Error::new(EACCES)), // read only
             _ => "ro",
         });
         let r = match (kind, verb) {
@@ -243,6 +281,7 @@ impl SchemeSync for BpmpScheme {
         let (kind, id) = match (parts.next(), parts.next()) {
             (Some("ping"), None) => (Kind::Ping, 0),
             (Some("pmic-rtc"), None) => (Kind::PmicRtc, 0),
+            (Some("pmic-rtc-latched"), None) => (Kind::PmicRtcLatched, 0),
             (Some("thermal"), Some("zones")) => (Kind::Thermal, u32::MAX),
             (Some(k @ ("clk" | "reset" | "pg" | "uphy" | "thermal")), Some(id)) => {
                 let id = parse_id(id).ok_or(Error::new(ENOENT))?;
@@ -415,6 +454,15 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         }
     };
     let mut scheme = BpmpScheme { bpmp, handles: HandleMap::new() };
+    // Onboard time first (the battery-backed PMIC RTC), before the null namespace is entered below.
+    match pmic_rtc_latched_read(&mut scheme.bpmp) {
+        Ok((_, Some(epoch))) => match set_wall_clock(epoch) {
+            Ok(()) => log::info!("bpmpd: wall clock set from the PMIC RTC: epoch {epoch}"),
+            Err(e) => log::warn!("bpmpd: PMIC RTC time {epoch} not applied: {e}"),
+        },
+        Ok((r, None)) => log::warn!("bpmpd: PMIC RTC time not plausible (never set?): regs {r:02x?}; wall clock left alone"),
+        Err(e) => log::warn!("bpmpd: PMIC RTC not read: {e}; wall clock left alone"),
+    }
     let socket = Socket::create().expect("bpmpd: failed to create the scheme socket");
     register_sync_scheme(&socket, "bpmp", &mut scheme).expect("bpmpd: failed to register the bpmp scheme");
     daemon.ready();
