@@ -427,6 +427,72 @@ fn set_nonblock(fd: std::os::fd::RawFd) {
     }
 }
 
+/// Realtek adapters boot as a one-LUN "driver CD" (class 8/6/80, 0bda:8151); ejecting the
+/// medium makes them re-enumerate as the Ethernet persona. Bulk-Only Transport (USB Mass
+/// Storage BOT spec): CBW with SCSI START STOP UNIT (LoEj=1, Start=0), then read the CSW.
+fn eject_driver_cd(handle: &XhciClientHandle, dev: &xhcid_interface::DevDesc) {
+    let Some(cfg) = dev.config_descs.first() else {
+        log::error!("cdcecmd: driver-CD persona without a configuration");
+        return;
+    };
+    let mut ep_num = 0u8;
+    let mut found = None;
+    for ifd in &cfg.interface_descs {
+        let (mut bi, mut bo) = (None, None);
+        for ep in &ifd.endpoints {
+            ep_num += 1;
+            match (ep.ty(), ep.direction()) {
+                (EndpointTy::Bulk, EndpDirection::In) => bi = Some(ep_num),
+                (EndpointTy::Bulk, EndpDirection::Out) => bo = Some(ep_num),
+                _ => {}
+            }
+        }
+        if ifd.class == 8 && ifd.alternate_setting == 0 {
+            if let (Some(i), Some(o)) = (bi, bo) {
+                found = Some((ifd.number, i, o));
+                break;
+            }
+        }
+    }
+    let Some((ifnum, ep_in, ep_out)) = found else {
+        log::error!("cdcecmd: driver-CD persona: no bulk endpoints on the mass-storage interface");
+        return;
+    };
+    log::info!(
+        "cdcecmd: Realtek driver-CD persona (0bda:8151): ejecting to switch to Ethernet (if {ifnum}, bulk in {ep_in} out {ep_out})"
+    );
+    if let Err(err) = handle.configure_endpoints(&ConfigureEndpointsReq {
+        config_desc: cfg.configuration_value,
+        interface_desc: Some(ifnum),
+        alternate_setting: Some(0),
+        hub_ports: None,
+    }) {
+        log::error!("cdcecmd: configure_endpoints for eject failed: {err}");
+        return;
+    }
+    let (Ok(mut bin), Ok(mut bout)) = (handle.open_endpoint(ep_in), handle.open_endpoint(ep_out))
+    else {
+        log::error!("cdcecmd: cannot open the mass-storage endpoints");
+        return;
+    };
+    let mut cbw = [0u8; 31];
+    cbw[0..4].copy_from_slice(&0x4342_5355u32.to_le_bytes()); // "USBC"
+    cbw[4..8].copy_from_slice(&0x4A55_5354u32.to_le_bytes()); // tag
+    // data transfer length 0, flags 0 (host to device), LUN 0
+    cbw[14] = 6; // CB length
+    cbw[15..21].copy_from_slice(&[0x1B, 0x00, 0x00, 0x00, 0x02, 0x00]); // START STOP UNIT, LoEj
+    if let Err(err) = bout.transfer_write(&cbw) {
+        log::warn!("cdcecmd: eject CBW failed: {err}");
+        return;
+    }
+    let mut csw = [0u8; 13];
+    match bin.transfer_read(&mut csw) {
+        Ok(st) => log::info!("cdcecmd: eject CSW read {:?}, CSW status byte {:#04x}", st, csw[12]),
+        // The adapter may drop off the bus before answering: that is the expected outcome.
+        Err(err) => log::info!("cdcecmd: no CSW after eject ({err}); device probably re-enumerating"),
+    }
+}
+
 fn daemon(daemon: daemon::Daemon) -> ! {
     const USAGE: &str = "usage: cdcecmd <scheme> <port> <interface>";
     let mut args = env::args().skip(1);
@@ -463,6 +529,14 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             process::exit(1);
         }
     };
+
+    if let Ok(dev) = handle.get_standard_descs() {
+        if dev.vendor == 0x0bda && dev.product == 0x8151 {
+            eject_driver_cd(&handle, &dev);
+            // The adapter re-enumerates as Ethernet; xhcid spawns us again for that persona.
+            process::exit(0);
+        }
+    }
 
     let Some((vendor, product, sel)) = find_cdcecm(&handle) else {
         log::error!("cdcecmd: no CDC-ECM configuration found on {scheme_name} port {port}");

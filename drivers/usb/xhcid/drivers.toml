@@ -1,3 +1,16 @@
+# Realtek USB Ethernet adapters (RTL8151/RTL8153 family) first present a "driver CD" mass
+# storage persona (0bda:8151, 8/6/80). cdcecmd ejects it (SCSI START STOP UNIT, LoEj) so the
+# adapter re-enumerates as Ethernet. This entry must stay ahead of the generic SCSI one.
+[[drivers]]
+name = "Realtek driver-CD persona (eject)"
+class = 8
+subclass = 6
+protocol = 80
+ids = { 0x0bda = [
+    0x8151, # Realtek USB 10/100/1000 LAN in its driver-CD persona
+] }
+command = ["cdcecmd", "$SCHEME", "$PORT", "$IF_NUM"]
+
 # Re-enabled in the surface-pro3 fork (2026-11-06). The intermittent hangs
 # upstream disabled this for were in xhcid (lost thread wakeups, a single
 # blocking request loop, re-registered event waiters), not in usbscsid.
@@ -69,6 +82,7 @@ subclass = -1
 ids = { 0x0bda = [
     0x8153, # Realtek RTL8153 USB 3.0 Gigabit Ethernet
     0x8152, # Realtek RTL8152 USB 2.0 Fast Ethernet (ECM config 2)
+    0x8156, # Realtek RTL8156 USB 2.5G Ethernet (ECM config 2)
 ] }
 command = ["cdcecmd", "$SCHEME", "$PORT", "$IF_NUM"]
 

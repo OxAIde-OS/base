@@ -154,6 +154,16 @@ impl<const N: usize> Xhci<N> {
                 continue;
             }
 
+            info!(
+                "port {} iface {} device {:04x}:{:04x} class {}.{} proto {}: looking for a subdriver",
+                port,
+                ifdesc.number,
+                dev_desc.vendor,
+                dev_desc.product,
+                ifdesc.class,
+                ifdesc.sub_class,
+                ifdesc.protocol
+            );
             let rootfs = self.rootfs_config_loaded.load(Ordering::SeqCst);
             let drivers_config = self.drivers_config.lock().unwrap().clone();
             if let Some(driver) = drivers_config.drivers.iter().find(|driver| {
