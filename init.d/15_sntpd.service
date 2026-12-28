@@ -1,0 +1,9 @@
+[unit]
+description = "Set the clock from an SNTP server once the network is up"
+requires_weak = [
+    "10_dhcpd.service",
+]
+
+[service]
+cmd = "sntpd"
+type = "oneshot_async"

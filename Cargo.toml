@@ -15,6 +15,7 @@ members = [
     "netbench",
     "netstack",
     "ptyd",
+    "sntpd",
     "ramfs",
     "randd",
     "scheme-utils",

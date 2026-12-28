@@ -387,6 +387,7 @@ dependencies = [
  "common",
  "daemon",
  "dt-interface",
+ "libc",
  "libredox 0.2.0",
  "log",
  "redox-scheme",
@@ -3224,6 +3225,13 @@ dependencies = [
  "redox_event",
  "redox_syscall 0.9.5",
  "xhcid",
+]
+
+[[package]]
+name = "sntpd"
+version = "0.0.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

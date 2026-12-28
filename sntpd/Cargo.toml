@@ -1,0 +1,10 @@
+[package]
+name = "sntpd"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
