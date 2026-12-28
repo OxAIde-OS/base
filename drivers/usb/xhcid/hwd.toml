@@ -1,5 +1,5 @@
-# Platform (devicetree) xHCI controllers. Rootfs pass (hwd --spawn).
+# Platform (devicetree) xHCI controllers. Rootfs pass (hwd --spawn). The Cadence USB3 controller (cdns,usb3, TI J721E) is started from the initfs, see hwd-initfs.toml.
 [[drivers]]
 name = "xHCI (DWC3 / generic)"
-compatible = ["snps,dwc3", "fsl,ls1046a-dwc3", "fsl,ls1028a-dwc3", "generic-xhci", "cdns,usb3"]
+compatible = ["snps,dwc3", "fsl,ls1046a-dwc3", "fsl,ls1028a-dwc3", "generic-xhci"]
 command = ["xhcid"]
