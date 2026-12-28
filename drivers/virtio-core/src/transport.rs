@@ -36,7 +36,6 @@ pub const fn queue_part_sizes(queue_size: usize) -> (usize, usize, usize) {
     const AVAILABLE_ALIGN: usize = 2;
     const USED_ALIGN: usize = 4;
 
-    let queue_size = queue_size as usize;
     let desc = size_of::<Descriptor>() * queue_size;
 
     // `avail_header`: Size of the available ring header and the footer.
@@ -233,7 +232,7 @@ impl Queue {
         self.available.set_head_idx(0);
 
         // Drain all of the available descriptors.
-        while let Some(_) = self.descriptor_stack.pop() {}
+        while self.descriptor_stack.pop().is_some() {}
 
         // Refill the descriptor stack.
         (0..self.descriptor.len() as u16).for_each(|i| self.descriptor_stack.push(i));
@@ -439,7 +438,7 @@ pub struct Available {
     queue_size: usize,
 }
 
-impl<'a> Available {
+impl Available {
     pub fn ring(&self) -> &AvailableRing {
         unsafe { &*self.mem.as_ptr().cast() }
     }
@@ -499,7 +498,7 @@ impl<'a> Available {
     }
 }
 
-impl<'a> Drop for Available {
+impl Drop for Available {
     fn drop(&mut self) {
         log::warn!(
             "virtio-core: dropping 'available' ring at {:#x}",
@@ -636,12 +635,16 @@ pub trait Transport: Sync + Send {
     /// Returns the maximum number of virtqueues the device supports.
     fn num_queues(&self) -> u16;
 
-    /// Creates a virtqueue on `irq`'s vector and watches that vector.
+    /// Creates a virtqueue on `irq`'s vector.
     ///
-    /// Prefer [`crate::Device::setup_queue`], which allocates `irq` from this
-    /// device's [`pcid_interface::irq_helpers::Msix`] table. `InterruptVector`
-    /// is what keeps the table index and IRQ file paired.
-    fn setup_queue(&self, irq: InterruptVector) -> Result<Arc<Queue>, Error>;
+    /// Prefer [`crate::Device::setup_queue`], which allocates `irq` from this device's
+    /// [`pcid_interface::irq_helpers::Msix`] table and installs the default IRQ handler for it.
+    /// `InterruptVector` is what keeps the table index and IRQ file paired.
+    fn setup_queue(&self, irq: &InterruptVector) -> Result<Arc<Queue>, Error>;
+
+    /// Start the default IRQ handler thread for `irq` on `queue`. On an interrupt, it drains the
+    /// used queue.
+    fn setup_default_irq_handler(&self, irq: InterruptVector, queue: Arc<Queue>);
 
     // TODO(andypython): Should this function be unsafe?
     fn reinit_queue(&self, queue: Arc<Queue>);
@@ -684,8 +687,10 @@ impl<'a> StandardTransport<'a> {
             device_space,
         })
     }
+}
 
-    fn attach_irq(&self, irq: InterruptVector, queue: Arc<Queue>) {
+impl Transport for StandardTransport<'_> {
+    fn setup_default_irq_handler(&self, irq: InterruptVector, queue: Arc<Queue>) {
         let group = {
             let vector = queue.vector;
             let mut groups = self.irq_groups.lock().unwrap();
@@ -734,9 +739,7 @@ impl<'a> StandardTransport<'a> {
             }
         });
     }
-}
 
-impl Transport for StandardTransport<'_> {
     fn load_config(&self, offset: u8, size: u8) -> u64 {
         unsafe {
             let ptr = self.device_space.add(offset as usize);
@@ -814,7 +817,7 @@ impl Transport for StandardTransport<'_> {
         self.common.lock().unwrap().num_queues.get()
     }
 
-    fn setup_queue(&self, irq: InterruptVector) -> Result<Arc<Queue>, Error> {
+    fn setup_queue(&self, irq: &InterruptVector) -> Result<Arc<Queue>, Error> {
         let mut common = self.common.lock().unwrap();
 
         let queue_index = self.queue_index.fetch_add(1, Ordering::SeqCst);
@@ -864,7 +867,6 @@ impl Transport for StandardTransport<'_> {
         );
 
         drop(common);
-        self.attach_irq(irq, queue.clone());
         Ok(queue)
     }
 

@@ -5,9 +5,9 @@
 //! - CRTCs and connectors mirror DRM's (GETRESOURCES, GETCONNECTOR).
 //! - Dumb buffers are DRM dumb buffers, mapped with lkpi_dev_mmap.
 //! - set_crtc records the mode; set_plane programs the CRTC with SETCRTC
-//!   when its fb, mode or connectors change, and otherwise reports damage
-//!   with DIRTYFB (which is how i915 learns to flush CPU writes for
-//!   scanout).
+//!   when its mode or connectors change, with a page flip when only the fb
+//!   changes (see `flip`), and otherwise reports damage with DIRTYFB (which
+//!   is how i915 learns to flush CPU writes for scanout).
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -135,6 +135,21 @@ pub struct DrmFb {
     handle: u32,
     map: Arc<Mapping>,
     pitch: u32,
+    /// What a client reported as changed (DIRTYFB) for the next flip to this fb (cleared by that flip):
+    /// None = nothing reported, so assume all of it; Some(Some(d)) = the rows of `d` only.
+    dirty: std::sync::Mutex<Option<Option<Damage>>>,
+}
+
+fn damage_union(a: Damage, b: Damage) -> Damage {
+    if a.width == 0 || a.height == 0 {
+        return b;
+    }
+    if b.width == 0 || b.height == 0 {
+        return a;
+    }
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    let (x2, y2) = ((a.x + a.width).max(b.x + b.width), (a.y + a.height).max(b.y + b.height));
+    Damage { x, y, width: x2 - x, height: y2 - y }
 }
 
 impl Framebuffer for DrmFb {}
@@ -156,6 +171,39 @@ struct CrtcHw {
     connectors: Vec<u32>,
 }
 
+/// DRM_IOCTL_MODE_PAGE_FLIP argument (struct drm_mode_crtc_page_flip).
+#[repr(C)]
+#[derive(Default)]
+struct PageFlip {
+    crtc_id: u32,
+    fb_id: u32,
+    flags: u32,
+    reserved: u32,
+    user_data: u64,
+}
+
+const DRM_MODE_PAGE_FLIP_EVENT: u32 = 1;
+const DRM_EVENT_FLIP_COMPLETE: u32 = 2;
+/// LinuxKPI errno values (FreeBSD numbering).
+const LK_EAGAIN: i32 = 35;
+const LK_EBUSY: i32 = 16;
+const LK_ENOMEM: i32 = 12;
+/// A flip that has not completed after this long is given up on.
+const FLIP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Flip statistics are logged every this many flips.
+const FLIP_STATS_EVERY: u32 = 600;
+
+/// Page flip accounting, for the per-frame cost on hardware.
+#[derive(Debug, Default)]
+struct FlipStats {
+    n: u32,
+    queue: std::time::Duration,
+    wait: std::time::Duration,
+    wait_max: std::time::Duration,
+    /// Time spent flushing a new fb's mapping before a flip.
+    flush: std::time::Duration,
+}
+
 #[derive(Debug)]
 struct CrtcWant {
     mode: Option<drm_mode_modeinfo>,
@@ -169,8 +217,24 @@ pub struct DrmAdapter {
     desc: &'static [u8],
     unique: String,
     min_max: (u32, u32, u32, u32),
+    /// Last real probe per connector: GETCONNECTOR with count_modes == 0 re-probes (DPCD/AUX reads, tens of ms
+    /// each, spinning a CPU); clients poll it, so repeat probes within PROBE_MIN_INTERVAL reuse the cached state.
+    last_probe: std::collections::HashMap<u32, std::time::Instant>,
     want: HashMap<u32, CrtcWant>,
     hw: HashMap<u32, CrtcHw>,
+    /// CRTCs with a page flip queued whose completion event has not been read.
+    pending: HashMap<u32, std::time::Instant>,
+    /// Flip-complete events read from the shared DRM file, per CRTC (user_data), not yet claimed by that CRTC's waiter.
+    flip_done: std::collections::HashSet<u32>,
+    /// Page flips on; cleared by I915D_NO_PAGEFLIP or after a flip failed.
+    page_flip: bool,
+    stats: FlipStats,
+    crtc_order: Vec<u32>,
+    vblank_diag_done: bool,
+    flips_total: u64,
+    events_read: u64,
+    flip_failures: u32,
+    enomem_logs: u32,
 }
 
 fn mode_bytes(m: &drm_mode_modeinfo) -> [u8; size_of::<drm_mode_modeinfo>()] {
@@ -189,8 +253,19 @@ impl DrmAdapter {
             desc,
             unique,
             min_max: (0, 8192, 0, 8192),
+            last_probe: Default::default(),
             want: HashMap::new(),
             hw: HashMap::new(),
+            pending: HashMap::new(),
+            flip_done: Default::default(),
+            page_flip: std::env::var_os("I915D_NO_PAGEFLIP").is_none(),
+            stats: FlipStats::default(),
+            crtc_order: Vec::new(),
+            vblank_diag_done: false,
+            flips_total: 0,
+            events_read: 0,
+            flip_failures: 0,
+            enomem_logs: 0,
         })
     }
 
@@ -277,6 +352,186 @@ impl DrmAdapter {
         Ok(())
     }
 
+    /// Diagnostics for a missing vblank/flip event: the hardware frame
+    /// counter, how many interrupts the driver got, and whether a vblank
+    /// wait (which needs the vblank interrupt) completes.
+    fn vblank_diag(&mut self, crtc: u32, tag: &str) {
+        use std::sync::atomic::Ordering;
+        let seq = |s: &Self| {
+            // struct drm_crtc_get_sequence { u32 crtc_id, active; u64 sequence; s64 sequence_ns; }
+            let mut g = [0u64; 3];
+            g[0] = u64::from(crtc);
+            s.drm.ioctl(0x3b, &mut g).map(|()| (g[0] >> 32, g[1])).map_err(|e| e)
+        };
+        let irqs0 = crate::pci::IRQ_FIRES.load(Ordering::Relaxed);
+        let s0 = seq(self);
+        let index = self.crtc_order.iter().position(|&c| c == crtc).unwrap_or(0) as u64;
+        // union drm_wait_vblank: request { u32 type, sequence; unsigned long signal }, reply { u32 type, sequence; long tval_sec, tval_usec }
+        let mut w = [0u64; 3];
+        w[0] = 1 /* _DRM_VBLANK_RELATIVE */ | (index << 1) | (1u64 << 32);
+        let t0 = std::time::Instant::now();
+        let wr = self.drm.ioctl(0x3a, &mut w);
+        let wt = t0.elapsed();
+        let s1 = seq(self);
+        // The same wait as an event (_DRM_VBLANK_EVENT): does a vblank event reach read()?
+        let mut we = [0u64; 3];
+        we[0] = 1 | (index << 1) | 0x0400_0000 | (1u64 << 32);
+        we[1] = 0xD1A6;
+        let wer = self.drm.ioctl(0x3a, &mut we);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mut ebuf = [0u8; 256];
+        let er = self.drm.read(&mut ebuf);
+        log::info!(
+            "i915d: vblank diag [{tag}] WAIT_VBLANK|EVENT {wer:?}, read after 60 ms: {er:?} {:02x?}",
+            &ebuf[..er.as_ref().map_or(0, |n| (*n).min(40))]
+        );
+        let irqs1 = crate::pci::IRQ_FIRES.load(Ordering::Relaxed);
+        log::info!(
+            "i915d: vblank diag [{tag}] CRTC {crtc} (index {index}): seq {s0:?} -> {s1:?} (active, sequence); WAIT_VBLANK {wr:?} in {wt:?} (reply seq {}); irqs {irqs0} -> {irqs1}",
+            w[0] >> 32
+        );
+    }
+
+    /// Read the DRM file's events; true once the flip pending on `crtc` has completed.
+    fn read_flip_events(&mut self, crtc: u32) -> bool {
+        self.drain_events();
+        self.flip_done.remove(&crtc)
+    }
+
+    /// Read every queued event; a flip-complete event marks the CRTC named
+    /// by its user_data (both outputs share this one file).
+    fn drain_events(&mut self) {
+        let mut buf = [0u8; 256];
+        loop {
+            match self.drm.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // struct drm_event { u32 type, length }, then (for
+                    // vblank/flip events) u64 user_data, tv_sec, tv_usec,
+                    // sequence, crtc_id.
+                    let mut off = 0;
+                    while off + 8 <= n {
+                        let ty = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+                        let len = (u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize).max(8);
+                        let ud0 = if off + 16 <= n { u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap()) } else { 0 };
+                        log::debug!("i915d: DRM event type {ty} len {len} user_data {ud0:#x}");
+                        self.events_read += 1;
+                        if ty == DRM_EVENT_FLIP_COMPLETE && off + 16 <= n {
+                            let ud = u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap());
+                            self.flip_done.insert(ud as u32);
+                        }
+                        off += len;
+                    }
+                }
+                Err(e) if e == -LK_EAGAIN || e == -11 => break,
+                Err(e) => {
+                    log::warn!("i915d: reading DRM events: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Wait for the flip pending on `crtc` (bounded). False if it never
+    /// completed, which turns page flips off.
+    fn wait_flip(&mut self, crtc: u32) -> bool {
+        let Some(since) = self.pending.get(&crtc).copied() else { return true };
+        let t0 = std::time::Instant::now();
+        loop {
+            if self.read_flip_events(crtc) {
+                break;
+            }
+            if since.elapsed() > FLIP_TIMEOUT {
+                self.vblank_diag(crtc, "flip timeout");
+                let late = self.read_flip_events(crtc);
+                log::warn!("i915d: flip event after the diagnostics: {late}");
+                log::warn!("i915d: page flip on CRTC {crtc} did not complete in {FLIP_TIMEOUT:?}; page flips off");
+                self.page_flip = false;
+                self.pending.remove(&crtc);
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
+        self.pending.remove(&crtc);
+        let w = t0.elapsed();
+        self.stats.wait += w;
+        self.stats.wait_max = self.stats.wait_max.max(w);
+        true
+    }
+
+    /// Queue a flip to `fb_id` (same mode and connectors); false if the
+    /// caller has to SETCRTC instead.
+    fn flip(&mut self, crtc: u32, fb_id: u32) -> bool {
+        if !self.page_flip || !self.wait_flip(crtc) {
+            return false;
+        }
+        // An event left over from a flip we gave up on must not count for this one.
+        self.drain_events();
+        self.flip_done.remove(&crtc);
+        let t0 = std::time::Instant::now();
+        let mut tries = 0;
+        loop {
+            let mut pf = PageFlip { crtc_id: crtc, fb_id, flags: DRM_MODE_PAGE_FLIP_EVENT, reserved: 0, user_data: u64::from(crtc) };
+            match self.drm.ioctl(nr::MODE_PAGE_FLIP, &mut pf) {
+                Ok(()) => break,
+                Err(e) if e == -LK_EBUSY && tries == 0 => {
+                    // A flip we did not see complete: wait for it, once.
+                    tries += 1;
+                    self.pending.insert(crtc, std::time::Instant::now());
+                    if !self.wait_flip(crtc) {
+                        return false;
+                    }
+                }
+                Err(e) if e == -LK_ENOMEM && tries < 2 => {
+                    // Seen on the SP3 after ~100 s of flips. Events we never read would use up the file's event
+                    // space (the driver says ENOMEM then); read what is queued and try once more.
+                    tries += 2;
+                    let before = self.events_read;
+                    self.drain_events();
+                    if self.enomem_logs < 5 {
+                        self.enomem_logs += 1;
+                        log::warn!(
+                            "i915d: PAGE_FLIP on CRTC {crtc}: ENOMEM after {} flips queued, {} events read ({} just now); retrying once",
+                            self.flips_total,
+                            self.events_read,
+                            self.events_read - before
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => {
+                    // This frame goes through SETCRTC; flips stay on unless they keep failing.
+                    self.flip_failures += 1;
+                    if self.flip_failures <= 5 || self.flip_failures % 100 == 0 {
+                        log::warn!("i915d: PAGE_FLIP on CRTC {crtc} failed ({e}), {} failures in a row; this frame uses SETCRTC", self.flip_failures);
+                    }
+                    if self.flip_failures >= 50 {
+                        log::warn!("i915d: PAGE_FLIP keeps failing; page flips off");
+                        self.page_flip = false;
+                    }
+                    return false;
+                }
+            }
+        }
+        self.flip_failures = 0;
+        self.flips_total += 1;
+        self.pending.insert(crtc, std::time::Instant::now());
+        self.stats.queue += t0.elapsed();
+        self.stats.n += 1;
+        if self.stats.n >= FLIP_STATS_EVERY {
+            let s = std::mem::take(&mut self.stats);
+            log::info!(
+                "i915d: {} page flips: queue {:?} avg, wait for the previous flip {:?} avg, {:?} max, fb flush {:?} avg",
+                s.n,
+                s.queue / s.n,
+                s.wait / s.n,
+                s.wait_max,
+                s.flush / s.n
+            );
+        }
+        true
+    }
+
     fn program(&mut self, crtc: u32, fb_id: u32, want_mode: Option<drm_mode_modeinfo>, connectors: Vec<u32>) -> syscall::Result<()> {
         let mode = if fb_id == 0 { None } else { want_mode };
         let next = CrtcHw {
@@ -293,6 +548,22 @@ impl DrmAdapter {
             // something to replace it with, instead of going dark.
             return Ok(());
         }
+        let is_flip = self.hw.get(&crtc).is_some_and(|h| h.mode == next.mode && h.connectors == next.connectors);
+        if !is_flip {
+            log::info!(
+                "i915d: SETCRTC CRTC {crtc}: fb {}, mode {:?}, connectors {:?}",
+                next.fb_id,
+                mode.as_ref().map(|m| (m.hdisplay, m.vdisplay, m.vrefresh)),
+                next.connectors
+            );
+        }
+        if is_flip && next.fb_id != 0 && self.flip(crtc, next.fb_id) {
+            log::debug!("i915d: CRTC {crtc}: page flip to fb {}", next.fb_id);
+            self.hw.insert(crtc, next);
+            return Ok(());
+        }
+        // A modeset must not race a queued flip.
+        self.wait_flip(crtc);
         let mut sc: drm_mode_crtc = unsafe { std::mem::zeroed() };
         sc.crtc_id = crtc;
         if let Some(m) = mode {
@@ -302,7 +573,10 @@ impl DrmAdapter {
             sc.mode = m;
             sc.mode_valid = 1;
         }
-        self.drm.ioctl(nr::MODE_SETCRTC, &mut sc).map_err(err)?;
+        if let Err(e) = self.drm.ioctl(nr::MODE_SETCRTC, &mut sc) {
+            log::warn!("i915d: SETCRTC on CRTC {crtc} failed: {e}");
+            return Err(err(e));
+        }
         // A page flip (same mode and connectors, another framebuffer) is the
         // per-frame case under GPU compositing: debug only.
         let flip = self.hw.get(&crtc).is_some_and(|h| h.mode == next.mode && h.connectors == next.connectors);
@@ -310,6 +584,10 @@ impl DrmAdapter {
             log::debug!("i915d: CRTC {crtc}: flip to fb {}", next.fb_id);
             self.hw.insert(crtc, next);
             return Ok(());
+        }
+        if mode.is_some() && !self.vblank_diag_done {
+            self.vblank_diag_done = true;
+            self.vblank_diag(crtc, "first modeset");
         }
         match mode {
             Some(m) => log::info!(
@@ -351,6 +629,7 @@ impl GraphicsAdapter for DrmAdapter {
                 return;
             }
         };
+        self.crtc_order = crtcs.clone();
         let mut kms_crtcs = Vec::new();
         for &c in &crtcs {
             let (id, _primary) = objects.add_crtc(
@@ -360,6 +639,7 @@ impl GraphicsAdapter for DrmAdapter {
                 (),
                 Some((Plane { crtc_drm_id: c, cursor: true }, ())),
             );
+            log::info!("i915d: KMS crtc {id:?} = DRM CRTC {c}");
             kms_crtcs.push(id);
         }
         for &c in &conns {
@@ -402,6 +682,13 @@ impl GraphicsAdapter for DrmAdapter {
 
     fn probe_connector(&mut self, objects: &mut KmsObjects<Self>, id: KmsObjectId) -> syscall::Result<()> {
         let drm_id = objects.get_connector(id)?.lock().unwrap().driver_data.drm_id;
+        const PROBE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+        if let Some(t) = self.last_probe.get(&drm_id) {
+            if t.elapsed() < PROBE_MIN_INTERVAL {
+                return Ok(());
+            }
+        }
+        self.last_probe.insert(drm_id, std::time::Instant::now());
         let t0 = std::time::Instant::now();
         let (gc, modes, _) = self.connector(drm_id).map_err(err)?;
         log::info!(
@@ -417,6 +704,9 @@ impl GraphicsAdapter for DrmAdapter {
             _ => KmsConnectorStatus::Unknown,
         };
         c.connector_type = gc.connector_type;
+        if gc.connector_type_id != 0 {
+            c.connector_type_id = gc.connector_type_id;
+        }
         c.mm_width = gc.mm_width;
         c.mm_height = gc.mm_height;
         c.modes = modes;
@@ -495,6 +785,10 @@ impl GraphicsAdapter for DrmAdapter {
     }
 
     fn create_framebuffer_with(&mut self, buffer: &Self::Buffer, width: u32, height: u32, pitch: u32) -> Self::Framebuffer {
+        self.try_create_framebuffer_with(buffer, width, height, pitch).expect("i915d: ADDFB")
+    }
+
+    fn try_create_framebuffer_with(&mut self, buffer: &Self::Buffer, width: u32, height: u32, pitch: u32) -> syscall::Result<Self::Framebuffer> {
         let mut fb = drm_mode_fb_cmd {
             fb_id: 0,
             width,
@@ -504,9 +798,12 @@ impl GraphicsAdapter for DrmAdapter {
             depth: 24,
             handle: buffer.handle,
         };
-        self.drm.ioctl(nr::MODE_ADDFB, &mut fb).expect("i915d: ADDFB");
+        if let Err(e) = self.drm.ioctl(nr::MODE_ADDFB, &mut fb) {
+            log::warn!("i915d: ADDFB rejected for handle {} ({width}x{height}, pitch {pitch}): {e}", buffer.handle);
+            return Err(err(e));
+        }
         log::info!("i915d: fb {} = buffer handle {} ({width}x{height}, pitch {pitch})", fb.fb_id, buffer.handle);
-        DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, handle: buffer.handle, map: buffer.map.clone(), pitch }
+        Ok(DrmFb { drm: self.drm.clone(), fb_id: fb.fb_id, handle: buffer.handle, map: buffer.map.clone(), pitch, dirty: std::sync::Mutex::new(None) })
     }
 
     fn set_crtc(
@@ -521,6 +818,14 @@ impl GraphicsAdapter for DrmAdapter {
             .filter_map(|&id| objects.get_connector(id).ok())
             .map(|c| c.lock().unwrap().driver_data.drm_id)
             .collect();
+        if self.hw.get(&crtc.driver_data.drm_id).is_none() {
+            log::info!(
+                "i915d: set_crtc CRTC {}: mode {:?} connectors {:?} (not programmed yet)",
+                crtc.driver_data.drm_id,
+                state.mode.as_ref().map(|m| (m.hdisplay, m.vdisplay)),
+                connectors
+            );
+        }
         self.want.insert(crtc.driver_data.drm_id, CrtcWant { mode: state.mode, connectors });
         let fb_id = self.hw.get(&crtc.driver_data.drm_id).map_or(0, |hw| hw.fb_id);
         if state.mode.is_none() || fb_id != 0 {
@@ -530,6 +835,15 @@ impl GraphicsAdapter for DrmAdapter {
         }
         *crtc.state.lock().unwrap() = state;
         Ok(())
+    }
+
+    fn note_damage(&mut self, fb: &Self::Framebuffer, damage: Damage) {
+        // A report covers the next flip to this fb only (take()n there); several add up.
+        let mut d = fb.dirty.lock().unwrap();
+        *d = Some(Some(match *d {
+            Some(Some(prev)) => damage_union(prev, damage),
+            _ => damage,
+        }));
     }
 
     fn set_plane(
@@ -555,7 +869,20 @@ impl GraphicsAdapter for DrmAdapter {
                     let d = d.clip(f.width, f.height);
                     map.flush(d.y as usize * pitch, d.height as usize * pitch);
                 }
-                _ => map.flush(0, f.height as usize * pitch),
+                _ => {
+                    // Another fb than the one on screen: only what the client reported
+                    // as changed since it was last shown, or all of it.
+                    let reported = std::mem::take(&mut *f.driver_data.dirty.lock().unwrap());
+                    let t0 = std::time::Instant::now();
+                    match reported {
+                        Some(Some(d)) => {
+                            let d = d.clip(f.width, f.height);
+                            map.flush(d.y as usize * pitch, d.height as usize * pitch);
+                        }
+                        Some(None) | None => map.flush(0, f.height as usize * pitch),
+                    }
+                    self.stats.flush += t0.elapsed();
+                }
             }
         }
         self.program(crtc, fb.map_or(0, |f| f.0), mode, conns)?;

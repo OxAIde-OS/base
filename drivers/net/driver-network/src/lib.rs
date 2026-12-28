@@ -1,3 +1,9 @@
+// Opt-in ICMP latency trace, shared with netstack (see netstack/src/lat.rs).
+#[path = "../../../../netstack/src/lat.rs"]
+pub mod lat;
+#[path = "../../../../netstack/src/prof.rs"]
+pub mod prof;
+
 use std::marker::PhantomData;
 use std::{cmp, io};
 
@@ -11,12 +17,6 @@ use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error, EventFlags, Result, Stat, EACCES, EAGAIN, EEXIST, EINVAL, EWOULDBLOCK, MODE_FILE,
 };
-
-// Opt-in ICMP latency trace, shared with netstack (see netstack/src/lat.rs).
-#[path = "../../../../netstack/src/lat.rs"]
-pub mod lat;
-#[path = "../../../../netstack/src/prof.rs"]
-pub mod prof;
 
 pub trait NetworkAdapter {
     /// Link (carrier) state: Some(true) up, Some(false) down, None if the driver can't tell.
@@ -131,29 +131,10 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
         &mut self.scheme.scheme_data_mut().adapter
     }
 
-    /// Process pending and new requests.
+    /// Notify readers about incoming events.
     ///
-    /// This needs to be called each time there is a new event on the scheme
-    /// file and each time a new network packet has been received by the
-    /// driver.
-    // FIXME maybe split into one method for events on the scheme fd and one
-    // to call when an irq is received to indicate that blocked requests can
-    // be processed.
-    pub fn tick(&mut self) -> io::Result<()> {
-        let _p = prof::span(prof::S::DrvTick);
-        prof::ev(prof::E::DTickStart);
-        let _x = ExitEv(prof::E::DTickEnd);
-        self.handler
-            .read_and_process_requests(&mut self.scheme)
-            .expect("driver-network: failed to read from socket");
-        self.handler
-            .poll_all_requests(&mut self.scheme)
-            .expect("driver-network: failed to poll requests");
-        self.handler
-            .write_responses()
-            .expect("driver-network: failed to write to socket");
-
-        // Notify readers about incoming events
+    /// This needs to be called each time a new network packet has been received by the driver.
+    pub fn notify_readers(&mut self) -> io::Result<()> {
         let available_for_read = self.scheme.scheme_data_mut().adapter.available_for_read();
         if available_for_read > 0 {
             // One event per "unread data" period: while the reader has not read since the last event, another
@@ -175,10 +156,21 @@ impl<T: NetworkAdapter> NetworkScheme<T> {
                     )?;
                 }
             }
-            return Ok(());
         }
-
+        // Process blocked scheme requests.
+        self.handler.poll_all_requests(&mut self.scheme)?;
+        self.handler.write_responses()?;
         Ok(())
+    }
+
+    /// Process pending and new requests.
+    ///
+    /// This needs to be called each time there is a new event on the scheme file.
+    pub fn tick(&mut self) -> io::Result<()> {
+        self.handler.read_and_process_requests(&mut self.scheme)?;
+        // The arm64 network drivers call tick() on every scheme event, RX interrupt and poll round and rely on it to
+        // wake the readers; the event-driven netstack needs notify_readers() for that, so tick() does both.
+        self.notify_readers()
     }
 }
 

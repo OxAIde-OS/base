@@ -145,10 +145,7 @@ impl DeviceScope {
     pub fn try_new(raw: &[u8]) -> Option<Self> {
         // TODO: Check ty.
 
-        let header_bytes = match raw.get(..size_of::<DeviceScopeHeader>()) {
-            Some(bytes) => bytes,
-            None => return None,
-        };
+        let header_bytes = raw.get(..size_of::<DeviceScopeHeader>())?;
         let header = plain::from_bytes::<DeviceScopeHeader>(header_bytes)
             .expect("length already checked, and alignment 1 (#[repr(packed)] should suffice");
 
@@ -476,7 +473,7 @@ impl<'sdt> Iterator for DmarRawIter<'sdt> {
         let ty = u16::from_ne_bytes(type_bytes);
         let len = u16::from_ne_bytes(len_bytes);
 
-        let len = usize::try_from(len).expect("expected u16 to fit within usize");
+        let len = usize::from(len);
 
         if len > remainder.len() {
             log::warn!(

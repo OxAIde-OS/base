@@ -130,6 +130,18 @@ pub trait GraphicsAdapter: Sized + Debug {
         self.create_framebuffer(buffer)
     }
 
+    /// Like `create_framebuffer_with`, but a framebuffer the hardware side rejects is an error for the client
+    /// (ADDFB/ADDFB2 fail) instead of a driver panic.
+    fn try_create_framebuffer_with(
+        &mut self,
+        buffer: &Self::Buffer,
+        width: u32,
+        height: u32,
+        pitch: u32,
+    ) -> syscall::Result<Self::Framebuffer> {
+        Ok(self.create_framebuffer_with(buffer, width, height, pitch))
+    }
+
     /// PRIME_FD_TO_HANDLE for a buffer from another scheme (e.g. a dma-buf
     /// from the driver's render node): `fd` was sent to this scheme and is
     /// now the driver's to keep or close. Not supported by default.
@@ -154,6 +166,10 @@ pub trait GraphicsAdapter: Sized + Debug {
         // None means entire framebuffer is damaged
         damage: Option<Damage>,
     ) -> syscall::Result<()>;
+
+    /// DIRTYFB for a framebuffer that no plane shows yet: the client says which part it changed since the
+    /// framebuffer was last shown, so the driver need not treat all of it as dirty on the next flip.
+    fn note_damage(&mut self, _fb: &Self::Framebuffer, _damage: Damage) {}
 }
 
 pub trait Buffer: Debug {
@@ -274,16 +290,11 @@ impl<T: GraphicsAdapter> GraphicsScheme<T> {
     /// This needs to be called each time there is a new event on the scheme
     /// file.
     pub fn tick(&mut self) -> io::Result<()> {
-        loop {
-            match self
-                .handler
-                .process_requests_nonblocking(&mut self.inner)
-                .expect("driver-graphics: failed to process requests")
-            {
-                ControlFlow::Continue(()) => {}
-                ControlFlow::Break(()) => break,
-            }
-
+        while let ControlFlow::Continue(()) = self
+            .handler
+            .process_requests_nonblocking(&mut self.inner)
+            .expect("driver-graphics: failed to process requests")
+        {
             self.post_events();
         }
 
@@ -399,23 +410,25 @@ impl<T: GraphicsAdapter> GraphicsSchemeData<T> {
             let crtc_id = self.objects.crtc_ids()[crtc_idx];
             let crtc = self.objects.get_crtc(crtc_id).unwrap();
 
-            self.adapter
-                .set_crtc(
-                    &self.objects,
-                    crtc,
-                    crtc_state.clone(),
-                    connectors_by_crtc.entry(crtc_id).or_default(),
-                )
-                .unwrap();
+            // A failing restore (e.g. the new VT has no valid fb yet) must not
+            // kill the driver: i915d aborted here on the SP3 and took the GPU down.
+            if let Err(err) = self.adapter.set_crtc(
+                &self.objects,
+                crtc,
+                crtc_state.clone(),
+                connectors_by_crtc.entry(crtc_id).or_default(),
+            ) {
+                log::warn!("activate {vt}: set_crtc {crtc_id:?} failed: {err}");
+            }
         }
 
         for (plane_idx, plane_state) in vt_state.plane_state.iter().enumerate() {
             let plane_id = self.objects.plane_ids()[plane_idx];
             let plane = self.objects.get_plane(plane_id).unwrap();
 
-            self.adapter
-                .set_plane(&self.objects, plane, plane_state.clone(), None)
-                .unwrap();
+            if let Err(err) = self.adapter.set_plane(&self.objects, plane, plane_state.clone(), None) {
+                log::warn!("activate {vt}: set_plane {plane_id:?} failed: {err}");
+            }
         }
     }
 }

@@ -15,7 +15,8 @@ use syscall::PAGE_SIZE;
 use virtio_core::spec::{Buffer, ChainBuilder, DescriptorFlags};
 use virtio_core::transport::{Error, Queue, Transport};
 
-use crate::*;
+use crate::spec::*;
+use crate::ResourceId;
 
 impl Into<GpuRect> for Damage {
     fn into(self) -> GpuRect {
@@ -225,7 +226,7 @@ impl<'a> VirtGpuAdapter<'a> {
 
         let request = Dma::new(ResourceCreate2d::new(
             res_id,
-            ResourceFormat::Bgrx,
+            ResourceFormat::B8G8R8X8Unorm,
             width,
             height,
         ))?;
@@ -272,7 +273,7 @@ impl<'a> VirtGpuAdapter<'a> {
         let sgl = sgl::Sgl::new(fb_size)?;
 
         unsafe {
-            core::ptr::write_bytes(sgl.as_ptr() as *mut u8, 255, fb_size);
+            core::ptr::write_bytes(sgl.as_ptr(), 255, fb_size);
         }
 
         // Create a host resource using `VIRTIO_GPU_CMD_RESOURCE_CREATE_2D`.
@@ -345,11 +346,7 @@ impl<'a> VirtGpuAdapter<'a> {
             let (width, height) = (64, 64);
             let (cursor, stride) = self.create_dumb_buffer_inner(width, height).await.unwrap();
             unsafe {
-                core::ptr::write_bytes(
-                    cursor.sgl.as_ptr() as *mut u8,
-                    0,
-                    (stride * height) as usize,
-                );
+                core::ptr::write_bytes(cursor.sgl.as_ptr(), 0, (stride * height) as usize);
             }
             self.hidden_cursor = Some(Arc::new(cursor));
         }
@@ -450,9 +447,7 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
         buffer.sgl.as_ptr()
     }
 
-    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {
-        ()
-    }
+    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {}
 
     fn set_crtc(
         &mut self,
@@ -489,7 +484,7 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
 
                 if plane.driver_data.is_cursor {
                     if let Some(new_fb) = &new_plane_state.fb {
-                        if damage.map_or(true, |damage| damage.width != 0 && damage.height != 0)
+                        if damage.is_none_or(|damage| damage.width != 0 && damage.height != 0)
                             || plane.state.lock().unwrap().fb.as_ref() != Some(new_fb)
                         {
                             self.update_cursor(
@@ -586,6 +581,7 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
 pub struct GpuScheme {}
 
 impl<'a> GpuScheme {
+    #[expect(clippy::new_ret_no_self, reason = "intentional")]
     pub fn new(
         unique: String,
         config: &'a mut GpuConfig,

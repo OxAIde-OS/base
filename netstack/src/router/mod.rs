@@ -59,12 +59,6 @@ impl Router {
         can_recv
     }
 
-    /// A network event (or the sweep) asked for a read that did not happen or did not finish (the RX buffer was
-    /// full): the driver still holds frames and will not post another event for them.
-    pub fn read_wanted(&self) -> bool {
-        self.sweep || !self.pending.is_empty()
-    }
-
     pub fn poll(&mut self, now: Instant) {
         for dev in self.devices.borrow_mut().iter_mut() {
             if self.rx_buffer.is_full() {
@@ -76,8 +70,6 @@ impl Router {
             if dev.is_remote() && !self.sweep && !self.pending.iter().any(|n| n == dev.name()) {
                 continue;
             }
-            // The event is the "driver has frames" signal: let recv() read it again.
-            dev.rearm();
 
             loop {
                 if self.rx_buffer.is_full() {
@@ -98,10 +90,6 @@ impl Router {
                     .copy_from_slice(buf);
             }
         }
-        // ARP replies and the like produced while reading.
-        for dev in self.devices.borrow_mut().iter_mut() {
-            dev.flush();
-        }
         // Keep the request if the router RX buffer was full: the device still holds packets.
         if !self.rx_buffer.is_full() {
             self.pending.clear();
@@ -112,7 +100,6 @@ impl Router {
     pub fn dispatch(&mut self, now: Instant) {
         while let Ok(((), packet)) = self.tx_buffer.dequeue() {
             if let Ok(mut packet) = smoltcp::wire::Ipv4Packet::new_checked(packet) {
-                crate::lat::ip("n_disp", packet.as_ref());
                 let dst_addr = IpAddress::Ipv4(packet.dst_addr());
                 if packet.dst_addr().is_broadcast() {
                     let buf = packet.into_inner();
@@ -171,9 +158,6 @@ impl Router {
                     dev.send(next_hop, packet.into_inner(), now);
                 }
             }
-        }
-        for dev in self.devices.borrow_mut().iter_mut() {
-            dev.flush();
         }
     }
 }

@@ -80,7 +80,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
                 let mut irq = [0; 8];
                 irq_file.irq_handle().read(&mut irq).unwrap();
                 // Intel graphics uses MSI/MSI-X, which are edge triggered and can be unmasked immediately
-                irq_file.irq_handle().write(&mut irq).unwrap();
+                irq_file.irq_handle().write(&irq).unwrap();
                 if scheme.adapter_mut().handle_irq() {
                     Device::handle_events(&mut scheme);
                     scheme.tick().unwrap();

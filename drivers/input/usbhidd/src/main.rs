@@ -74,7 +74,15 @@ fn main() -> Result<()> {
     xbox360::initialize_led(&handle, &override_name_opt, endp_int_out_opt);
 
     let mut endpoint_opt = match endp_int_in_opt {
-        Some((endp_num, _endp_desc)) => match handle.open_endpoint(endp_num as u8) {
+        Some((endp_num, endp_desc)) => match {
+            log::info!(
+                "interrupt IN endpoint {endp_num}: bInterval {}, wMaxPacketSize {}, attributes {:#x}",
+                endp_desc.interval,
+                { endp_desc.max_packet_size },
+                endp_desc.attributes
+            );
+            handle.open_endpoint(endp_num as u8)
+        } {
             Ok(ok) => Some(ok),
             Err(err) => {
                 log::warn!("failed to open endpoint {endp_num}: {err}");
@@ -109,6 +117,14 @@ fn main() -> Result<()> {
         report_len,
         hid.handler.descriptor.input_reports().len()
     );
+    let dev_info = format!(
+        "{:?} bInterval {} maxpkt {}",
+        desc.product_str.as_deref().unwrap_or(""),
+        endp_int_in_opt.as_ref().map_or(0, |(_, d)| d.interval),
+        endp_int_in_opt.as_ref().map_or(0, |(_, d)| { d.max_packet_size })
+    );
+    let mut stat_since = time::Instant::now();
+    let (mut stat_n, mut stat_read, mut stat_max) = (0u32, time::Duration::ZERO, time::Duration::ZERO);
     loop {
         let timer = time::Instant::now();
         report_reader::read(

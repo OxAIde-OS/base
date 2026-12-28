@@ -9,12 +9,12 @@ dependencies = [
  "audiod",
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "spin",
 ]
@@ -41,7 +41,7 @@ dependencies = [
  "common",
  "daemon",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "num-derive",
  "num-traits",
@@ -50,7 +50,7 @@ dependencies = [
  "plain",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "ron",
  "rustc-hash",
  "scheme-utils",
@@ -89,11 +89,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -234,10 +234,10 @@ dependencies = [
  "daemon",
  "ioslice",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-rings",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -254,10 +254,10 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "xhcid",
 ]
 
@@ -266,9 +266,9 @@ name = "backlight"
 version = "0.1.0"
 dependencies = [
  "common",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "pcid",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -293,8 +293,8 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "battery"
 version = "0.1.0"
 dependencies = [
- "libredox 0.2.0",
- "redox_syscall 0.9.5",
+ "libredox 0.2.3",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -305,9 +305,9 @@ dependencies = [
  "daemon",
  "driver-block",
  "fdt",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -363,15 +363,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "block-buffer"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
-dependencies = [
- "hybrid-array",
-]
-
-[[package]]
 name = "block-padding"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -392,7 +383,7 @@ dependencies = [
  "embedded-io 0.7.1",
  "embedded-io-async",
  "futures-intrusive",
- "heapless 0.9.3",
+ "heapless 0.9.4",
 ]
 
 [[package]]
@@ -422,7 +413,7 @@ dependencies = [
  "embassy-time-queue-utils",
  "embedded-io 0.7.1",
  "futures",
- "heapless 0.9.3",
+ "heapless 0.9.4",
  "log",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
@@ -444,7 +435,7 @@ dependencies = [
  "log",
  "orbclient",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "xhcid",
 ]
@@ -463,24 +454,6 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
-
-[[package]]
-name = "bwfmd"
-version = "0.1.0"
-dependencies = [
- "aes",
- "common",
- "daemon",
- "driver-network",
- "dt-interface",
- "libc",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
- "sdhcid",
- "sha1",
-]
 
 [[package]]
 name = "byte-tools"
@@ -516,26 +489,12 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "cc"
-version = "1.11.2"
+version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33ef9e3e8154a45c7a95cff4c1299702106ad94062d7bb85fdc5d3a5afd91d45"
+checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
 dependencies = [
  "find-msvc-tools",
  "shlex",
-]
-
-[[package]]
-name = "cdcecmd"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-network",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
- "xhcid",
 ]
 
 [[package]]
@@ -584,15 +543,15 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
- "crypto-common 0.1.7",
+ "crypto-common",
  "inout",
 ]
 
 [[package]]
 name = "clap"
-version = "4.6.8"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac230478587d0269d8d6998b82ae69ea51509d55df66d9e92edd1f986904cd4a"
+checksum = "844c5c0b65be192cb68d570cca1b21a6444431d24e39c084dc0336177015337c"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -612,9 +571,9 @@ dependencies = [
 
 [[package]]
 name = "clap_derive"
-version = "4.6.8"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "895c9d8d2ac2dd8b8a29f3724a14e72aaaa6debcf8c38c82f97305c6a172767a"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -658,10 +617,10 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 name = "common"
 version = "0.1.0"
 dependencies = [
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox-log",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -696,31 +655,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
-name = "const-oid"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
-
-[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
-
-[[package]]
-name = "cpswd"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-network",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "navss-mmio",
- "redox_event",
- "redox_syscall 0.9.5",
-]
 
 [[package]]
 name = "cpufeatures"
@@ -808,15 +746,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crypto-common"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
-dependencies = [
- "hybrid-array",
-]
-
-[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -827,9 +756,9 @@ name = "daemon"
 version = "0.0.0"
 dependencies = [
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -878,7 +807,7 @@ version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
- "const-oid 0.9.6",
+ "const-oid",
  "zeroize",
 ]
 
@@ -902,26 +831,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
- "crypto-common 0.1.7",
+ "crypto-common",
  "subtle",
 ]
 
 [[package]]
-name = "digest"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
-dependencies = [
- "block-buffer 0.12.1",
- "const-oid 0.10.2",
- "crypto-common 0.2.2",
-]
-
-[[package]]
 name = "display-types"
-version = "0.5.1"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a14d4076790bab27f37a48c0e8fb29993ec8254effcb930b9dab9df29040e2"
+checksum = "028c67840fbf2713c44c0e2e3ee81adf3208aaa2da0d13ae95cfebde21e4fbec"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -933,20 +851,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
 dependencies = [
  "litrs",
-]
-
-[[package]]
-name = "dpaad"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-network",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
 ]
 
 [[package]]
@@ -966,13 +870,13 @@ dependencies = [
  "daemon",
  "executor",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "partitionlib",
  "redox-rings",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "zerocopy",
 ]
@@ -982,16 +886,17 @@ name = "driver-graphics"
 version = "0.1.0"
 dependencies = [
  "common",
+ "display-types",
  "drm-fourcc",
  "drm-sys",
  "graphics-ipc",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "piaf",
  "redox-ioctl",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -1000,10 +905,9 @@ name = "driver-network"
 version = "0.1.0"
 dependencies = [
  "daemon",
- "libredox 0.2.0",
- "log",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -1039,6 +943,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0aafbcdb8afc29c1a7ee5fbe53b5d62f4565b35a042a662ca9fecd0b54dae6f4"
 
 [[package]]
+name = "drm-render"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+ "redox-scheme",
+ "redox_syscall 0.10.0",
+ "scheme-utils",
+]
+
+[[package]]
 name = "drm-sys"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1049,34 +964,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dt-interface"
-version = "0.1.0"
-dependencies = [
- "common",
-]
-
-[[package]]
-name = "dwc2d"
-version = "0.1.0"
-dependencies = [
- "common",
- "config",
- "daemon",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox-scheme",
- "redox_event",
- "redox_syscall 0.9.5",
- "scheme-utils",
- "serde",
- "serde_json",
- "smallvec",
- "toml",
- "xhcid",
-]
-
-[[package]]
 name = "e1000d"
 version = "0.1.0"
 dependencies = [
@@ -1084,11 +971,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1133,16 +1020,15 @@ dependencies = [
  "embedded-io-async",
  "futures-core",
  "futures-sink",
- "heapless 0.9.3",
+ "heapless 0.9.4",
 ]
 
 [[package]]
 name = "embassy-time"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "592b0c143ec626e821d4d90da51a2bd91d559d6c442b7c74a47d368c9e23d97a"
+checksum = "1652ffc1adabf45158c1d03766cce56726ec9b39c869c06df4d4f46cf7192595"
 dependencies = [
- "cfg-if",
  "critical-section",
  "document-features",
  "embassy-time-driver",
@@ -1154,9 +1040,9 @@ dependencies = [
 
 [[package]]
 name = "embassy-time-driver"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ee71af1b3a0deaa53eaf2d39252f83504c853646e472400b763060389b9fcc9"
+checksum = "8e63151c2a3f1f2a4e632de8e96430681b4cac6c4ed45dfcc47a2329a8829916"
 dependencies = [
  "document-features",
 ]
@@ -1168,7 +1054,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "168297bf80aaf114b3c9ad589bf38b01b3009b9af7f97cd18086c5bbf96f5693"
 dependencies = [
  "embassy-executor-timer-queue",
- "heapless 0.9.3",
+ "heapless 0.9.4",
 ]
 
 [[package]]
@@ -1225,9 +1111,9 @@ dependencies = [
 
 [[package]]
 name = "env_filter"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "900d271a03799a1ee8d1ca9b19893b48ca674a9284fefcfb85f05e74ed314217"
+checksum = "288efae2d67fb0418d01f837feb55c7a9cdc4c5db38d3dee91324a1c7ec6fd31"
 dependencies = [
  "log",
  "regex",
@@ -1235,9 +1121,9 @@ dependencies = [
 
 [[package]]
 name = "env_logger"
-version = "0.11.11"
+version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de671bd27a75a797dc9ae289ba1e77276e75e2026408aab65185384e2d5cd3f6"
+checksum = "82bdfc6e01c305a3ea46ed815b06ac0b379d7c5eac588fa4464048d731c4dcdf"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1313,10 +1199,10 @@ dependencies = [
  "graphics-ipc",
  "inputd",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "orbclient",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1328,13 +1214,13 @@ dependencies = [
  "daemon",
  "graphics-ipc",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "orbclient",
  "psf-rs",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "serde",
  "toml",
@@ -1492,20 +1378,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "genetd"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-network",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
-]
-
-[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1580,9 +1452,9 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "heapless"
@@ -1596,9 +1468,9 @@ dependencies = [
 
 [[package]]
 name = "heapless"
-version = "0.9.3"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25ba4bd83f9415b58b4ed8dc5714c76e626a105be4646c02630ad730ad3b5aa4"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
 dependencies = [
  "hash32",
  "stable_deref_trait",
@@ -1675,25 +1547,12 @@ version = "0.1.0"
 dependencies = [
  "amlserde",
  "common",
- "config",
  "daemon",
- "dt-interface",
  "fdt",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "ron",
- "serde",
- "toml",
-]
-
-[[package]]
-name = "hybrid-array"
-version = "0.4.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
-dependencies = [
- "typenum",
 ]
 
 [[package]]
@@ -1703,10 +1562,10 @@ dependencies = [
  "common",
  "hidinput",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1716,14 +1575,15 @@ dependencies = [
  "common",
  "daemon",
  "driver-graphics",
+ "drm-render",
  "drm-sys",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -1758,11 +1618,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -1773,13 +1633,13 @@ dependencies = [
  "bitflags 2.13.2",
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox-rings",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "spin",
 ]
@@ -1796,7 +1656,7 @@ dependencies = [
  "drm-sys",
  "embedded-hal 0.2.7",
  "ihdgd_macros",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "nb 1.1.0",
  "pcid",
@@ -1804,7 +1664,7 @@ dependencies = [
  "range-alloc",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "void",
 ]
 
@@ -1815,16 +1675,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "imxwdt"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "dt-interface",
- "log",
 ]
 
 [[package]]
@@ -1843,9 +1693,9 @@ version = "0.1.0"
 dependencies = [
  "config",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "plain",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "serde",
  "serde_json",
  "toml",
@@ -1867,11 +1717,11 @@ dependencies = [
  "anyhow",
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "orbclient",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -1897,10 +1747,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -1924,17 +1774,17 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
 name = "jiff"
-version = "0.2.46"
+version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
+checksum = "c5e77cbfb9fff4798e283c2d69dff39fc2c45e7da017e5ce95b654e46ea41236"
 dependencies = [
  "jiff-core",
  "jiff-static",
@@ -1946,23 +1796,23 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "0.1.8"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e599b80292e597019b8b3e392de3f4bea2959ddfb8c7dff60e035e9e311a2c1b"
+checksum = "b6b46a105a9874634dd96231021526bf24ca04955a5998c59a9c7666e634b7b8"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "0.2.46"
+version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
+checksum = "e9067a0b23e5be3147d56b2dcf652b18e6b1364caca93fb157653b6fbcab23a9"
 dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1974,20 +1824,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "lan75xxd"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-network",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
- "xhcid",
 ]
 
 [[package]]
@@ -2003,6 +1839,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libc-try"
+version = "0.1.0"
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2016,15 +1856,15 @@ dependencies = [
 
 [[package]]
 name = "libredox"
-version = "0.2.0"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "482919959e69f0d67493e9220edb433ffc42ae98e59ceba4ed58697eb49b9bf8"
+checksum = "94c8350351a0e3f53f972fe6a43cf6188a8765f2fa14b3886c7cc93abbe4f71c"
 dependencies = [
  "bitflags 2.13.2",
  "ioslice",
  "libc",
  "plain",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2041,9 +1881,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litrs"
-version = "1.0.1"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
+checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "lived"
@@ -2052,9 +1892,9 @@ dependencies = [
  "anyhow",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2078,9 +1918,9 @@ name = "logd"
 version = "0.1.0"
 dependencies = [
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -2127,14 +1967,7 @@ dependencies = [
  "driver-network",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
-]
-
-[[package]]
-name = "navss-mmio"
-version = "0.1.0"
-dependencies = [
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2159,18 +1992,18 @@ dependencies = [
  "anyhow",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
 name = "netbench"
 version = "0.1.0"
 dependencies = [
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -2179,8 +2012,8 @@ name = "netlogd"
 version = "0.1.0"
 dependencies = [
  "libc",
- "libredox 0.2.0",
- "redox_syscall 0.9.5",
+ "libredox 0.2.3",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2189,12 +2022,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "daemon",
- "libredox 0.2.0",
+ "libc",
+ "libredox 0.2.3",
  "log",
+ "plain",
  "redox-log",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "smoltcp",
 ]
@@ -2257,13 +2092,13 @@ dependencies = [
  "executor",
  "futures",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "parking_lot",
  "partitionlib",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "smallvec",
 ]
 
@@ -2288,10 +2123,10 @@ checksum = "2839e79665f131bdb5782e51f2c6c9599c133c6098982a54c794358bf432529c"
 [[package]]
 name = "orbclient"
 version = "0.4.7"
-source = "git+https://gitlab.redox-os.org/redox-os/orbclient.git#b0ee62d1eaadb68c89a6f1e227b5c3987f09d780"
+source = "git+https://gitlab.redox-os.org/redox-os/orbclient.git#861606ee7aaca28e87dc2836f228e7b6b203dec4"
 dependencies = [
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "sdl2",
 ]
 
@@ -2376,14 +2211,14 @@ dependencies = [
  "daemon",
  "fdt",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pci_types",
  "pico-args",
  "plain",
  "postcard",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "serde",
 ]
@@ -2396,11 +2231,11 @@ dependencies = [
  "common",
  "config",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "pico-args",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "serde",
  "toml",
 ]
@@ -2415,9 +2250,9 @@ dependencies = [
 
 [[package]]
 name = "piaf"
-version = "0.7.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae048a4e0bd9de5acc06d4c5ed23685dfa788ee470731ef82ca248fc41557f6"
+checksum = "14c1e9a3de8a831c736d76eed96fedfd9445190f529e017fea8825d0c383a341"
 dependencies = [
  "bitflags 2.13.2",
  "display-types",
@@ -2432,9 +2267,9 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "piper"
@@ -2445,17 +2280,6 @@ dependencies = [
  "atomic-waker",
  "fastrand",
  "futures-io",
-]
-
-[[package]]
-name = "pl061d"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "dt-interface",
- "log",
- "redox_event",
 ]
 
 [[package]]
@@ -2540,12 +2364,12 @@ dependencies = [
  "common",
  "daemon",
  "inputd",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "orbclient",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2565,10 +2389,10 @@ version = "0.1.0"
 dependencies = [
  "daemon",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "redox_termios",
  "scheme-utils",
 ]
@@ -2601,13 +2425,13 @@ dependencies = [
  "daemon",
  "env_logger",
  "indexmap",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox-path",
  "redox-rings",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "zerocopy",
 ]
@@ -2623,9 +2447,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f5fa3a058cd35567ef9bfa5e75732bee0f9e4c55fa90477bef2dfcdbc4be80"
+checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
@@ -2678,12 +2502,12 @@ name = "randd"
 version = "0.1.0"
 dependencies = [
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "rand_chacha 0.2.2",
  "rand_core 0.5.1",
  "raw-cpuid",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "sha2",
 ]
@@ -2726,10 +2550,10 @@ dependencies = [
 [[package]]
 name = "redox-ioctl"
 version = "0.1.0"
-source = "git+https://gitlab.redox-os.org/redox-os/relibc.git#06a7b25d1874bdf0e4c6783fc5a84062d60aebad"
+source = "git+https://gitlab.redox-os.org/redox-os/relibc.git#dad9b1bc480d00d55108afad93c057fbb2021502"
 dependencies = [
  "drm-sys",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2751,22 +2575,22 @@ checksum = "083c57139a99303d842a4cfe1f0fd6483d77d81eda1442be84bcb1a0f737ed96"
 
 [[package]]
 name = "redox-rings"
-version = "0.2.0"
-source = "git+https://gitlab.redox-os.org/redox-os/redox-rings.git#d787c28c2dba79b9325d2a5a3e8c96dce4ebb2eb"
+version = "0.2.1"
+source = "git+https://gitlab.redox-os.org/redox-os/redox-rings.git#f0775f826330ff03e60ee1f33888c9b870a83777"
 dependencies = [
  "bitflags 2.13.2",
- "libredox 0.2.0",
- "redox_syscall 0.9.5",
+ "libredox 0.2.3",
+ "redox_syscall 0.10.0",
  "zerocopy",
 ]
 
 [[package]]
 name = "redox-scheme"
-version = "0.13.0"
-source = "git+https://gitlab.redox-os.org/redox-os/redox-scheme.git#3514d5696fb8cbbe7d517d37d3074d7cd5cfdded"
+version = "0.13.2"
+source = "git+https://gitlab.redox-os.org/redox-os/redox-scheme.git#e9363f16194dfbbe51e3f5655e99cbc760cef3eb"
 dependencies = [
- "libredox 0.2.0",
- "redox_syscall 0.9.5",
+ "libredox 0.2.3",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2776,7 +2600,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19d5e82d50f9c0baa461ece6d4e4cb87efe7b666a9a5c9461fafcae46429e21e"
 dependencies = [
  "bitflags 2.13.2",
- "libredox 0.2.0",
+ "libredox 0.2.3",
 ]
 
 [[package]]
@@ -2798,6 +2622,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd973c57f78f119dcdcc597c41488cf409f26341a478d2fb580bbef1f731819"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "redox_termios"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2811,18 +2644,18 @@ dependencies = [
  "common",
  "fdt",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "qemu-exit",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "redox_termios",
 ]
 
 [[package]]
 name = "regex"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -2832,9 +2665,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.18"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -2843,9 +2676,9 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rehid"
@@ -2880,16 +2713,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtiwdt"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "dt-interface",
- "log",
-]
-
-[[package]]
 name = "rtl8139d"
 version = "0.1.0"
 dependencies = [
@@ -2897,11 +2720,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2912,11 +2735,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -2962,11 +2785,11 @@ dependencies = [
  "bitflags 2.13.2",
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "spin",
 ]
@@ -2975,9 +2798,9 @@ dependencies = [
 name = "scheme-utils"
 version = "0.0.0"
 dependencies = [
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -3007,25 +2830,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "sdhcid"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-block",
- "dt-interface",
- "libc",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
-]
-
-[[package]]
 name = "sdl2"
-version = "0.38.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d42407afc6a8ab67e36f92e80b8ba34cbdc55aaeed05249efe9a2e8d0e9feef"
+checksum = "4db1d240858317779637c181e89447d56cb10b32d3cc058458a3832b6595f958"
 dependencies = [
  "bitflags 1.3.2",
  "lazy_static",
@@ -3035,9 +2843,9 @@ dependencies = [
 
 [[package]]
 name = "sdl2-sys"
-version = "0.38.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ff61407fc75d4b0bbc93dc7e4d6c196439965fbef8e4a4f003a36095823eac0"
+checksum = "7bde51d5e086579801b2a2b08c1983ec7c5db9f16ffdba3c609b084b5ef1477c"
 dependencies = [
  "cfg-if",
  "libc",
@@ -3110,17 +2918,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.1",
- "digest 0.11.3",
-]
-
-[[package]]
 name = "sha2"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3166,9 +2963,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.5"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "serde",
 ]
@@ -3183,24 +2980,9 @@ dependencies = [
  "byteorder",
  "cfg-if",
  "defmt",
- "heapless 0.9.3",
+ "heapless 0.9.4",
  "log",
  "managed",
-]
-
-[[package]]
-name = "smscd"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "driver-network",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox_event",
- "redox_syscall 0.9.5",
- "xhcid",
 ]
 
 [[package]]
@@ -3333,24 +3115,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiscid"
-version = "0.1.0"
-dependencies = [
- "common",
- "daemon",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox-scheme",
- "redox_syscall 0.9.5",
- "scheme-utils",
-]
-
-[[package]]
 name = "toml"
-version = "1.2.1+spec-1.1.0"
+version = "1.2.2+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5755c51863cdac711f1956baf8eb9588e060755f7d3c4c979e70ea1e1f32cd7"
+checksum = "5426cb1b964690d913f6c5c1a1ae0b42f428ec506bb4d452876d7a209c9bca3b"
 dependencies = [
  "indexmap",
  "serde_core",
@@ -3372,9 +3140,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.5+spec-1.1.0"
+version = "1.1.6+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
+checksum = "e6769c452d71ba30696c6b37770c439a9cc9110f47f7d5cdbeda79840ef5ea31"
 dependencies = [
  "winnow",
 ]
@@ -3399,7 +3167,7 @@ dependencies = [
  "embassy-time",
  "embedded-io 0.7.1",
  "futures",
- "heapless 0.9.3",
+ "heapless 0.9.4",
  "log",
  "p256",
  "rand 0.8.8",
@@ -3415,7 +3183,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.10.2",
+ "rand 0.10.4",
 ]
 
 [[package]]
@@ -3431,24 +3199,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "udma-test"
-version = "0.1.0"
-dependencies = [
- "common",
- "navss-mmio",
-]
-
-[[package]]
 name = "udsd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "daemon",
  "libc",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
@@ -3485,7 +3245,7 @@ dependencies = [
  "log",
  "orbclient",
  "plain",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "rehid",
  "smallvec",
  "xhcid",
@@ -3497,7 +3257,7 @@ version = "0.1.0"
 dependencies = [
  "common",
  "log",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "xhcid",
 ]
 
@@ -3508,10 +3268,10 @@ dependencies = [
  "base64 0.23.1",
  "daemon",
  "driver-block",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "plain",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "thiserror",
  "xhcid",
 ]
@@ -3539,11 +3299,11 @@ version = "0.1.0"
 dependencies = [
  "common",
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "orbclient",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -3565,9 +3325,9 @@ dependencies = [
  "common",
  "daemon",
  "driver-graphics",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
 ]
 
 [[package]]
@@ -3579,11 +3339,11 @@ dependencies = [
  "daemon",
  "driver-block",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "spin",
  "static_assertions",
  "thiserror",
@@ -3598,11 +3358,12 @@ dependencies = [
  "common",
  "crossbeam-queue",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
+ "plain",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "static_assertions",
  "thiserror",
 ]
@@ -3617,14 +3378,14 @@ dependencies = [
  "daemon",
  "fuse-abi",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "plain",
  "redox-path",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
  "thiserror",
  "virtio-core",
@@ -3650,11 +3411,11 @@ dependencies = [
  "daemon",
  "driver-graphics",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "static_assertions",
  "virtio-core",
 ]
@@ -3666,11 +3427,11 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
- "redox_syscall 0.9.5",
+ "redox_event",
+ "redox_syscall 0.10.0",
  "static_assertions",
  "virtio-core",
 ]
@@ -3742,24 +3503,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wilcd"
-version = "0.1.0"
-dependencies = [
- "aes",
- "common",
- "daemon",
- "driver-network",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox-log",
- "redox_event",
- "redox_syscall 0.9.5",
- "sdhcid",
- "sha1",
 ]
 
 [[package]]
@@ -3941,15 +3684,14 @@ dependencies = [
  "config",
  "crossbeam-channel",
  "daemon",
- "dt-interface",
  "futures",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "pcid",
  "plain",
  "redox-scheme",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "regex",
  "scheme-utils",
  "serde",
@@ -3961,18 +3703,18 @@ dependencies = [
 
 [[package]]
 name = "zerocopy"
-version = "0.8.63"
+version = "0.8.64"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5fe1f8f1b06191a00962174c61aa5005e0bb391a6d80d07e24d115c01a92ed8"
+checksum = "ed43f3060383c64b000f3c630550aebdfa9d3b76d48de32390483dd2cc7e0865"
 dependencies = [
  "zerocopy-derive",
 ]
 
 [[package]]
 name = "zerocopy-derive"
-version = "0.8.63"
+version = "0.8.64"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "863ad3ac83293fb4d740aedbfdc9240dd8d1a50c1099acd76ce80ce7c7230c7f"
+checksum = "a5cbd820fe3e35fb38c83b6dc7e6b1618bc46e0cd10073ae94e8d52dc468d8b9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3984,37 +3726,20 @@ name = "zerod"
 version = "0.1.0"
 dependencies = [
  "daemon",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "redox-scheme",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "scheme-utils",
 ]
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zynqmp-gpiod"
-version = "0.1.0"
-dependencies = [
- "common",
- "config",
- "daemon",
- "dt-interface",
- "libredox 0.2.0",
- "log",
- "redox-scheme",
- "redox_syscall 0.9.5",
- "scheme-utils",
- "serde",
- "toml",
-]

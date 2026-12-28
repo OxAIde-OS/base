@@ -18,7 +18,9 @@ use alacritty_terminal::term::{
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use alacritty_terminal::{vte, Term};
 use drm::buffer::{Buffer, DrmFourcc};
-use drm::control::{connector, crtc, framebuffer, ClipRect, Device, Mode, RawResourceHandle};
+use drm::control::{
+    connector, crtc, framebuffer, ClipRect, Device, Mode, ModeTypeFlags, RawResourceHandle,
+};
 use graphics_ipc::redox_uapi_exts::{
     RedoxDrmEventConnectorHotplug, REDOX_DRM_CLIENT_CAP_HOTPLUG_EVENTS,
 };
@@ -31,6 +33,7 @@ pub struct V2DisplayMap {
 }
 
 impl V2DisplayMap {
+    #![expect(clippy::map_entry, reason = "Matching on Entry is uglier")]
     fn map_connectors_to_crtcs(
         display_handle: &DrmHandle,
         event: Option<RedoxDrmEventConnectorHotplug>,
@@ -41,8 +44,7 @@ impl V2DisplayMap {
             .connectors()
             .iter()
             .map(|&connector| {
-                let force_probe =
-                    event.map_or(true, |event| u32::from(connector) == event.connector);
+                let force_probe = event.is_none_or(|event| u32::from(connector) == event.connector);
                 display_handle.get_connector(connector, force_probe)
             })
             .filter(|info| {
@@ -52,9 +54,11 @@ impl V2DisplayMap {
             .collect::<Result<Vec<_>, _>>()?;
         let mut crtc_connector_map = BTreeMap::new();
         for connector_info in active_connectors {
-            let &preferred_mode = connector_info
-                .modes()
-                .get(0)
+            let modes = connector_info.modes();
+            let &preferred_mode = modes
+                .iter()
+                .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+                .or_else(|| modes.first())
                 .ok_or_else(|| io::Error::other("Unable to get preferred mode"))?;
 
             let encoders = connector_info
@@ -69,7 +73,6 @@ impl V2DisplayMap {
 
             for crtc in possible_crtcs {
                 // FIXME support cloning a CRTC across connectors if mode matches
-                #![allow(clippy::map_entry)] // Matching on Entry is uglier
                 if !crtc_connector_map.contains_key(&RawResourceHandle::from(crtc)) {
                     crtc_connector_map.insert(
                         RawResourceHandle::from(crtc),
@@ -220,7 +223,7 @@ impl ConsoleFont {
 
         let width = font.header.glyph_width as usize;
         let height = font.header.glyph_height as usize;
-        let bytes_per_row = (width + 7) / 8;
+        let bytes_per_row = width.div_ceil(8);
         let glyph_count = font.header.length as usize;
 
         let mut glyphs = vec![0u8; glyph_count * height * bytes_per_row];
@@ -367,9 +370,7 @@ impl TextScreen {
         screen_lines: usize,
         cell: Indexed<&Cell>,
     ) -> Option<Point<usize>> {
-        let Some(point) = point_to_viewport(term_content.display_offset, cell.point) else {
-            return None;
-        };
+        let point = point_to_viewport(term_content.display_offset, cell.point)?;
         if point.line >= screen_lines {
             return None;
         }

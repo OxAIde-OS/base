@@ -148,7 +148,7 @@ fn handle_parsed_header(
             bars,
             rom,
             legacy_interrupt_line: None, // Will be filled in when enabling the device
-            full_device_id: full_device_id.clone(),
+            full_device_id,
         },
 
         capabilities,
@@ -222,15 +222,13 @@ fn enable_function(
             .interrupt_map
             .iter()
             .find(|x| x.addr == addr[0..3] && x.interrupt == addr[3]);
-        let phandled = if let Some(mapping) = mapping {
-            Some((
+        let phandled = mapping.map(|mapping| {
+            (
                 mapping.parent_phandle,
                 mapping.parent_interrupt,
                 mapping.parent_interrupt_cells,
-            ))
-        } else {
-            None
-        };
+            )
+        });
         if mapping.is_some() {
             debug!("found mapping: addr={:?} => {:?}", addr, phandled);
         }
@@ -317,7 +315,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     register_sync_scheme(handler.socket(), "pci", &mut scheme)
         .expect("failed to register pci scheme to namespace");
 
-    let _ = daemon.ready();
+    daemon.ready();
 
     handler
         .process_requests_blocking(scheme)

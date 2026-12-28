@@ -183,7 +183,7 @@ impl Disk for AtaDisk {
             //TODO: support other LBA modes
             assert!(block < 0x1_0000_0000_0000);
 
-            let sectors = (chunk.len() + 511) / 512;
+            let sectors = chunk.len().div_ceil(512);
             assert!(sectors <= 128);
 
             log::trace!(
@@ -324,7 +324,7 @@ impl Disk for AtaDisk {
             //TODO: support other LBA modes
             assert!(block < 0x1_0000_0000_0000);
 
-            let sectors = (chunk.len() + 511) / 512;
+            let sectors = chunk.len().div_ceil(512);
             assert!(sectors <= 128);
 
             log::trace!(

@@ -105,9 +105,9 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
                 irq_file.irq_handle().read(&mut irq).unwrap();
                 //TODO: This may be causing spurious interrupts
                 if unsafe { scheme.adapter_mut().irq() } {
-                    irq_file.irq_handle().write(&mut irq).unwrap();
+                    irq_file.irq_handle().write(&irq).unwrap();
 
-                    scheme.tick().unwrap();
+                    scheme.notify_readers().unwrap();
                 }
             }
             Source::Scheme => {

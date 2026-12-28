@@ -163,7 +163,7 @@ impl Setup {
             request: 0x06,
             value: ((kind as u16) << 8) | (index as u16),
             index: language,
-            length: length,
+            length,
         }
     }
 
@@ -173,7 +173,7 @@ impl Setup {
             request: 0x07,
             value: ((kind as u16) << 8) | (index as u16),
             index: language,
-            length: length,
+            length,
         }
     }
 

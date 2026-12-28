@@ -1021,6 +1021,7 @@ struct lkpi_dev_map {
 	void *va;
 	unsigned long size;
 	bool physmapped;
+	bool remapped;		/* va is a vmap_remap of scattered pages */
 	struct lkpi_dev_map *next;
 };
 
@@ -1034,6 +1035,8 @@ map_destroy(struct lkpi_dev_map *dm)
 
 	if (dm->physmapped)
 		lkpi_host_physunmap(dm->va, dm->size);
+	if (dm->remapped)
+		vunmap(dm->va);
 	if (vma->vm_ops != NULL && vma->vm_ops->close != NULL)
 		vma->vm_ops->close(vma);
 	if (vma->vm_file != NULL)
@@ -1041,6 +1044,35 @@ map_destroy(struct lkpi_dev_map *dm)
 	vm_object_deallocate(dm->obj);
 	kfree(vma);
 	kfree(dm);
+}
+
+/*
+ * RAM pages that are not virtually contiguous (a TTM buffer is several allocator chunks): remap them into one
+ * new range, the way vmap() does, so the client still gets a single mapping.
+ */
+static int
+map_resolve_scattered(struct lkpi_dev_map *dm)
+{
+	struct objpriv *p = op(dm->obj);
+	vm_pindex_t i, n = dm->obj->size;
+	struct page **pages;
+	void *va;
+
+	pages = lkpi_bsd_malloc(sizeof(*pages) * n, M_WAITOK);
+	for (i = 0; i < n; i++) {
+		pages[i] = PHYS_TO_VM_PAGE(p->pfns[i] & ~(vm_paddr_t)1);
+		if (pages[i] == NULL) {
+			lkpi_bsd_free(pages);
+			return (-ENOTSUP);
+		}
+	}
+	va = vmap_remap(pages, n);
+	lkpi_bsd_free(pages);
+	if (va == NULL)
+		return (-ENOMEM);
+	dm->va = va;
+	dm->remapped = true;
+	return (0);
 }
 
 /* Resolve the recorded pfns to one range in this process. */
@@ -1061,7 +1093,7 @@ map_resolve(struct lkpi_dev_map *dm)
 		for (i = 1; i < n; i++) {
 			m = PHYS_TO_VM_PAGE(p->pfns[i] & ~(vm_paddr_t)1);
 			if (m == NULL || (char *)m->lkpi_virt != (char *)m0->lkpi_virt + ptoa(i))
-				return (-ENOTSUP);
+				return (map_resolve_scattered(dm));
 		}
 		dm->va = m0->lkpi_virt;
 		return (0);

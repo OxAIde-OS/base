@@ -79,7 +79,7 @@ impl<'a> Transactional for Aux<'a> {
             // Write data to registers (big endian, dword access only)
             for (i, chunk) in aux_datas.chunks(4).enumerate() {
                 let mut bytes = [0; 4];
-                bytes[..chunk.len()].copy_from_slice(&chunk);
+                bytes[..chunk.len()].copy_from_slice(chunk);
                 self.ddi.aux_datas[i].write(u32::from_be_bytes(bytes));
             }
 
@@ -103,7 +103,6 @@ impl<'a> Transactional for Aux<'a> {
                         "AUX I2C transaction wait timeout 0x{:08X}",
                         self.ddi.aux_ctl.read().raw()
                     );
-                    ()
                 })?;
             }
 

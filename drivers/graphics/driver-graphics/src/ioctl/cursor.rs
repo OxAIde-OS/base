@@ -13,7 +13,7 @@ pub(super) fn mode_cursor<T: GraphicsAdapter>(
     objects: &mut KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeCursor<'_>,
 ) -> Result<usize, Error> {
     cursor_inner(
@@ -39,7 +39,7 @@ pub(super) fn mode_cursor2<T: GraphicsAdapter>(
     objects: &mut KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeCursor2<'_>,
 ) -> Result<usize, Error> {
     cursor_inner(
@@ -60,12 +60,13 @@ pub(super) fn mode_cursor2<T: GraphicsAdapter>(
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "all required")]
 fn cursor_inner<T: GraphicsAdapter>(
     adapter: &mut T,
     objects: &mut KmsObjects<T>,
     active_vt: usize,
     vts: &mut HashMap<usize, VtState<T>>,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
 
     flags: u32,
     crtc_id: u32,
@@ -128,7 +129,7 @@ fn cursor_inner<T: GraphicsAdapter>(
         } else {
             Some(Damage { x: 0, y: 0, width: 0, height: 0 })
         };
-        adapter.set_plane(&objects, plane, new_state.clone(), damage)?;
+        adapter.set_plane(objects, plane, new_state.clone(), damage)?;
     }
 
     Ok(0)

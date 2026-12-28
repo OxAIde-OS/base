@@ -193,14 +193,14 @@ pub unsafe fn physmap(
     }
 
     let fd = memory_root_fd().openat(&path, O_CLOEXEC | mode, 0)?;
-    Ok(libredox::call::mmap(MmapArgs {
+    libredox::call::mmap(MmapArgs {
         fd: fd.raw(),
         offset: base_phys as u64,
         length: len.next_multiple_of(PAGE_SIZE),
         flags: flag::MAP_SHARED,
         prot,
         addr: core::ptr::null_mut(),
-    })? as *mut ())
+    })
 }
 
 impl std::fmt::Display for MemoryType {

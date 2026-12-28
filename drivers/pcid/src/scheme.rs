@@ -93,9 +93,9 @@ impl SchemeSync for PciScheme {
             Handle::TopLevel {
                 entries: self
                     .tree
-                    .iter()
+                    .keys()
                     // FIXME remove replacement of : once the old scheme format is no longer supported.
-                    .map(|(addr, _)| format!("{}", addr).replace(':', "--"))
+                    .map(|addr| format!("{}", addr).replace(':', "--"))
                     .collect::<Vec<_>>(),
             }
         } else if path == "access" {
@@ -249,7 +249,7 @@ impl SchemeSync for PciScheme {
         match handle.inner {
             Handle::Access => {
                 let payload_len = u16::try_from(payload.len()).map_err(|_| Error::new(EINVAL))?;
-                let write = match metadata.get(0) {
+                let write = match metadata.first() {
                     Some(1) => false,
                     Some(2) => true,
                     _ => return Err(Error::new(EINVAL)),
@@ -281,13 +281,13 @@ impl SchemeSync for PciScheme {
                 let mut i = 0;
                 while start + i < end {
                     let mut bytes = unsafe { self.pcie.read(addr, start + i) }.to_le_bytes();
-                    for j in 0..bytes.len() {
+                    for j in &mut bytes {
                         if let Some(payload_i) = i.checked_sub(unaligned) {
                             if let Some(payload_b) = payload.get_mut(usize::from(payload_i)) {
                                 if write {
-                                    bytes[j] = *payload_b;
+                                    *j = *payload_b;
                                 } else {
-                                    *payload_b = bytes[j]
+                                    *payload_b = *j;
                                 }
                             }
                         }
@@ -388,7 +388,7 @@ impl PciScheme {
         }
     }
     fn parse_after_pci_addr(&mut self, addr: PciAddress, after: &str) -> Result<Handle> {
-        if after.chars().next().map_or(false, |c| c != '/') {
+        if after.chars().next().is_some_and(|c| c != '/') {
             return Err(Error::new(ENOENT));
         }
         let func = self.tree.get_mut(&addr).ok_or(Error::new(ENOENT))?;
@@ -443,14 +443,14 @@ impl PciScheme {
         buf: &[u8],
     ) -> Result<usize> {
         match *state {
-            ChannelState::AwaitingResponseRead(_) => return Err(Error::new(EINVAL)),
+            ChannelState::AwaitingResponseRead(_) => Err(Error::new(EINVAL)),
             ChannelState::AwaitingData => {
                 let func = tree.get_mut(&addr).unwrap();
 
                 let request = postcard::from_bytes(buf).map_err(|_| Error::new(EINVAL))?;
 
                 let response = crate::driver_handler::DriverHandler::new(
-                    func.inner.clone(),
+                    func.inner,
                     &mut func.endpoint_header,
                     &mut func.capabilities,
                     &*pci_state,

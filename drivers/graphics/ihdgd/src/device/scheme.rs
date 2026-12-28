@@ -11,7 +11,7 @@ use super::Device;
 pub struct Connector {
     pub ddi_idx: usize,
     pub ddi_name: &'static str,
-    pub edid: Option<piaf::ParsedEdid>,
+    pub caps: Option<piaf::DisplayCapabilities>,
 }
 
 impl KmsConnectorDriver for Connector {
@@ -108,6 +108,10 @@ impl GraphicsAdapter for Device {
         };
         {
             let mut connector = objects.get_connector(id).unwrap().lock().unwrap();
+            if connection == KmsConnectorStatus::Disconnected {
+                connector.clear_sink();
+                connector.driver_data.caps = None;
+            }
             connector.connection = connection;
         }
         Ok(())
@@ -121,9 +125,7 @@ impl GraphicsAdapter for Device {
         buffer.virt
     }
 
-    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {
-        ()
-    }
+    fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {}
 
     fn set_crtc(
         &mut self,

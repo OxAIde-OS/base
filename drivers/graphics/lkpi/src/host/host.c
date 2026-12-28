@@ -680,6 +680,10 @@ static pthread_once_t holder_once = PTHREAD_ONCE_INIT;
  */
 static pthread_mutex_t holder_mtx = PTHREAD_MUTEX_INITIALIZER;
 
+/* Audit (#68/#5): holder alloc/free operation counts (approximate live figures: a whole-object
+ * unreserve frees many page-sized ranges in one operation). A stale range shows up as an EEXIST. */
+static unsigned long holder_live_ranges, holder_live_bytes, holder_total_allocs, holder_total_frees;
+
 static void
 holder_lock(void)
 {
@@ -724,12 +728,21 @@ holder_alloc(void *va, unsigned long size)
 
 	holder_lock();
 	r = write(holder_fd, op, sizeof(op));
+	if (r == (ssize_t)(uintptr_t)va) {
+		holder_live_ranges++;
+		holder_live_bytes += size;
+		holder_total_allocs++;
+	}
 	pthread_mutex_unlock(&holder_mtx);
 	if (r != (ssize_t)(uintptr_t)va) {
-		fprintf(stderr, "lkpi: holder alloc of %lu bytes at %p failed (%zd, errno %d)\n", size, va, r,
-		    errno);
+		fprintf(stderr, "lkpi: holder alloc of %lu bytes at %p failed (%zd, errno %d); live %lu ranges %lu KiB, %lu allocs %lu frees\n",
+		    size, va, r, errno, holder_live_ranges, holder_live_bytes / 1024, holder_total_allocs,
+		    holder_total_frees);
 		return -1;
 	}
+	if ((holder_total_allocs & 0x3ff) == 0)
+		fprintf(stderr, "lkpi: holder audit: live %lu ranges %lu KiB, %lu allocs %lu frees\n", holder_live_ranges,
+		    holder_live_bytes / 1024, holder_total_allocs, holder_total_frees);
 	return 0;
 }
 
@@ -738,9 +751,18 @@ holder_free(void *va, unsigned long size)
 {
 	uint64_t op[3] = { RX_ADDRSPACE_OP_MUNMAP, (uint64_t)(uintptr_t)va, size };
 
+	ssize_t r;
+
 	holder_lock();
-	(void)write(holder_fd, op, sizeof(op));
+	r = write(holder_fd, op, sizeof(op));
+	if (r >= 0 && holder_live_ranges > 0) {
+		holder_live_ranges--;
+		holder_live_bytes = holder_live_bytes >= size ? holder_live_bytes - size : 0;
+		holder_total_frees++;
+	}
 	pthread_mutex_unlock(&holder_mtx);
+	if (r < 0)
+		fprintf(stderr, "lkpi: holder free of %lu bytes at %p failed (errno %d)\n", size, va, errno);
 }
 
 /* Map the holder's [hva, hva + size) here at dst, replacing what is there. */
@@ -782,8 +804,17 @@ lkpi_host_dma_alloc(unsigned long size, unsigned long long *phys)
 	if (va == NULL)
 		return NULL;
 	if (holder_alloc(va, size) != 0) {
-		munmap(va, size);
-		return NULL;
+		/*
+		 * va is a fresh local reservation, so nothing live can own a holder mapping there: an
+		 * EEXIST means a stale range leaked by an earlier path (#68/#5). Free it and retry once
+		 * instead of failing (the cursor BO alloc failed this way and Orbital lost its cursor).
+		 */
+		fprintf(stderr, "lkpi: stale holder range at %p (%lu bytes): freeing it and retrying\n", va, size);
+		holder_free(va, size);
+		if (holder_alloc(va, size) != 0) {
+			munmap(va, size);
+			return NULL;
+		}
 	}
 	if (holder_map(va, va, size) != 0 || (*phys = lkpi_host_virt_to_phys(va)) == ~0ULL) {
 		local_unmap(va, size);

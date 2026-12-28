@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 use std::str;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use audiod::{AudioChunk, HANDLE_BUFFER_SIZE, HW_BUFFER_SIZE};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
 use scheme_utils::HandleMap;
+use syscall::dirent;
 use syscall::error::{Error, Result, EACCES, EBADF, EBUSY, EINVAL, ENOENT, EWOULDBLOCK};
 use syscall::schemev2::NewFdFlags;
 
@@ -64,16 +66,30 @@ impl AudioSchemeInner {
 
         mix_buffer
     }
+
+    pub fn has_samples(&self) -> bool {
+        self.handles
+            .iter()
+            .any(|(_, h)| matches!(h, Handle::Audio { buffer } if !buffer.is_empty()))
+    }
 }
 
+#[derive(Clone)]
 pub struct AudioScheme {
+    /// to store the buffer
     pub inner: Arc<Mutex<AudioSchemeInner>>,
+    /// to wake up output thread
+    pub cvar: Arc<Condvar>,
+    /// to allow waking up main thread
+    pub has_blocked_writers: Arc<AtomicBool>,
 }
 
 impl AudioScheme {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(AudioSchemeInner::new())),
+            cvar: Arc::new(Condvar::new()),
+            has_blocked_writers: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -195,6 +211,7 @@ impl SchemeSync for AudioScheme {
         match inner.handles.get_mut(id)? {
             Handle::Audio { ref mut buffer } => {
                 if buffer.len() >= HANDLE_BUFFER_SIZE {
+                    self.has_blocked_writers.store(true, Ordering::Release);
                     Err(Error::new(EWOULDBLOCK))
                 } else {
                     let mut i = 0;
@@ -205,6 +222,10 @@ impl SchemeSync for AudioScheme {
                         ));
 
                         i += 4;
+                    }
+
+                    if i > 0 {
+                        self.cvar.notify_one();
                     }
 
                     Ok(i)
@@ -232,5 +253,68 @@ impl SchemeSync for AudioScheme {
             Handle::Sink => Err(Error::new(EBADF)),
             Handle::SchemeRoot => Err(Error::new(EBADF)),
         }
+    }
+
+    fn fstat(&mut self, id: usize, stat: &mut syscall::Stat, _ctx: &CallerCtx) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        match inner.handles.get(id)? {
+            Handle::Audio { .. } | Handle::SchemeRoot => {
+                stat.st_mode = syscall::MODE_DIR | 0o666;
+                stat.st_size = 0;
+            }
+            Handle::Volume => {
+                stat.st_mode = syscall::MODE_FILE | 0o666;
+                stat.st_size = format!("{}", inner.volume).len() as u64;
+            }
+            Handle::Sink => {
+                stat.st_mode = syscall::MODE_FILE | 0o666;
+                stat.st_size = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn ftruncate(&mut self, id: usize, _len: u64, _ctx: &CallerCtx) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        match inner.handles.get(id)? {
+            Handle::Volume => Ok(()),
+            _ => Err(Error::new(EBADF)),
+        }
+    }
+
+    fn getdents<'buf>(
+        &mut self,
+        id: usize,
+        mut buf: dirent::DirentBuf<&'buf mut [u8]>,
+        opaque_offset: u64,
+    ) -> Result<dirent::DirentBuf<&'buf mut [u8]>> {
+        let inner = self.inner.lock().unwrap();
+        if !matches!(
+            inner.handles.get(id)?,
+            Handle::SchemeRoot | Handle::Audio { buffer: _ }
+        ) {
+            return Err(Error::new(syscall::ENOTDIR));
+        }
+
+        const ENTRIES: &[(&str, dirent::DirentKind)] = &[("volume", dirent::DirentKind::Regular)];
+
+        let Ok(offset) = usize::try_from(opaque_offset) else {
+            return Ok(buf);
+        };
+
+        for (i, &(name, kind)) in ENTRIES.iter().enumerate().skip(offset) {
+            match buf.entry(dirent::DirEntry {
+                inode: (i + 1) as u64,
+                next_opaque_id: (i + 1) as u64,
+                kind,
+                name,
+            }) {
+                Ok(()) => {}
+                Err(_) if i > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(buf)
     }
 }

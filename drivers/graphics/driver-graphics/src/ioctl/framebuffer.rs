@@ -8,7 +8,7 @@ use crate::kms::objects::{KmsObjectId, KmsObjects};
 use crate::{Damage, DrmHandle, GraphicsAdapter, VtState};
 
 pub(super) fn mode_get_fb<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     handle: &mut DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmModeFbCmd<'_>,
 ) -> Result<usize, Error> {
@@ -56,7 +56,7 @@ pub(super) fn mode_add_fb<T: GraphicsAdapter>(
 
     // FIXME enforce driver reported framebuffer size requirements
 
-    let driver_data = adapter.create_framebuffer_with(buffer, data.width(), data.height(), data.pitch());
+    let driver_data = adapter.try_create_framebuffer_with(buffer, data.width(), data.height(), data.pitch())?;
     let fb = objects.add_framebuffer(KmsFramebuffer {
         width: data.width(),
         height: data.height(),
@@ -94,9 +94,9 @@ pub(super) fn mode_rm_fb<T: GraphicsAdapter>(
 
 pub(super) fn mode_dirtyfb<T: GraphicsAdapter>(
     adapter: &mut T,
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     active_vt: usize,
-    handle: &mut DrmHandle<T>,
+    handle: &DrmHandle<T>,
     data: redox_ioctl::drm::DrmModeFbDirtyCmd<'_>,
 ) -> Result<usize, Error> {
     let fb_id = KmsObjectId(data.fb_id());
@@ -120,13 +120,18 @@ pub(super) fn mode_dirtyfb<T: GraphicsAdapter>(
         })
         .clip(fb.width, fb.height);
 
+    let mut shown = false;
     if handle.vt == active_vt {
         for plane in objects.planes() {
             let state = plane.state.lock().unwrap().clone();
             if state.fb.as_ref() == Some(&fb) {
-                adapter.set_plane(&objects, plane, state, Some(damage))?;
+                shown = true;
+                adapter.set_plane(objects, plane, state, Some(damage))?;
             }
         }
+    }
+    if !shown {
+        adapter.note_damage(&fb.driver_data, damage);
     }
 
     Ok(0)
@@ -140,18 +145,29 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
 ) -> Result<usize, Error> {
     // FIXME handle multi-plane framebuffers
 
-    let buffer = handle
-        .buffers
-        .get(&data.handles()[0])
-        .ok_or(Error::new(EINVAL))?;
+    let buffer = handle.buffers.get(&data.handles()[0]).ok_or_else(|| {
+        log::warn!(
+            "ADDFB2: unknown buffer handle {} (known: {:?}), {}x{} format {:#x} pitch {}",
+            data.handles()[0],
+            handle.buffers.keys().collect::<Vec<_>>(),
+            data.width(),
+            data.height(),
+            data.pixel_format(),
+            data.pitches()[0]
+        );
+        Error::new(EINVAL)
+    })?;
 
     // FIXME enforce driver reported framebuffer size requirements
 
-    let driver_data = adapter.create_framebuffer_with(buffer, data.width(), data.height(), data.pitches()[0]);
+    let driver_data = adapter.try_create_framebuffer_with(buffer, data.width(), data.height(), data.pitches()[0])?;
     let fb = objects.add_framebuffer(KmsFramebuffer {
         width: data.width(),
         height: data.height(),
-        pixel_format: DrmFourcc::try_from(data.pixel_format()).map_err(|_| Error::new(EINVAL))?,
+        pixel_format: DrmFourcc::try_from(data.pixel_format()).map_err(|_| {
+            log::warn!("ADDFB2: unsupported pixel format {:#x}", data.pixel_format());
+            Error::new(EINVAL)
+        })?,
         pitch: data.pitches()[0],
         buffer: buffer.clone(),
         driver_data,
@@ -165,7 +181,7 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
 }
 
 pub(super) fn mode_get_fb2<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
+    objects: &KmsObjects<T>,
     handle: &mut DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmModeFbCmd2<'_>,
 ) -> Result<usize, Error> {

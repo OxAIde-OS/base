@@ -434,7 +434,7 @@ where
         let name_len = name.len();
 
         if name_len > NAME_MAX {
-            return Err(FuseError::Host(syscall::ENAMETOOLONG as i32));
+            return Err(FuseError::Host(syscall::ENAMETOOLONG));
         }
 
         let request = self.request(
@@ -453,6 +453,7 @@ where
     }
 
     /// Issues a single `FUSE_READ` for at most `max_read_len()` bytes of `buf`.
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub async fn read(
         &self,
         nodeid: NodeId,
@@ -495,6 +496,7 @@ where
     }
 
     /// Issues a single `FUSE_WRITE` for at most `max_write_len()` bytes of `data`.
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub async fn write(
         &self,
         nodeid: NodeId,
@@ -551,7 +553,7 @@ where
         let name_len = name.len();
 
         if name_len > NAME_MAX {
-            return Err(FuseError::Host(syscall::ENAMETOOLONG as i32));
+            return Err(FuseError::Host(syscall::ENAMETOOLONG));
         }
 
         let fuse_in = fuse_create_in {
@@ -690,7 +692,7 @@ where
         let name_len = name.len();
 
         if name_len > NAME_MAX {
-            return Err(FuseError::Host(syscall::ENAMETOOLONG as i32));
+            return Err(FuseError::Host(syscall::ENAMETOOLONG));
         }
 
         let fuse_in = fuse_mkdir_in { mode, umask: 0 };
@@ -721,7 +723,7 @@ where
         let name_len = name.len();
 
         if name_len > NAME_MAX {
-            return Err(FuseError::Host(syscall::ENAMETOOLONG as i32));
+            return Err(FuseError::Host(syscall::ENAMETOOLONG));
         }
 
         let opcode = if is_dir {
@@ -783,12 +785,12 @@ where
 
         let name_len = name.len();
         if name_len > NAME_MAX {
-            return Err(FuseError::Host(syscall::ENAMETOOLONG as i32));
+            return Err(FuseError::Host(syscall::ENAMETOOLONG));
         }
 
         let path_len = path.len();
         if name_len + path_len > FUSE_SYMLINK_MAX {
-            return Err(FuseError::Host(syscall::ENAMETOOLONG as i32));
+            return Err(FuseError::Host(syscall::ENAMETOOLONG));
         }
 
         let mut data = [0u8; FUSE_SYMLINK_MAX];
@@ -822,7 +824,7 @@ where
         let old = old_name.as_bytes_with_nul();
         let new = new_name.as_bytes_with_nul();
         if old.len() > NAME_MAX || new.len() > NAME_MAX {
-            return Err(FuseError::Host(syscall::ENAMETOOLONG as i32));
+            return Err(FuseError::Host(syscall::ENAMETOOLONG));
         }
 
         let mut names = [0u8; NAME_MAX * 2];
@@ -858,7 +860,7 @@ where
         let name = name.as_bytes_with_nul();
         let name_len = name.len();
         if name_len > NAME_MAX {
-            return Err(FuseError::Host(syscall::ENAMETOOLONG as i32));
+            return Err(FuseError::Host(syscall::ENAMETOOLONG));
         }
 
         let fuse_in = fuse_link_in {

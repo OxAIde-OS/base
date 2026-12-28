@@ -198,11 +198,7 @@ impl Smolnetd {
     }
 
     pub fn on_tcp_scheme_event(&mut self) -> Result<()> {
-        {
-            let _p = crate::prof::span(crate::prof::S::App);
-            self.tcp_scheme.on_scheme_event()?;
-        }
-        self.tcp_scheme.reap_lingering();
+        self.tcp_scheme.on_scheme_event()?;
         let _ = self.poll()?;
         Ok(())
     }
@@ -222,7 +218,6 @@ impl Smolnetd {
             self.last_sweep = ::std::time::Instant::now();
             self.router_device.get_mut().sweep = true;
         }
-        self.tcp_scheme.reap_lingering();
         self.poll()?;
         Ok(())
     }
@@ -233,9 +228,8 @@ impl Smolnetd {
     }
 
     /// Make sure a time event fires within `timeout`. Every poll calls this, whatever event caused it: smoltcp's
-    /// timers (delayed ACK, retransmit, zero-window probe) are armed by packet and scheme events, and the one-shot
-    /// time scheme timer used to be re-armed only from the time event itself, so a deadline created by another event
-    /// waited for the previously registered wake-up (up to MAX_CHECK_TIMEOUT).
+    /// timers (delayed ACK, retransmit, zero-window probe, ARP retries) are armed by packet and scheme events, and the
+    /// one-shot time scheme timer used to be re-armed only from the time event itself.
     fn arm_timer(&mut self, timeout: Duration) -> Result<()> {
         let mut time = TimeSpec::default();
         if self.time_file.read(&mut time)? < size_of::<TimeSpec>() {
@@ -266,32 +260,20 @@ impl Smolnetd {
             let mut socket_set = self.socket_set.borrow_mut();
 
             loop {
-                // NOT Instant::from(self.timer): smoltcp 0.14 converts a std Instant as "time since an arbitrary reference",
-                // so the creation-time Instant gave a constant timestamp and no smoltcp timer (delayed ACK, retransmit,
-                // zero-window probe, keep-alive) ever expired.
-                let timestamp = Instant::from(::std::time::Instant::now());
+                let timestamp = Instant::now();
                 if iter_limit == 0 {
                     break MIN_DURATION;
                 }
                 iter_limit -= 1;
 
-                {
-                    let _p = crate::prof::span(crate::prof::S::RouterRx);
-                    self.router_device.get_mut().poll(timestamp);
-                }
+                self.router_device.get_mut().poll(timestamp);
 
                 // TODO: Check what if the bool returned by poll can be useful
-                {
-                    let _p = crate::prof::span(crate::prof::S::Smoltcp);
-                    iface.poll(timestamp, &mut self.router_device, &mut socket_set);
-                }
+                iface.poll(timestamp, &mut self.router_device, &mut socket_set);
 
-                {
-                    let _p = crate::prof::span(crate::prof::S::Dispatch);
-                    self.router_device.get_mut().dispatch(timestamp);
-                }
+                self.router_device.get_mut().dispatch(timestamp);
 
-                if !self.router_device.get_ref().can_recv() && !self.router_device.get_ref().read_wanted() {
+                if !self.router_device.get_ref().can_recv() {
                     match iface.poll_delay(timestamp, &socket_set) {
                         Some(delay) if delay == Duration::ZERO => {}
                         Some(delay) => break ::std::cmp::min(MAX_DURATION, delay),
@@ -301,19 +283,13 @@ impl Smolnetd {
             }
         };
 
-        {
-            let _p = crate::prof::span(crate::prof::S::Notify);
-            self.notify_sockets()?;
-        }
+        self.notify_sockets()?;
 
         let timeout = ::std::cmp::min(
             ::std::cmp::max(Smolnetd::MIN_CHECK_TIMEOUT, timeout),
             Smolnetd::MAX_CHECK_TIMEOUT,
         );
-        {
-            let _p = crate::prof::span(crate::prof::S::Arm);
-            self.arm_timer(timeout)?;
-        }
+        self.arm_timer(timeout)?;
         Ok(timeout)
     }
 
@@ -424,10 +400,6 @@ where
             wait_queue: Vec::new(),
         })
     }
-    pub fn reap_lingering(&mut self) {
-        self.scheme.reap_lingering();
-    }
-
     pub fn on_scheme_event(&mut self) -> Result<Option<()>> {
         let result = loop {
             let request = match self
@@ -557,6 +529,7 @@ where
 
     #[expect(clippy::useless_conversion, reason = "cur_time.tv_nsec is i32 on i586")]
     pub fn notify_sockets(&mut self) -> Result<()> {
+        self.scheme.reap_lingering();
         let cur_time = libredox::call::clock_gettime(flag::CLOCK_MONOTONIC)
             .map_err(|e| Error::from_syscall_error(e.into(), "Can't get time"))?;
 

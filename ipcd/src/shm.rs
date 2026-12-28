@@ -38,12 +38,15 @@ pub struct ShmHandle {
 pub struct ShmScheme {
     maps: BTreeMap<Rc<str>, ShmHandle>,
     handles: HandleMap<Handle>,
+    /// Handles opened with O_APPEND: every write goes to the current end (old-tracker#20).
+    append: std::collections::BTreeSet<usize>,
 }
 impl ShmScheme {
     pub fn new() -> Self {
         Self {
             maps: BTreeMap::new(),
             handles: HandleMap::new(),
+            append: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -97,6 +100,9 @@ impl SchemeSync for ShmScheme {
         };
         entry.refs += 1;
         let id = self.handles.insert(Handle::Shm(path));
+        if flags & syscall::O_APPEND != 0 {
+            self.append.insert(id);
+        }
 
         Ok(OpenResult::ThisScheme {
             number: id,
@@ -110,6 +116,7 @@ impl SchemeSync for ShmScheme {
         })
     }
     fn on_close(&mut self, id: usize) {
+        self.append.remove(&id);
         let Handle::Shm(path) = self.handles.remove(id).unwrap() else {
             return;
         };
@@ -219,12 +226,15 @@ impl SchemeSync for ShmScheme {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
+        let append = self.append.contains(&id);
         let path = self.handles.get(id).and_then(Handle::as_shm)?;
-        self.maps
+        let buffer = &mut self
+            .maps
             .get_mut(path)
             .expect("handle pointing to nothing")
-            .buffer
-            .write(offset as usize, buf)
+            .buffer;
+        let offset = if append { buffer.len() } else { offset as usize };
+        buffer.write(offset, buf)
     }
 }
 

@@ -138,39 +138,36 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
                 }
 
                 let mut serial = String::new();
-                for word in 10..20 {
-                    let d = dest[word];
-                    let a = ((d >> 8) as u8) as char;
+                for d in dest.iter().take(20).skip(10) {
+                    let a = ((*d >> 8) as u8) as char;
                     if a != '\0' {
                         serial.push(a);
                     }
-                    let b = (d as u8) as char;
+                    let b = (*d as u8) as char;
                     if b != '\0' {
                         serial.push(b);
                     }
                 }
 
                 let mut firmware = String::new();
-                for word in 23..27 {
-                    let d = dest[word];
-                    let a = ((d >> 8) as u8) as char;
+                for d in dest.iter().take(27).skip(23) {
+                    let a = ((*d >> 8) as u8) as char;
                     if a != '\0' {
                         firmware.push(a);
                     }
-                    let b = (d as u8) as char;
+                    let b = (*d as u8) as char;
                     if b != '\0' {
                         firmware.push(b);
                     }
                 }
 
                 let mut model = String::new();
-                for word in 27..47 {
-                    let d = dest[word];
-                    let a = ((d >> 8) as u8) as char;
+                for d in dest.iter().take(47).skip(27) {
+                    let a = ((*d >> 8) as u8) as char;
                     if a != '\0' {
                         model.push(a);
                     }
-                    let b = (d as u8) as char;
+                    let b = (*d as u8) as char;
                     if b != '\0' {
                         model.push(b);
                     }
@@ -222,7 +219,7 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
     );
 
     let primary_irq_fd = libredox::call::open(
-        &format!("/scheme/irq/{}", primary_irq),
+        format!("/scheme/irq/{primary_irq}"),
         flag::O_RDWR | flag::O_NONBLOCK,
         0,
     )
@@ -230,7 +227,7 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
     let mut primary_irq_file = unsafe { File::from_raw_fd(primary_irq_fd as RawFd) };
 
     let secondary_irq_fd = libredox::call::open(
-        &format!("/scheme/irq/{}", secondary_irq),
+        format!("/scheme/irq/{secondary_irq}"),
         flag::O_RDWR | flag::O_NONBLOCK,
         0,
     )

@@ -42,6 +42,7 @@ impl<'a, Ev: EventSource> WaitNotifyAsync for RingEventSource<'a, Ev> {
         _expected_tail: u32,
         _deadline_opt: Option<&TimeSpec>,
     ) -> FutexWaitResult {
+        // FIXME std sync MutexGuard should not be held across await point
         self.0.lock().unwrap().as_mut().next().await;
         FutexWaitResult::Waited
     }
@@ -91,10 +92,8 @@ impl<T: Disk> RingDiskWrapper<T> {
 
         impl<'a, D: Disk, E: ExecutorTrait> Seek for Device<'a, D, E> {
             fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-                let size = i64::try_from(self.disk.size()).or(Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "Disk larger than 2^63 - 1 bytes",
-                )))?;
+                let size = i64::try_from(self.disk.size())
+                    .or(Err(io::Error::other("Disk larger than 2^63 - 1 bytes")))?;
 
                 self.offset = match from {
                     SeekFrom::Start(new_pos) => cmp::min(self.disk.size(), new_pos),
@@ -446,12 +445,8 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> RingDiskSchemeInner<T, Hw> {
             return;
         };
 
-        match handle {
-            Handle::Ring(RingState::Active { join_handle, .. }) => {
-                join_handle.abort();
-            }
-
-            _ => {}
+        if let Handle::Ring(RingState::Active { join_handle, .. }) = handle {
+            join_handle.abort();
         }
     }
 
@@ -968,41 +963,45 @@ async fn ring_worker_task<Hw: Hardware, D: Disk + Clone + 'static>(
             }
         }
 
-        let fixed_ftbl = fixed_ftbl.read().unwrap();
-        for req in queue.drain(..) {
-            let Some(resource) = fixed_ftbl.get(req.file_idx as usize) else {
-                log::error!("invalid fixed file descriptor: {}", req.file_idx);
-                cq.lock()
-                    .unwrap()
-                    .push(
-                        DiskOpCqe {
-                            user_data: req.user_data,
-                            count: 0,
-                            status: EBADF as u16,
-                            pad: 0,
-                        },
-                        None,
-                    )
-                    .unwrap();
-                continue;
-            };
+        // inside block to avoid false positive on clippy::await_holding_lock
+        // see: https://github.com/rust-lang/rust-clippy/issues/6446
+        {
+            let fixed_ftbl = fixed_ftbl.read().unwrap();
+            for req in queue.drain(..) {
+                let Some(resource) = fixed_ftbl.get(req.file_idx as usize) else {
+                    log::error!("invalid fixed file descriptor: {}", req.file_idx);
+                    cq.lock()
+                        .unwrap()
+                        .push(
+                            DiskOpCqe {
+                                user_data: req.user_data,
+                                count: 0,
+                                status: EBADF as u16,
+                                pad: 0,
+                            },
+                            None,
+                        )
+                        .unwrap();
+                    continue;
+                };
 
-            let cq = Rc::clone(&cq);
-            let mut worker = DiskWorker {
-                cq,
-                partition: resource.partition.clone(),
-                disk: resource.disk.clone(),
-                shm_base,
-                pool_size,
-            };
+                let cq = Rc::clone(&cq);
+                let mut worker = DiskWorker {
+                    cq,
+                    partition: resource.partition.clone(),
+                    disk: resource.disk.clone(),
+                    shm_base,
+                    pool_size,
+                };
 
-            let join_handle = executor.spawn(async move {
-                worker.handle_request(req).await.unwrap();
-            });
+                let join_handle = executor.spawn(async move {
+                    worker.handle_request(req).await.unwrap();
+                });
 
-            wq.add(join_handle);
+                wq.add(join_handle);
+            }
+            drop(fixed_ftbl);
         }
-        drop(fixed_ftbl);
 
         if spun {
             continue;
@@ -1088,16 +1087,18 @@ impl<D: Disk> DiskWorker<D> {
         };
 
         loop {
-            match self.cq.lock().unwrap().try_push(cqe) {
-                Ok(_) => break,
-                Err(RingPushError::Full(entry)) => {
-                    yield_now().await;
-                    cqe = entry;
+            // This ensures the non-async aware MutexGuard is dropped before an await point
+            let entry = {
+                match self.cq.lock().unwrap().try_push(cqe) {
+                    Ok(_) => break,
+                    Err(RingPushError::Full(entry)) => entry,
+                    Err(RingPushError::Broken(_entry)) => {
+                        return Err("Failed to push response: broken".to_string());
+                    }
                 }
-                Err(RingPushError::Broken(_entry)) => {
-                    return Err("Failed to push response: broken".to_string());
-                }
-            }
+            };
+            yield_now().await;
+            cqe = entry;
         }
 
         Ok(())

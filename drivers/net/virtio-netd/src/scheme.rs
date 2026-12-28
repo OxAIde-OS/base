@@ -60,7 +60,7 @@ impl VirtioNet {
         let packet = &buffer[header_size..(header_size + payload_size)];
 
         // Copy the packet into the buffer.
-        target[..payload_size].copy_from_slice(&packet);
+        target[..payload_size].copy_from_slice(packet);
 
         // Hand the buffer back to the device for the next packet.
         self.rx.post(used.buffers);
@@ -99,7 +99,7 @@ impl NetworkAdapter for VirtioNet {
             .chain(Buffer::new(payload))
             .build();
 
-        futures::executor::block_on(self.tx.send(chain));
+        self.tx.post(chain);
         Ok(buffer.len())
     }
 }

@@ -69,7 +69,6 @@ impl TextScreen {
             }
             Err(err) => {
                 eprintln!("fbcond: failed to open display: {}", err);
-                return;
             }
         };
     }
@@ -80,7 +79,6 @@ impl TextScreen {
                 Ok(()) => {}
                 Err(err) => {
                     eprintln!("fbcond: failed to create or map framebuffer: {}", err);
-                    return;
                 }
             }
         }

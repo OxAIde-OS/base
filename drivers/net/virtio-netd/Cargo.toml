@@ -7,7 +7,6 @@ edition = "2021"
 [dependencies]
 log.workspace = true
 static_assertions.workspace = true
-futures.workspace = true
 
 virtio-core = { path = "../../virtio-core" }
 pcid = { path = "../../pcid" }
@@ -17,6 +16,7 @@ driver-network = { path = "../driver-network" }
 
 redox_syscall.workspace = true
 libredox.workspace = true
+redox_event.workspace = true
 
 [lints]
 workspace = true

@@ -184,17 +184,14 @@ impl EndpDesc {
         }
     }
     pub fn log_max_streams(&self) -> Option<NonZeroU8> {
-        self.ssc
-            .as_ref()
-            .map(|ssc| {
-                if self.is_bulk() {
-                    let raw = ssc.attributes & 0x1F;
-                    NonZeroU8::new(raw)
-                } else {
-                    None
-                }
-            })
-            .flatten()
+        self.ssc.as_ref().and_then(|ssc| {
+            if self.is_bulk() {
+                let raw = ssc.attributes & 0x1F;
+                NonZeroU8::new(raw)
+            } else {
+                None
+            }
+        })
     }
     pub fn isoch_mult(&self, lec: bool) -> u8 {
         if !lec && self.is_isoch() {
@@ -304,7 +301,7 @@ impl PortId {
     pub fn child(&self, value: u8) -> Result<Self, String> {
         let depth = self.hub_depth();
         if depth >= 5 {
-            return Err(format!("too many route string components"));
+            return Err("too many route string components".to_string());
         }
         if value & 0xF0 != 0 {
             return Err(format!(
@@ -358,12 +355,12 @@ impl str::FromStr for PortId {
         for (i, part) in s.split('.').enumerate() {
             let value: u8 = part
                 .parse()
-                .map_err(|e| format!("failed to parse {:?}: {}", part, e))?;
+                .map_err(|e| format!("failed to parse {part:?}: {e}"))?;
 
             // Neither root hub port number nor route string support 0 components
             // to identify downstream ports
             if value == 0 {
-                return Err(format!("zero is not a valid port ID component"));
+                return Err("zero is not a valid port ID component".to_string());
             }
 
             // Parse root hub port number
@@ -375,7 +372,7 @@ impl str::FromStr for PortId {
             // Parse route string component
             let depth = i - 1;
             if depth >= 5 {
-                return Err(format!("too many route string components"));
+                return Err("too many route string components".to_string());
             }
             if value & 0xF0 != 0 {
                 return Err(format!(
@@ -444,17 +441,13 @@ pub struct PortTransferStatus {
     pub bytes_transferred: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum PortTransferStatusKind {
+    #[default]
     Success,
     ShortPacket,
     Stalled,
     Unknown,
-}
-impl Default for PortTransferStatusKind {
-    fn default() -> Self {
-        Self::Success
-    }
 }
 
 impl EndpointStatus {
