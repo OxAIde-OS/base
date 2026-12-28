@@ -504,10 +504,10 @@ dependencies = [
  "common",
  "daemon",
  "driver-network",
- "libredox 0.2.0",
+ "libredox 0.2.3",
  "log",
  "redox_event",
- "redox_syscall 0.9.5",
+ "redox_syscall 0.10.0",
  "xhcid",
 ]
 
