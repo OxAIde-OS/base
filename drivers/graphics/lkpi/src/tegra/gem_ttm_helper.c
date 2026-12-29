@@ -31,21 +31,20 @@ void drm_gem_ttm_vunmap(struct drm_gem_object *gem, struct iosys_map *map)
 }
 
 /*
- * Map the buffer object into a user address space. ttm_bo_mmap_obj() installs
- * the TTM vm operations and keeps the object it is given; it expects the caller
- * to hand over one reference, which is dropped again when the mapping fails.
+ * Map the buffer object into a user address space. drm_gem_mmap_obj() holds a
+ * reference on the object for this call, and ttm_bo_mmap_obj() takes one of its
+ * own for the mapping (dropped by the vm close operation). The caller's is
+ * therefore dropped here on success; on failure the caller drops it itself.
  */
 int drm_gem_ttm_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
 {
 	struct ttm_buffer_object *bo = drm_gem_ttm_of_gem(gem);
 	int ret;
 
-	ttm_bo_get(bo);
 	ret = ttm_bo_mmap_obj(vma, bo);
-	if (ret < 0) {
-		ttm_bo_put(bo);
+	if (ret < 0)
 		return ret;
-	}
+	drm_gem_object_put(gem);
 	return 0;
 }
 
