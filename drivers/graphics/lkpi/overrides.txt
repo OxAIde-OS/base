@@ -6,3 +6,9 @@ lkpi_io_mapping_map_user
 vmap
 linuxkpi_vmap_pfn
 vunmap
+linux_rcu_read_lock
+linux_rcu_read_unlock
+linux_synchronize_rcu
+srcu_read_lock
+srcu_read_unlock
+synchronize_srcu
