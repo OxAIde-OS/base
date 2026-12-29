@@ -4,7 +4,7 @@ Goal: run Linux's DRM core and i915 driver, as ported to FreeBSD by
 drm-kmod, as a Redox userspace daemon. The plan has three layers:
 
 ```
-drm-kmod drm + i915   (MIT; vendor/drm-kmod, unmodified)
+drm-kmod drm + i915   (MIT; vendor/drm-kmod, plus patches/*.patch applied by apply-patches.sh)
 drm-kmod dma-buf      (BSD-2 dma-fence/-array/-chain, MIT dma-resv)
 FreeBSD LinuxKPI      (BSD-2; vendor/freebsd/sys/compat/linuxkpi, unmodified)
 include/redox/*.h     (MIT, ours) FreeBSD-kernel compatibility layer:

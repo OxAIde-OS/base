@@ -7,6 +7,7 @@
 #                              full compiler output
 set -uo pipefail
 cd "$(dirname "$0")"
+./apply-patches.sh
 here=$PWD
 source ./flags.sh
 
