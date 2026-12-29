@@ -182,6 +182,17 @@ fn marshal(p: &mut [u8], base: usize, ptrs: &[Ptr], cap: usize, fx: &mut Fixups)
                 }
                 continue;
             }
+            Count::Tagged { len_at, tag_at, kinds } => {
+                let tag = rd_u32(p, base + tag_at);
+                let kind = kinds.iter().find(|k| k.tag == tag).ok_or(Error::new(EINVAL))?;
+                let len = ptr.elem.checked_mul(rd_u32(p, base + len_at) as usize).ok_or(Error::new(EINVAL))?;
+                if len < kind.min {
+                    return Err(Error::new(EINVAL));
+                }
+                let off_us = fix(p, field, off, len, cap, fx)?;
+                marshal(p, off_us, kind.nested, cap, fx)?;
+                continue;
+            }
         };
         // A zero count leaves the field alone: it may be an immediate.
         if count == 0 {
