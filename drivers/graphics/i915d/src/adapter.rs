@@ -98,29 +98,50 @@ impl Drop for Mapping {
     }
 }
 
-/// How many `DumbBuffer`s stand for each GEM handle of the KMS file. A dma-buf imported twice gets the same
-/// handle both times (PRIME returns the existing one), so the handle may only be destroyed with the last of them.
+/// The `DumbBuffer`s standing for each GEM handle of the KMS file. A dma-buf imported twice gets the same handle
+/// both times (PRIME returns the existing one), so the handle is destroyed once, by the first of them to drop (as
+/// before); the others skip it instead of failing with EINVAL. A generation tells a buffer of a handle number that
+/// was destroyed and has been handed out again apart from the one that destroyed it.
 #[derive(Debug, Default)]
-pub struct HandleRefs(std::sync::Mutex<HashMap<u32, u32>>);
+pub struct HandleRefs(std::sync::Mutex<(u64, HashMap<u32, HandleRef>)>);
+
+#[derive(Debug)]
+struct HandleRef {
+    gen: u64,
+    live: u32,
+    destroyed: bool,
+}
 
 impl HandleRefs {
-    fn add(&self, handle: u32) {
-        *self.0.lock().unwrap().entry(handle).or_insert(0) += 1;
-    }
-
-    /// True when this was the last reference: the caller destroys the handle.
-    fn release(&self, handle: u32) -> bool {
-        let mut m = self.0.lock().unwrap();
-        match m.get_mut(&handle) {
-            Some(n) if *n > 1 => {
-                *n -= 1;
-                false
-            }
-            _ => {
-                m.remove(&handle);
-                true
+    /// Register a buffer for `handle`; returns its generation.
+    fn add(&self, handle: u32) -> u64 {
+        let mut g = self.0.lock().unwrap();
+        if let Some(r) = g.1.get_mut(&handle) {
+            if !r.destroyed {
+                r.live += 1;
+                return r.gen;
             }
         }
+        g.0 += 1;
+        let gen = g.0;
+        g.1.insert(handle, HandleRef { gen, live: 1, destroyed: false });
+        gen
+    }
+
+    /// True when the caller must destroy the handle: this is the first buffer of its generation to drop.
+    fn release(&self, handle: u32, gen: u64) -> bool {
+        let mut g = self.0.lock().unwrap();
+        let Some(r) = g.1.get_mut(&handle) else { return false };
+        if r.gen != gen {
+            return false;
+        }
+        let destroy = !r.destroyed;
+        r.destroyed = true;
+        r.live -= 1;
+        if r.live == 0 {
+            g.1.remove(&handle);
+        }
+        destroy
     }
 }
 
@@ -128,6 +149,7 @@ impl HandleRefs {
 pub struct DumbBuffer {
     drm: Arc<DrmFile>,
     refs: Arc<HandleRefs>,
+    gen: u64,
     handle: u32,
     width: u32,
     height: u32,
@@ -147,7 +169,7 @@ impl Buffer for DumbBuffer {
 
 impl Drop for DumbBuffer {
     fn drop(&mut self) {
-        if !self.refs.release(self.handle) {
+        if !self.refs.release(self.handle, self.gen) {
             return;
         }
         let mut dd = drm_mode_destroy_dumb { handle: self.handle };
@@ -757,11 +779,12 @@ impl GraphicsAdapter for DrmAdapter {
         let map = self.drm.mmap(md.offset, cd.size as usize).expect("i915d: mapping a dumb buffer");
         let pitch = cd.pitch;
         log::debug!("i915d: dumb buffer {}: {width}x{height}, pitch {pitch}, {} bytes", cd.handle, cd.size);
-        self.handle_refs.add(cd.handle);
+        let gen = self.handle_refs.add(cd.handle);
         (
             DumbBuffer {
                 drm: self.drm.clone(),
                 refs: self.handle_refs.clone(),
+                gen,
                 handle: cd.handle,
                 width,
                 height,
@@ -807,10 +830,11 @@ impl GraphicsAdapter for DrmAdapter {
         let map = self.drm.mmap(mo[1], size).map_err(|e| Error::new((-e).max(1)))?;
         log::info!("i915d: imported a dma-buf for scanout: handle {handle}, {size} bytes");
         // Dropping `fd` closes the export; the handle keeps the object.
-        self.handle_refs.add(handle);
+        let gen = self.handle_refs.add(handle);
         Ok(DumbBuffer {
             drm: self.drm.clone(),
             refs: self.handle_refs.clone(),
+            gen,
             handle,
             width: 0,
             height: 0,
@@ -959,23 +983,31 @@ mod tests {
     use super::HandleRefs;
 
     #[test]
-    fn a_shared_handle_is_destroyed_with_the_last_buffer() {
+    fn a_shared_handle_is_destroyed_once_by_the_first_drop() {
         let r = HandleRefs::default();
-        r.add(5);
-        r.add(5);
-        assert!(!r.release(5));
-        assert!(r.release(5));
-        // The number is free again: a new import of it starts from one.
-        r.add(5);
-        assert!(r.release(5));
+        let (a, b) = (r.add(5), r.add(5));
+        assert_eq!(a, b);
+        assert!(r.release(5, a));
+        assert!(!r.release(5, b));
+    }
+
+    #[test]
+    fn a_reused_number_is_not_destroyed_by_a_stale_twin() {
+        let r = HandleRefs::default();
+        let (a, b) = (r.add(5), r.add(5));
+        assert!(r.release(5, a));
+        // The kernel hands 5 out again while the twin of the old buffer is still around.
+        let c = r.add(5);
+        assert_ne!(a, c);
+        assert!(!r.release(5, b));
+        assert!(r.release(5, c));
     }
 
     #[test]
     fn handles_are_counted_separately() {
         let r = HandleRefs::default();
-        r.add(5);
-        r.add(6);
-        assert!(r.release(6));
-        assert!(r.release(5));
+        let (a, b) = (r.add(5), r.add(6));
+        assert!(r.release(6, b));
+        assert!(r.release(5, a));
     }
 }
