@@ -98,9 +98,36 @@ impl Drop for Mapping {
     }
 }
 
+/// How many `DumbBuffer`s stand for each GEM handle of the KMS file. A dma-buf imported twice gets the same
+/// handle both times (PRIME returns the existing one), so the handle may only be destroyed with the last of them.
+#[derive(Debug, Default)]
+pub struct HandleRefs(std::sync::Mutex<HashMap<u32, u32>>);
+
+impl HandleRefs {
+    fn add(&self, handle: u32) {
+        *self.0.lock().unwrap().entry(handle).or_insert(0) += 1;
+    }
+
+    /// True when this was the last reference: the caller destroys the handle.
+    fn release(&self, handle: u32) -> bool {
+        let mut m = self.0.lock().unwrap();
+        match m.get_mut(&handle) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            _ => {
+                m.remove(&handle);
+                true
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DumbBuffer {
     drm: Arc<DrmFile>,
+    refs: Arc<HandleRefs>,
     handle: u32,
     width: u32,
     height: u32,
@@ -120,6 +147,9 @@ impl Buffer for DumbBuffer {
 
 impl Drop for DumbBuffer {
     fn drop(&mut self) {
+        if !self.refs.release(self.handle) {
+            return;
+        }
         let mut dd = drm_mode_destroy_dumb { handle: self.handle };
         if let Err(e) = self.drm.ioctl(nr::MODE_DESTROY_DUMB, &mut dd) {
             log::warn!("i915d: DESTROY_DUMB {}: {e}", self.handle);
@@ -213,6 +243,7 @@ struct CrtcWant {
 #[derive(Debug)]
 pub struct DrmAdapter {
     drm: Arc<DrmFile>,
+    handle_refs: Arc<HandleRefs>,
     name: &'static [u8],
     desc: &'static [u8],
     unique: String,
@@ -249,6 +280,7 @@ impl DrmAdapter {
         let _ = drm.ioctl_none(nr::SET_MASTER);
         Ok(DrmAdapter {
             drm,
+            handle_refs: Arc::default(),
             name,
             desc,
             unique,
@@ -725,9 +757,11 @@ impl GraphicsAdapter for DrmAdapter {
         let map = self.drm.mmap(md.offset, cd.size as usize).expect("i915d: mapping a dumb buffer");
         let pitch = cd.pitch;
         log::debug!("i915d: dumb buffer {}: {width}x{height}, pitch {pitch}, {} bytes", cd.handle, cd.size);
+        self.handle_refs.add(cd.handle);
         (
             DumbBuffer {
                 drm: self.drm.clone(),
+                refs: self.handle_refs.clone(),
                 handle: cd.handle,
                 width,
                 height,
@@ -773,8 +807,10 @@ impl GraphicsAdapter for DrmAdapter {
         let map = self.drm.mmap(mo[1], size).map_err(|e| Error::new((-e).max(1)))?;
         log::info!("i915d: imported a dma-buf for scanout: handle {handle}, {size} bytes");
         // Dropping `fd` closes the export; the handle keeps the object.
+        self.handle_refs.add(handle);
         Ok(DumbBuffer {
             drm: self.drm.clone(),
+            refs: self.handle_refs.clone(),
             handle,
             width: 0,
             height: 0,
@@ -915,5 +951,31 @@ impl GraphicsAdapter for DrmAdapter {
         }
         *plane.state.lock().unwrap() = new_plane_state;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HandleRefs;
+
+    #[test]
+    fn a_shared_handle_is_destroyed_with_the_last_buffer() {
+        let r = HandleRefs::default();
+        r.add(5);
+        r.add(5);
+        assert!(!r.release(5));
+        assert!(r.release(5));
+        // The number is free again: a new import of it starts from one.
+        r.add(5);
+        assert!(r.release(5));
+    }
+
+    #[test]
+    fn handles_are_counted_separately() {
+        let r = HandleRefs::default();
+        r.add(5);
+        r.add(6);
+        assert!(r.release(6));
+        assert!(r.release(5));
     }
 }
