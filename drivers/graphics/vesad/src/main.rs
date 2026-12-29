@@ -51,7 +51,13 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         std::process::exit(0);
     }
 
-    let mut framebuffers = vec![unsafe { FrameBuffer::new(phys, width, height, stride) }];
+    let mut framebuffer = unsafe { FrameBuffer::new(phys, width, height, stride) };
+    // Bootloader FRAMEBUFFER_FORMAT=rgbx|bgrx; absent means bgrx (the previous behaviour).
+    framebuffer.rgbx = env::var("FRAMEBUFFER_FORMAT").is_ok_and(|f| f == "rgbx");
+    if framebuffer.rgbx {
+        println!("vesad: framebuffer pixel format rgbx, converting on blit");
+    }
+    let mut framebuffers = vec![framebuffer];
 
     //TODO: ideal maximum number of outputs?
     let bootloader_env = std::fs::read_to_string("/scheme/sys/env")

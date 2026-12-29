@@ -9,5 +9,6 @@ inherit_envs = [
     "FRAMEBUFFER_WIDTH",
     "FRAMEBUFFER_HEIGHT",
     "FRAMEBUFFER_STRIDE",
+    "FRAMEBUFFER_FORMAT",
 ]
 type = "notify"

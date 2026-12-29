@@ -162,6 +162,9 @@ pub struct FrameBuffer {
     pub width: usize,
     pub height: usize,
     pub stride: usize,
+    /// The framebuffer holds R,G,B,X bytes (bootloader FRAMEBUFFER_FORMAT=rgbx)
+    /// instead of the B,G,R,X bytes of the 0xXXRRGGBB pixels used everywhere else.
+    pub rgbx: bool,
 }
 
 impl FrameBuffer {
@@ -186,6 +189,7 @@ impl FrameBuffer {
             width,
             height,
             stride,
+            rgbx: false,
         }
     }
 
@@ -210,7 +214,9 @@ impl FrameBuffer {
         let width = parse_number(parts.next()?)?;
         let height = parse_number(parts.next()?)?;
         let stride = parse_number(parts.next()?)?;
-        Some(Self::new(phys, width, height, stride))
+        let mut fb = Self::new(phys, width, height, stride);
+        fb.rgbx = parts.next() == Some("rgbx");
+        Some(fb)
     }
 }
 
@@ -274,11 +280,19 @@ impl GraphicScreen {
 
         for row in start_y..start_y + h {
             unsafe {
-                ptr::copy(
-                    offscreen_ptr.add(row * self.width + start_x),
-                    onscreen_ptr.add(row * framebuffer.stride + start_x),
-                    w,
-                );
+                let src = offscreen_ptr.add(row * self.width + start_x);
+                let dst = onscreen_ptr.add(row * framebuffer.stride + start_x);
+                if framebuffer.rgbx {
+                    // 0xXXRRGGBB -> bytes R,G,B,X (0xXXBBGGRR): swap the red and blue bytes
+                    for i in 0..w {
+                        let p = src.add(i).read();
+                        dst.add(i).write(
+                            (p & 0xFF00_FF00) | ((p & 0xFF) << 16) | ((p >> 16) & 0xFF),
+                        );
+                    }
+                } else {
+                    ptr::copy(src, dst, w);
+                }
             }
         }
     }
