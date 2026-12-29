@@ -1100,8 +1100,18 @@ map_resolve(struct lkpi_dev_map *dm)
 	}
 	for (i = 1; i < n; i++)
 		if ((p->pfns[i] & ~(vm_paddr_t)1) != pa0 + ptoa(i))
-			return (-ENOTSUP);
-	dm->va = lkpi_host_physmap(pa0, ptoa(n), memattr_type(dm->obj->memattr));
+			break;
+	if (i < n) {
+		/* Device memory in several blocks (VRAM behind a BAR). */
+		unsigned long long *pages;
+
+		pages = lkpi_bsd_malloc(sizeof(*pages) * n, M_WAITOK);
+		for (i = 0; i < n; i++)
+			pages[i] = p->pfns[i] & ~(vm_paddr_t)1;
+		dm->va = lkpi_host_physmap_pages(pages, n, memattr_type(dm->obj->memattr));
+		lkpi_bsd_free(pages);
+	} else
+		dm->va = lkpi_host_physmap(pa0, ptoa(n), memattr_type(dm->obj->memattr));
 	if (dm->va == NULL)
 		return (-ENOMEM);
 	dm->physmapped = true;

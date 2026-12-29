@@ -913,6 +913,76 @@ lkpi_host_physmap(unsigned long long phys, unsigned long long size, int type)
 	return va == MAP_FAILED ? NULL : (char *)va + off;
 }
 
+/*
+ * Move a mapping onto dst, replacing what is there. The kernel ignores the
+ * address when it maps physical memory, so MAP_FIXED can't place a device
+ * page; relibc has no mremap(), and here syscall() is lkpi's own stub. So call
+ * the kernel directly. From redox_syscall: SYS_MREMAP, and
+ * MremapFlags::FIXED_REPLACE with the protection in MapFlags' position.
+ */
+static int
+move_mapping(void *from, void *dst, unsigned long size)
+{
+	const unsigned long nr = 155;
+	const unsigned long flags = 3 | (unsigned long)(PROT_READ | PROT_WRITE) << 16;
+	unsigned long ret;
+#if defined(__x86_64__)
+	register unsigned long r10 __asm__("r10") = size;
+	register unsigned long r8 __asm__("r8") = flags;
+
+	__asm__ volatile("syscall" : "=a"(ret)
+	    : "a"(nr), "D"(from), "S"(size), "d"(dst), "r"(r10), "r"(r8)
+	    : "rcx", "r11", "memory");
+#elif defined(__aarch64__)
+	register unsigned long x8 __asm__("x8") = nr;
+	register unsigned long x0 __asm__("x0") = (unsigned long)from;
+	register unsigned long x1 __asm__("x1") = size;
+	register unsigned long x2 __asm__("x2") = (unsigned long)dst;
+	register unsigned long x3 __asm__("x3") = size;
+	register unsigned long x4 __asm__("x4") = flags;
+
+	__asm__ volatile("svc 0" : "+r"(x0)
+	    : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
+	ret = x0;
+#else
+	ret = 0;	/* not ported: fails below */
+#endif
+	return ret == (unsigned long)dst ? 0 : -1;
+}
+
+/*
+ * Map n device pages that are not physically contiguous (a VRAM buffer in
+ * several blocks) into one range: reserve it, then map each contiguous run and
+ * move it into place. pages[] holds page-aligned addresses. Unmap with
+ * lkpi_host_physunmap().
+ */
+void *
+lkpi_host_physmap_pages(const unsigned long long *pages, unsigned long long n, int type)
+{
+	unsigned long long i, j;
+	unsigned long len;
+	char *base, *run;
+
+	if (n == 0)
+		return NULL;
+	base = mmap(NULL, n * HOST_PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (base == MAP_FAILED)
+		return NULL;
+	for (i = 0; i < n; i = j) {
+		for (j = i + 1; j < n && pages[j] == pages[i] + (j - i) * HOST_PAGE; j++)
+			;
+		len = (j - i) * HOST_PAGE;
+		run = lkpi_host_physmap(pages[i], len, type);
+		if (run == NULL || move_mapping(run, base + i * HOST_PAGE, len) != 0) {
+			if (run != NULL)
+				munmap(run, len);
+			munmap(base, n * HOST_PAGE);
+			return NULL;
+		}
+	}
+	return base;
+}
+
 void
 lkpi_host_physunmap(void *va, unsigned long long size)
 {
