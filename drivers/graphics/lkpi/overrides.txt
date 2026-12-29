@@ -6,3 +6,5 @@ lkpi_io_mapping_map_user
 vmap
 linuxkpi_vmap_pfn
 vunmap
+__xa_next
+xa_next
