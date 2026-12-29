@@ -18,6 +18,18 @@ pub enum Count {
     /// at 0, name at 8): each node's size and pointers depend on its name;
     /// `next_extension` continues the chain.
     Chain(&'static [Ext]),
+    /// An array whose inner pointers depend on a sibling tag field (amdgpu's
+    /// CS chunks): count is the u32 at `len_at`, the kind the u32 at `tag_at`
+    /// (both in the struct holding the pointer). Unlisted kinds are refused.
+    Tagged { len_at: usize, tag_at: usize, kinds: &'static [Kind] },
+}
+
+pub struct Kind {
+    pub tag: u32,
+    /// Bytes the array must have for `nested` to lie inside it.
+    pub min: usize,
+    /// Pointer fields of the array (offsets from its start).
+    pub nested: &'static [Ptr],
 }
 
 pub struct Ptr {
