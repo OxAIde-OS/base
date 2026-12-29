@@ -379,6 +379,18 @@ intel_gt_debugfs_register_files(struct dentry *root, const struct intel_gt_debug
 	(void)data;
 }
 
+/*
+ * Writeback isn't supported: amdgpu asks for a connector when the GPU has a
+ * writeback link (Raphael's DCN), and drops the link when that fails.
+ */
+int
+drm_writeback_connector_init(struct drm_device *dev, struct drm_writeback_connector *wb_connector,
+    const struct drm_connector_funcs *con_funcs, const struct drm_encoder_helper_funcs *enc_helper_funcs,
+    const u32 *formats, int n_formats, u32 possible_crtcs)
+{
+	return (-EOPNOTSUPP);
+}
+
 /* No writeback connectors are ever created, so these are never reached with one. */
 struct dma_fence *drm_writeback_get_out_fence(struct drm_writeback_connector *connector);
 void drm_writeback_cleanup_job(struct drm_writeback_job *job);
