@@ -207,8 +207,6 @@ drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_rc.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_slpc.c
 drm-kmod/drivers/gpu/drm/i915/gt/uc/intel_guc_submission.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_hdcp.c
-drm-kmod/drivers/gpu/drm/i915/display/intel_hdcp_gsc.c
-drm-kmod/drivers/gpu/drm/i915/display/intel_hdcp_gsc_message.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_hdmi.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_hotplug.c
 drm-kmod/drivers/gpu/drm/i915/display/intel_hotplug_irq.c

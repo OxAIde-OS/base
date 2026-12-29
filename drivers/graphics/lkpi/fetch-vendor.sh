@@ -38,6 +38,9 @@ fetch vendor/drm-kmod https://github.com/freebsd/drm-kmod.git "$DRMKMOD_COMMIT" 
 
 # Never use GPL-only code (it may only ever be a separately loaded unit).
 rm -rf vendor/drm-kmod/linuxkpi/gplv2
+# Follows the GPL-2.0+ Linux header despite its "Public domain" line; ours is in
+# include/drm/intel/.
+rm -f vendor/drm-kmod/include/drm/intel/i915_hdcp_interface.h
 gpl=$(grep -rlE 'SPDX-License-Identifier:[[:space:]]*\(?GPL-[0-9.]+(\+|-only|-or-later)?( WITH Linux-syscall-note)?\)?[[:space:]]*(\*/)?[[:space:]]*$' vendor || true)
 if [ -n "$gpl" ]; then
     echo "$gpl" | xargs rm -f
