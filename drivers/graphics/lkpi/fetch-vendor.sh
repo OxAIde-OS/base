@@ -38,7 +38,7 @@ fetch vendor/drm-kmod https://github.com/freebsd/drm-kmod.git "$DRMKMOD_COMMIT" 
 
 # Never use GPL-only code (it may only ever be a separately loaded unit).
 rm -rf vendor/drm-kmod/linuxkpi/gplv2
-gpl=$(grep -rlE 'SPDX-License-Identifier:[[:space:]]*GPL-[0-9.]+(\+|-only|-or-later)?[[:space:]]*(\*/)?[[:space:]]*$' vendor || true)
+gpl=$(grep -rlE 'SPDX-License-Identifier:[[:space:]]*\(?GPL-[0-9.]+(\+|-only|-or-later)?( WITH Linux-syscall-note)?\)?[[:space:]]*(\*/)?[[:space:]]*$' vendor || true)
 if [ -n "$gpl" ]; then
     echo "$gpl" | xargs rm -f
     echo "removed $(echo "$gpl" | wc -l) GPL-only files:"
