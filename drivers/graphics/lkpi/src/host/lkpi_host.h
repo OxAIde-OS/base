@@ -81,6 +81,7 @@ int lkpi_host_pci_irq_start(void *h, int idx, void (*fire)(void *arg), void *arg
 #define LKPI_HOST_MEM_WC 1
 #define LKPI_HOST_MEM_WB 2
 void *lkpi_host_physmap(unsigned long long phys, unsigned long long size, int type);
+void *lkpi_host_physmap_pages(const unsigned long long *pages, unsigned long long n, int type);
 void lkpi_host_physunmap(void *va, unsigned long long size);
 
 /*
