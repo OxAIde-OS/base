@@ -15,8 +15,8 @@ NF=(-I include/redox/nouveau-drm -I $DR/nouveau -I $DR -I $DR/include -I $N -I $
 objs=()
 for f in $(grep ^OK out-nvdrm/status.txt | cut -c6-); do objs+=("out-nvdrm/$(echo "$f" | tr / _).o"); done
 objs=(${objs[@]/out-nvdrm\/src_tegra_nouveau_drm_tegra.c.o/out-nvdrm/nouveau_drm_tegra.o})
-# drm_gem_ttm_helper.c is vendored in drm-kmod but not in the shared compile lists; built here only.
-"$CC" "${KCFLAGS[@]}" -c vendor/drm-kmod/drivers/gpu/drm/drm_gem_ttm_helper.c -o $D/gem_ttm_helper.o
+# The GEM/TTM helpers nouveau calls come from our own src/tegra/gem_ttm_helper.c (BSD-2-Clause); the vendored GPL helper is not built.
+"$CC" -I $DR/include -I $DR/include/uapi -I vendor/drm-kmod/include/uapi/drm "${KCFLAGS[@]}" "${NF[@]}" -Isrc/host -Isrc/kern -c src/tegra/gem_ttm_helper.c -o $D/gem_ttm_helper.o
 "$CC" -I $DR/include -I $DR/include/uapi -I vendor/drm-kmod/include/uapi/drm "${KCFLAGS[@]}" "${NF[@]}" -Isrc/host -Isrc/kern -c src/tegra/nvdaemon.c -o $D/test.o
 extra=()
 if [ -n "${NVFN:-}" ]; then
