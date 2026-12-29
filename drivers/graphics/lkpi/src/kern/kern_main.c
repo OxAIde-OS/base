@@ -396,6 +396,10 @@ int lkpi_trace_sysinit;
 
 /* ---- modules (DECLARE_MODULE / DEV_MODULE) ---- */
 
+/* Loaded modules, for lkpi_fini(). Loads run in sequence from SYSINITs. */
+static const moduledata_t *lkpi_modules[64];
+static int lkpi_nmodules;
+
 void
 lkpi_module_load(const void *data)
 {
@@ -405,8 +409,30 @@ lkpi_module_load(const void *data)
 	if (md->evhand == NULL)
 		return;
 	error = md->evhand(NULL, MOD_LOAD, md->priv);
-	if (error != 0)
+	if (error != 0) {
 		printf("lkpi: module %s: load error %d\n", md->name, error);
+		return;
+	}
+	if (lkpi_nmodules == (int)nitems(lkpi_modules))
+		panic("lkpi: too many modules");
+	lkpi_modules[lkpi_nmodules++] = md;
+}
+
+/*
+ * MOD_UNLOAD, newest first: a driver's module_exit detaches its devices, so
+ * it has to run while the cores it uses are still up (before the SYSUNINITs).
+ */
+static void
+lkpi_modules_unload(void)
+{
+	while (lkpi_nmodules > 0) {
+		const moduledata_t *md = lkpi_modules[--lkpi_nmodules];
+		int error = md->evhand(NULL, MOD_UNLOAD, md->priv);
+
+		if (error != 0 && error != EOPNOTSUPP)
+			printf("lkpi: module %s: unload error %d\n",
+			    md->name, error);
+	}
 }
 
 /* ---- environment ---- */
@@ -557,5 +583,6 @@ lkpi_init(void)
 void
 lkpi_fini(void)
 {
+	lkpi_modules_unload();
 	si_run(1, 1);
 }
