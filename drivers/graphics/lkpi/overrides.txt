@@ -12,3 +12,5 @@ linux_synchronize_rcu
 srcu_read_lock
 srcu_read_unlock
 synchronize_srcu
+__xa_next
+xa_next
