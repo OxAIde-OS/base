@@ -946,8 +946,17 @@ lkpi_vmf_insert_pfn_prot_locked(struct vm_area_struct *vma, unsigned long addr, 
 {
 	vm_object_t o = vma->vm_obj;
 	vm_pindex_t i;
+	vm_page_t m;
 
 	(void)prot;
+	/*
+	 * TTM's fault handler clears VPO_UNMANAGED, as FreeBSD then puts the
+	 * page in a managed object. Ours records only the frame, so the page
+	 * stays the driver's: restore the flag, or it is never freed.
+	 */
+	m = PHYS_TO_VM_PAGE(ptoa((vm_paddr_t)pfn));
+	if (m != NULL && m->object == NULL && m->lkpi_chunk != NULL)
+		m->oflags |= VPO_UNMANAGED;
 	if (addr < vma->vm_start || addr >= vma->vm_end || o == NULL || op(o)->pfns == NULL)
 		return (VM_FAULT_SIGBUS);
 	i = OFF_TO_IDX(addr - vma->vm_start);
